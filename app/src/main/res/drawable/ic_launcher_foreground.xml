@@ -1,0 +1,99 @@
+<?xml version="1.0" encoding="utf-8"?>
+<vector xmlns:android="http://schemas.android.com/apk/res/android"
+    xmlns:aapt="http://schemas.android.com/aapt"
+    android:width="108dp"
+    android:height="108dp"
+    android:viewportWidth="108"
+    android:viewportHeight="108">
+
+    <!-- 笔记本卡片柔和投影 -->
+    <path
+        android:fillColor="#26091E42"
+        android:pathData="M40,35 H69 A9,9 0 0,1 78,44 V73 A9,9 0 0,1 69,82 H40 A9,9 0 0,1 31,73 V44 A9,9 0 0,1 40,35 Z" />
+
+    <!-- 纯白微渐变圆角笔记本卡片 -->
+    <path android:pathData="M38,32 H67 A9,9 0 0,1 76,41 V70 A9,9 0 0,1 67,79 H38 A9,9 0 0,1 29,70 V41 A9,9 0 0,1 38,32 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient
+                android:endX="76"
+                android:endY="79"
+                android:startX="29"
+                android:startY="32"
+                android:type="linear">
+                <item android:color="#FFFFFF" android:offset="0.0" />
+                <item android:color="#EFF6FF" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 左侧装订细线 -->
+    <path
+        android:fillColor="#BFDBFE"
+        android:pathData="M36.5,39 h1.5 v33 h-1.5 z" />
+
+    <!-- 中央 5 根对称起伏的蓝青渐变声波胶囊 -->
+    <!-- Bar 1 (x=42..45, y=50.5..60.5) -->
+    <path android:pathData="M43.5,50.5 A1.5,1.5 0 0,1 45,52 V59 A1.5,1.5 0 0,1 43.5,60.5 A1.5,1.5 0 0,1 42,59 V52 A1.5,1.5 0 0,1 43.5,50.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="42" android:startY="44" android:endX="69" android:endY="67" android:type="linear">
+                <item android:color="#2563EB" android:offset="0.0" />
+                <item android:color="#06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 2 (x=48..51, y=46.5..64.5) -->
+    <path android:pathData="M49.5,46.5 A1.5,1.5 0 0,1 51,48 V63 A1.5,1.5 0 0,1 49.5,64.5 A1.5,1.5 0 0,1 48,63 V48 A1.5,1.5 0 0,1 49.5,46.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="42" android:startY="44" android:endX="69" android:endY="67" android:type="linear">
+                <item android:color="#2563EB" android:offset="0.0" />
+                <item android:color="#06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 3 (x=54..57, y=43..68) -->
+    <path android:pathData="M55.5,43 A1.5,1.5 0 0,1 57,44.5 V66.5 A1.5,1.5 0 0,1 55.5,68 A1.5,1.5 0 0,1 54,66.5 V44.5 A1.5,1.5 0 0,1 55.5,43 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="42" android:startY="44" android:endX="69" android:endY="67" android:type="linear">
+                <item android:color="#2563EB" android:offset="0.0" />
+                <item android:color="#06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 4 (x=60..63, y=47.5..63.5) -->
+    <path android:pathData="M61.5,47.5 A1.5,1.5 0 0,1 63,49 V62 A1.5,1.5 0 0,1 61.5,63.5 A1.5,1.5 0 0,1 60,62 V49 A1.5,1.5 0 0,1 61.5,47.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="42" android:startY="44" android:endX="69" android:endY="67" android:type="linear">
+                <item android:color="#2563EB" android:offset="0.0" />
+                <item android:color="#06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- Bar 5 (x=66..69, y=51.5..59.5) -->
+    <path android:pathData="M67.5,51.5 A1.5,1.5 0 0,1 69,53 V58 A1.5,1.5 0 0,1 67.5,59.5 A1.5,1.5 0 0,1 66,58 V53 A1.5,1.5 0 0,1 67.5,51.5 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="42" android:startY="44" android:endX="69" android:endY="67" android:type="linear">
+                <item android:color="#2563EB" android:offset="0.0" />
+                <item android:color="#06B6D4" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 右上角流光金 AI 四角星芒 (cx=73, cy=32) -->
+    <path android:pathData="M73,23.5 L75.2,29.8 L81.5,32 L75.2,34.2 L73,40.5 L70.8,34.2 L64.5,32 L70.8,29.8 Z">
+        <aapt:attr name="android:fillColor">
+            <gradient android:startX="65" android:startY="24" android:endX="81" android:endY="40" android:type="linear">
+                <item android:color="#FEF08A" android:offset="0.0" />
+                <item android:color="#F59E0B" android:offset="1.0" />
+            </gradient>
+        </aapt:attr>
+    </path>
+
+    <!-- 右侧小伴星 (cx=80, cy=41) -->
+    <path
+        android:fillColor="#FDE047"
+        android:pathData="M80,38 L80.8,40.2 L83,41 L80.8,41.8 L80,44 L79.2,41.8 L77,41 L79.2,40.2 Z" />
+</vector>

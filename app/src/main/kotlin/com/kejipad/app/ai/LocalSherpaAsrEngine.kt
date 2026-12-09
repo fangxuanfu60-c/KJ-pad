@@ -1,0 +1,700 @@
+﻿package com.kejipad.app.ai
+
+import android.content.Context
+import android.media.MediaCodec
+import android.media.MediaExtractor
+import android.media.MediaFormat
+import com.k2fsa.sherpa.onnx.OfflineModelConfig
+import com.k2fsa.sherpa.onnx.OfflinePunctuation
+import com.k2fsa.sherpa.onnx.OfflinePunctuationConfig
+import com.k2fsa.sherpa.onnx.OfflinePunctuationModelConfig
+import com.k2fsa.sherpa.onnx.OfflineRecognizer
+import com.k2fsa.sherpa.onnx.OfflineRecognizerConfig
+import com.k2fsa.sherpa.onnx.OfflineSenseVoiceModelConfig
+import com.kejipad.app.model.TranscriptSegment
+import kotlinx.coroutines.CancellationException
+import kotlinx.coroutines.CoroutineScope
+import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.Job
+import kotlinx.coroutines.SupervisorJob
+import kotlinx.coroutines.flow.MutableStateFlow
+import kotlinx.coroutines.flow.StateFlow
+import kotlinx.coroutines.flow.asStateFlow
+import kotlinx.coroutines.isActive
+import kotlinx.coroutines.launch
+import kotlinx.coroutines.withContext
+import okhttp3.OkHttpClient
+import okhttp3.Request
+import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
+import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
+import java.io.BufferedInputStream
+import java.io.ByteArrayOutputStream
+import java.io.File
+import java.io.FileInputStream
+import java.io.FileOutputStream
+import java.nio.ByteBuffer
+import java.nio.ByteOrder
+import java.util.concurrent.TimeUnit
+
+data class OfflineModelReadyFiles(
+    val rootDir: File,
+    val modelFile: File,
+    val tokensFile: File,
+    val totalBytes: Long
+)
+
+enum class OfflineDownloadPhase {
+    IDLE,
+    DOWNLOADING,
+    EXTRACTING,
+    READY,
+    ERROR
+}
+
+data class OfflineModelDownloadState(
+    val phase: OfflineDownloadPhase = OfflineDownloadPhase.IDLE,
+    val downloadedBytes: Long = 0L,
+    val totalBytes: Long = 0L,
+    val message: String = "",
+    val modelDirPath: String = ""
+) {
+    val progress: Float
+        get() = if (totalBytes > 0L) (downloadedBytes.toFloat() / totalBytes.toFloat()).coerceIn(0f, 1f) else 0f
+}
+
+/**
+ * 端侧离线免费语音识别引擎（Sherpa-ONNX + SenseVoice-small int8）：
+ * - 非强制安装：APK 仅含轻量推理运行时，约 228 MB 权重按需在设置页下载，支持自定义镜像与一键卸载；
+ * - 支持 WAV 快速直读与 M4A/AAC/MP3 MediaCodec 解码重采样至 16kHz 单声道；
+ * - 长音频按 25 秒安全滑窗分段推理并附精确 [MM:SS] 时间戳。
+ */
+object LocalSherpaAsrEngine {
+
+    const val DEFAULT_SENSEVOICE_INT8_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2"
+
+    const val DEFAULT_PUNCT_INT8_URL =
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12.tar.bz2"
+
+    private const val MODEL_SUBDIR = "offline_asr/sensevoice-int8"
+    private const val PUNCT_SUBDIR = "offline_asr/punct-ct-int8"
+    private const val TARGET_SAMPLE_RATE = 16_000
+    private const val CHUNK_SECONDS = 25
+    private const val MIN_MODEL_BYTES = 10L * 1024L * 1024L
+    private const val MIN_PUNCT_MODEL_BYTES = 5L * 1024L * 1024L
+
+    private val downloadScope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
+    private val recognizerLock = Any()
+    private val punctLock = Any()
+
+    @Volatile
+    private var cachedModelPath: String = ""
+
+    @Volatile
+    private var cachedRecognizer: OfflineRecognizer? = null
+
+    @Volatile
+    private var cachedPunctModelPath: String = ""
+
+    @Volatile
+    private var cachedPunctuator: OfflinePunctuation? = null
+
+    @Volatile
+    private var activeDownloadJob: Job? = null
+
+    @Volatile
+    private var activePunctDownloadJob: Job? = null
+
+    private val _downloadState = MutableStateFlow(OfflineModelDownloadState())
+    val downloadState: StateFlow<OfflineModelDownloadState> = _downloadState.asStateFlow()
+
+    private val _punctDownloadState = MutableStateFlow(OfflineModelDownloadState())
+    val punctDownloadState: StateFlow<OfflineModelDownloadState> = _punctDownloadState.asStateFlow()
+
+    private val downloadClient = OkHttpClient.Builder()
+        .connectTimeout(30, TimeUnit.SECONDS)
+        .readTimeout(120, TimeUnit.SECONDS)
+        .followRedirects(true)
+        .followSslRedirects(true)
+        .build()
+
+    fun defaultModelDir(context: Context): File = File(context.filesDir, MODEL_SUBDIR)
+
+    fun defaultPunctDir(context: Context): File = File(context.filesDir, PUNCT_SUBDIR)
+
+    fun resolveReadyPunctModelFile(dir: File): File? {
+        if (!dir.exists() || !dir.isDirectory) return null
+        val candidates = collectFilesDepth2(dir)
+        return candidates
+            .filter { f ->
+                val name = f.name.lowercase()
+                name.endsWith(".onnx") && (name.contains("int8") || name == "model.onnx") && f.length() >= MIN_PUNCT_MODEL_BYTES
+            }
+            .sortedByDescending { it.name.lowercase().contains("int8") }
+            .firstOrNull()
+            ?: candidates.firstOrNull { it.name.lowercase().endsWith(".onnx") && it.length() >= MIN_PUNCT_MODEL_BYTES }
+    }
+
+    /**
+     * 根据 SenseVoice 模型目录向上最多两级查找同级 `punct-ct-int8`（或子目录 `punct`）内的标点恢复 ONNX 文件。
+     */
+    fun resolveReadyPunctModelFileFromAsrDir(asrDir: File): File? {
+        val searchCandidates = buildList {
+            add(File(asrDir, "punct"))
+            asrDir.parentFile?.let { p1 ->
+                add(File(p1, "punct-ct-int8"))
+                p1.parentFile?.let { p2 -> add(File(p2, "punct-ct-int8")) }
+            }
+        }
+        return searchCandidates.firstNotNullOfOrNull { resolveReadyPunctModelFile(it) }
+    }
+
+    /**
+     * 在给定目录（含最多 2 层子目录）中定位合法的 SenseVoice ONNX 权重与 tokens.txt。
+     */
+    fun resolveReadyModelFiles(dir: File): OfflineModelReadyFiles? {
+        if (!dir.exists() || !dir.isDirectory) return null
+        val candidates = collectFilesDepth2(dir)
+        val modelFile = candidates
+            .filter { f ->
+                val name = f.name.lowercase()
+                name.endsWith(".onnx") && (name.contains("int8") || name == "model.onnx") && f.length() >= MIN_MODEL_BYTES
+            }
+            .sortedByDescending { it.name.lowercase().contains("int8") }
+            .firstOrNull()
+            ?: candidates.firstOrNull { it.name.lowercase().endsWith(".onnx") && it.length() >= MIN_MODEL_BYTES }
+            ?: return null
+
+        val tokensFile = File(modelFile.parentFile, "tokens.txt").takeIf { it.exists() && it.length() > 100L }
+            ?: candidates.firstOrNull { it.name.equals("tokens.txt", ignoreCase = true) && it.length() > 100L }
+            ?: return null
+
+        val totalSize = modelFile.length() + tokensFile.length()
+        return OfflineModelReadyFiles(
+            rootDir = modelFile.parentFile ?: dir,
+            modelFile = modelFile,
+            tokensFile = tokensFile,
+            totalBytes = totalSize
+        )
+    }
+
+    private fun collectFilesDepth2(root: File): List<File> {
+        val result = mutableListOf<File>()
+        root.listFiles()?.forEach { f1 ->
+            if (f1.isFile) {
+                result.add(f1)
+            } else if (f1.isDirectory) {
+                f1.listFiles()?.forEach { f2 ->
+                    if (f2.isFile) result.add(f2)
+                    else if (f2.isDirectory) {
+                        f2.listFiles()?.filter { it.isFile }?.let { result.addAll(it) }
+                    }
+                }
+            }
+        }
+        return result
+    }
+
+    fun startDownloadModel(
+        context: Context,
+        downloadUrl: String = DEFAULT_SENSEVOICE_INT8_URL,
+        onReady: (String) -> Unit = {}
+    ) {
+        if (activeDownloadJob?.isActive == true) return
+        val cleanUrl = downloadUrl.trim().ifBlank { DEFAULT_SENSEVOICE_INT8_URL }
+        val appCtx = context.applicationContext
+        activeDownloadJob = launchTarBz2Download(
+            cleanUrl = cleanUrl,
+            targetDir = defaultModelDir(appCtx),
+            tmpArchive = File(appCtx.cacheDir, "sensevoice_int8_download.tar.bz2"),
+            tmpExtractDir = File(appCtx.filesDir, "${MODEL_SUBDIR}_tmp_${System.currentTimeMillis()}"),
+            stateFlow = _downloadState,
+            connectingMsg = "正在连接模型源并拉取 SenseVoice-small (int8)…",
+            extractingMsg = "下载完成，正在解压 SenseVoice ONNX 权重文件…",
+            verifyAndSummarize = { dir ->
+                val verified = resolveReadyModelFiles(dir)
+                    ?: error("压缩包内未找到有效的 model.int8.onnx 与 tokens.txt")
+                releaseCachedRecognizer()
+                verified.totalBytes
+            },
+            readyMessage = { totalBytes -> "SenseVoice-small 离线模型已就绪（${formatMb(totalBytes)}）" },
+            resolveFinalDir = { targetDir ->
+                resolveReadyModelFiles(targetDir)?.rootDir ?: targetDir
+            },
+            onReady = onReady
+        )
+    }
+
+    fun startDownloadPunctModel(
+        context: Context,
+        downloadUrl: String = DEFAULT_PUNCT_INT8_URL,
+        onReady: (String) -> Unit = {}
+    ) {
+        if (activePunctDownloadJob?.isActive == true) return
+        val cleanUrl = downloadUrl.trim().ifBlank { DEFAULT_PUNCT_INT8_URL }
+        val appCtx = context.applicationContext
+        activePunctDownloadJob = launchTarBz2Download(
+            cleanUrl = cleanUrl,
+            targetDir = defaultPunctDir(appCtx),
+            tmpArchive = File(appCtx.cacheDir, "punct_ct_int8_download.tar.bz2"),
+            tmpExtractDir = File(appCtx.filesDir, "${PUNCT_SUBDIR}_tmp_${System.currentTimeMillis()}"),
+            stateFlow = _punctDownloadState,
+            connectingMsg = "正在连接模型源并拉取离线标点模型 (ct-transformer int8)…",
+            extractingMsg = "下载完成，正在解压 ct-transformer ONNX 标点权重…",
+            verifyAndSummarize = { dir ->
+                val punctFile = resolveReadyPunctModelFile(dir)
+                    ?: error("压缩包内未找到有效的标点 model.int8.onnx 文件")
+                releaseCachedPunctuator()
+                punctFile.length()
+            },
+            readyMessage = { totalBytes -> "离线标点模型已就绪（${formatMb(totalBytes)}）" },
+            resolveFinalDir = { targetDir ->
+                resolveReadyPunctModelFile(targetDir)?.parentFile ?: targetDir
+            },
+            onReady = onReady
+        )
+    }
+
+    private fun launchTarBz2Download(
+        cleanUrl: String,
+        targetDir: File,
+        tmpArchive: File,
+        tmpExtractDir: File,
+        stateFlow: MutableStateFlow<OfflineModelDownloadState>,
+        connectingMsg: String,
+        extractingMsg: String,
+        verifyAndSummarize: (File) -> Long,
+        readyMessage: (Long) -> String,
+        resolveFinalDir: (File) -> File,
+        onReady: (String) -> Unit
+    ): Job = downloadScope.launch {
+        try {
+            stateFlow.value = OfflineModelDownloadState(
+                phase = OfflineDownloadPhase.DOWNLOADING,
+                message = connectingMsg
+            )
+            val req = Request.Builder().url(cleanUrl).build()
+            downloadClient.newCall(req).execute().use { resp ->
+                if (!resp.isSuccessful) {
+                    error("模型下载 HTTP ${resp.code}（${resp.request.url.host}，国内网络可尝试填写 GitHub 镜像加速链接）")
+                }
+                val body = resp.body ?: error("模型响应体为空")
+                val total = body.contentLength().coerceAtLeast(0L)
+                var readTotal = 0L
+                var lastEmit = 0L
+                tmpArchive.parentFile?.mkdirs()
+                FileOutputStream(tmpArchive).use { fos ->
+                    body.byteStream().use { inp ->
+                        val buf = ByteArray(64 * 1024)
+                        while (true) {
+                            if (!isActive) throw CancellationException("用户取消下载")
+                            val n = inp.read(buf)
+                            if (n <= 0) break
+                            fos.write(buf, 0, n)
+                            readTotal += n
+                            val now = System.currentTimeMillis()
+                            if (now - lastEmit >= 200L) {
+                                lastEmit = now
+                                stateFlow.value = OfflineModelDownloadState(
+                                    phase = OfflineDownloadPhase.DOWNLOADING,
+                                    downloadedBytes = readTotal,
+                                    totalBytes = total,
+                                    message = formatDownloadProgress(readTotal, total)
+                                )
+                            }
+                        }
+                    }
+                }
+            }
+
+            stateFlow.value = OfflineModelDownloadState(
+                phase = OfflineDownloadPhase.EXTRACTING,
+                downloadedBytes = tmpArchive.length(),
+                totalBytes = tmpArchive.length(),
+                message = extractingMsg
+            )
+            extractTarBz2Safely(tmpArchive, tmpExtractDir)
+
+            val verifiedBytes = verifyAndSummarize(tmpExtractDir)
+
+            if (targetDir.exists()) targetDir.deleteRecursively()
+            targetDir.parentFile?.mkdirs()
+            if (!tmpExtractDir.renameTo(targetDir)) {
+                tmpExtractDir.copyRecursively(targetDir, overwrite = true)
+                tmpExtractDir.deleteRecursively()
+            }
+            val finalDir = resolveFinalDir(targetDir)
+            stateFlow.value = OfflineModelDownloadState(
+                phase = OfflineDownloadPhase.READY,
+                downloadedBytes = verifiedBytes,
+                totalBytes = verifiedBytes,
+                message = readyMessage(verifiedBytes),
+                modelDirPath = finalDir.absolutePath
+            )
+            onReady(finalDir.absolutePath)
+        } catch (ce: CancellationException) {
+            runCatching { tmpExtractDir.deleteRecursively() }
+            stateFlow.value = OfflineModelDownloadState(
+                phase = OfflineDownloadPhase.IDLE,
+                message = "已取消模型下载"
+            )
+        } catch (t: Throwable) {
+            runCatching { tmpExtractDir.deleteRecursively() }
+            stateFlow.value = OfflineModelDownloadState(
+                phase = OfflineDownloadPhase.ERROR,
+                message = "下载或解压失败：${t.message ?: "网络异常"}"
+            )
+        } finally {
+            runCatching { if (tmpArchive.exists()) tmpArchive.delete() }
+        }
+    }
+
+    fun cancelDownload() {
+        activeDownloadJob?.cancel()
+        activeDownloadJob = null
+    }
+
+    fun cancelPunctDownload() {
+        activePunctDownloadJob?.cancel()
+        activePunctDownloadJob = null
+    }
+
+    fun deleteDownloadedModel(context: Context, customDirPath: String = ""): Boolean {
+        cancelDownload()
+        releaseCachedRecognizer()
+        val deletedDefault = runCatching {
+            val d = defaultModelDir(context)
+            if (d.exists()) d.deleteRecursively() else true
+        }.getOrDefault(false)
+        if (customDirPath.isNotBlank()) {
+            val custom = File(customDirPath)
+            if (custom.exists() && custom.absolutePath.startsWith(context.filesDir.absolutePath)) {
+                runCatching { custom.deleteRecursively() }
+            }
+        }
+        _downloadState.value = OfflineModelDownloadState(
+            phase = OfflineDownloadPhase.IDLE,
+            message = "已卸载离线语音模型并释放本地空间"
+        )
+        return deletedDefault
+    }
+
+    fun deleteDownloadedPunctModel(context: Context): Boolean {
+        cancelPunctDownload()
+        releaseCachedPunctuator()
+        val deleted = runCatching {
+            val d = defaultPunctDir(context)
+            if (d.exists()) d.deleteRecursively() else true
+        }.getOrDefault(false)
+        _punctDownloadState.value = OfflineModelDownloadState(
+            phase = OfflineDownloadPhase.IDLE,
+            message = "已卸载离线标点模型并释放本地空间"
+        )
+        return deleted
+    }
+
+    fun releaseCachedRecognizer() {
+        synchronized(recognizerLock) {
+            runCatching { cachedRecognizer?.release() }
+            cachedRecognizer = null
+            cachedModelPath = ""
+        }
+        releaseCachedPunctuator()
+    }
+
+    fun releaseCachedPunctuator() {
+        synchronized(punctLock) {
+            runCatching { cachedPunctuator?.release() }
+            cachedPunctuator = null
+            cachedPunctModelPath = ""
+        }
+    }
+
+    private fun extractTarBz2Safely(archiveFile: File, destDir: File) {
+        destDir.mkdirs()
+        val destCanonical = destDir.canonicalPath
+        FileInputStream(archiveFile).use { fis ->
+            BufferedInputStream(fis, 64 * 1024).use { bis ->
+                BZip2CompressorInputStream(bis).use { bzis ->
+                    TarArchiveInputStream(bzis).use { tis ->
+                        var entry = tis.nextEntry
+                        while (entry != null) {
+                            val outFile = File(destDir, entry.name)
+                            if (!outFile.canonicalPath.startsWith(destCanonical)) {
+                                error("检测到非法压缩包路径：${entry.name}")
+                            }
+                            if (entry.isDirectory) {
+                                outFile.mkdirs()
+                            } else {
+                                outFile.parentFile?.mkdirs()
+                                FileOutputStream(outFile).use { fos ->
+                                    tis.copyTo(fos, 64 * 1024)
+                                }
+                            }
+                            entry = tis.nextEntry
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    private fun getOrCreateRecognizer(files: OfflineModelReadyFiles): OfflineRecognizer {
+        synchronized(recognizerLock) {
+            val existing = cachedRecognizer
+            if (existing != null && cachedModelPath == files.modelFile.absolutePath) {
+                return existing
+            }
+            runCatching { existing?.release() }
+            val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
+            val senseVoice = OfflineSenseVoiceModelConfig(
+                model = files.modelFile.absolutePath,
+                language = "auto",
+                useInverseTextNormalization = true
+            )
+            val modelCfg = OfflineModelConfig(
+                senseVoice = senseVoice,
+                tokens = files.tokensFile.absolutePath,
+                numThreads = threads,
+                debug = false,
+                provider = "cpu"
+            )
+            val recCfg = OfflineRecognizerConfig(modelConfig = modelCfg)
+            val created = OfflineRecognizer(assetManager = null, config = recCfg)
+            cachedRecognizer = created
+            cachedModelPath = files.modelFile.absolutePath
+            return created
+        }
+    }
+
+    private fun getOrCreatePunctuator(punctModelFile: File): OfflinePunctuation {
+        synchronized(punctLock) {
+            val existing = cachedPunctuator
+            if (existing != null && cachedPunctModelPath == punctModelFile.absolutePath) {
+                return existing
+            }
+            runCatching { existing?.release() }
+            val modelCfg = OfflinePunctuationModelConfig(
+                ctTransformer = punctModelFile.absolutePath,
+                numThreads = 2,
+                debug = false,
+                provider = "cpu"
+            )
+            val created = OfflinePunctuation(
+                assetManager = null,
+                config = OfflinePunctuationConfig(model = modelCfg)
+            )
+            cachedPunctuator = created
+            cachedPunctModelPath = punctModelFile.absolutePath
+            return created
+        }
+    }
+
+    /**
+     * 使用端侧 SenseVoice 离线识别完整音频文件（支持 .wav 与 .m4a/.aac/.mp3），返回带时间戳分段文本。
+     */
+    suspend fun transcribeAudioFile(
+        modelDir: File,
+        audioFile: File
+    ): List<TranscriptSegment> = withContext(Dispatchers.IO) {
+        val ready = resolveReadyModelFiles(modelDir)
+            ?: error("端侧离线语音模型未下载或目录无效，请前往「设置 → 语音转文字 ASR」下载 SenseVoice 模型")
+        if (!audioFile.exists() || audioFile.length() == 0L) {
+            error("音频文件不存在或为空：${audioFile.name}")
+        }
+        val samples = if (audioFile.extension.equals("wav", ignoreCase = true)) {
+            decodeWavTo16kMonoFloat(audioFile)
+        } else {
+            decodeCompressedAudioTo16kMonoFloat(audioFile)
+        }
+        if (samples.isEmpty()) return@withContext emptyList()
+
+        val recognizer = getOrCreateRecognizer(ready)
+        val punctuator = resolveReadyPunctModelFileFromAsrDir(ready.rootDir)
+            ?: resolveReadyPunctModelFileFromAsrDir(modelDir)
+        val punctEngine = punctuator?.let { pf -> runCatching { getOrCreatePunctuator(pf) }.getOrNull() }
+        val chunkLen = TARGET_SAMPLE_RATE * CHUNK_SECONDS
+        val segments = mutableListOf<TranscriptSegment>()
+        var offset = 0
+        while (offset < samples.size) {
+            val end = (offset + chunkLen).coerceAtMost(samples.size)
+            val slice = samples.copyOfRange(offset, end)
+            val startSec = offset / TARGET_SAMPLE_RATE
+            val stream = recognizer.createStream()
+            try {
+                stream.acceptWaveform(slice, TARGET_SAMPLE_RATE)
+                recognizer.decode(stream)
+                val rawText = recognizer.getResult(stream).text.trim()
+                val cleaned = cleanSenseVoiceOutput(rawText)
+                val finalOutput = if (cleaned.isNotBlank() && punctEngine != null) {
+                    runCatching { punctEngine.addPunctuation(cleaned).trim().ifBlank { cleaned } }
+                        .getOrDefault(cleaned)
+                } else {
+                    cleaned
+                }
+                if (finalOutput.isNotBlank()) {
+                    segments.add(TranscriptSegment(timeSec = startSec, text = finalOutput))
+                }
+            } finally {
+                runCatching { stream.release() }
+            }
+            offset = end
+        }
+        segments
+    }
+
+    internal fun cleanSenseVoiceOutput(raw: String): String {
+        return raw
+            .replace(Regex("<\\|[^|]+\\|>"), "")
+            .replace(Regex("\\s{2,}"), " ")
+            .trim()
+    }
+
+    internal fun pcm16LeBytesToMono16kFloat(
+        pcmBytes: ByteArray,
+        sampleRate: Int,
+        channels: Int
+    ): FloatArray {
+        val ch = channels.coerceAtLeast(1)
+        val frameBytes = ch * 2
+        val totalFrames = pcmBytes.size / frameBytes
+        if (totalFrames <= 0) return FloatArray(0)
+        val bb = ByteBuffer.wrap(pcmBytes).order(ByteOrder.LITTLE_ENDIAN)
+        val mono = FloatArray(totalFrames)
+        for (i in 0 until totalFrames) {
+            var acc = 0f
+            for (c in 0 until ch) {
+                acc += bb.getShort(i * frameBytes + c * 2).toFloat() / 32768f
+            }
+            mono[i] = (acc / ch).coerceIn(-1f, 1f)
+        }
+        if (sampleRate == TARGET_SAMPLE_RATE || sampleRate <= 0) return mono
+        val outLen = ((totalFrames.toLong() * TARGET_SAMPLE_RATE) / sampleRate).toInt().coerceAtLeast(1)
+        val resampled = FloatArray(outLen)
+        val ratio = sampleRate.toDouble() / TARGET_SAMPLE_RATE.toDouble()
+        for (i in 0 until outLen) {
+            val srcPos = i * ratio
+            val idx0 = srcPos.toInt().coerceIn(0, totalFrames - 1)
+            val idx1 = (idx0 + 1).coerceIn(0, totalFrames - 1)
+            val frac = (srcPos - idx0).toFloat()
+            resampled[i] = mono[idx0] * (1f - frac) + mono[idx1] * frac
+        }
+        return resampled
+    }
+
+    private fun decodeWavTo16kMonoFloat(wavFile: File): FloatArray {
+        val bytes = wavFile.readBytes()
+        if (bytes.size <= 44) return FloatArray(0)
+        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
+        val channels = bb.getShort(22).toInt().coerceAtLeast(1)
+        val sampleRate = bb.getInt(24).coerceAtLeast(8000)
+        var dataOffset = 12
+        var dataLen = bytes.size - 44
+        while (dataOffset + 8 <= bytes.size) {
+            val chunkId = String(bytes, dataOffset, 4, Charsets.US_ASCII)
+            val chunkSize = bb.getInt(dataOffset + 4).coerceAtLeast(0)
+            if (chunkId == "data") {
+                dataOffset += 8
+                dataLen = chunkSize.coerceAtMost(bytes.size - dataOffset)
+                break
+            }
+            dataOffset += 8 + chunkSize
+        }
+        if (dataOffset >= bytes.size || dataLen <= 0) {
+            dataOffset = 44
+            dataLen = bytes.size - 44
+        }
+        val pcm = bytes.copyOfRange(dataOffset, (dataOffset + dataLen).coerceAtMost(bytes.size))
+        return pcm16LeBytesToMono16kFloat(pcm, sampleRate, channels)
+    }
+
+    private fun decodeCompressedAudioTo16kMonoFloat(audioFile: File): FloatArray {
+        val extractor = MediaExtractor()
+        var codec: MediaCodec? = null
+        try {
+            extractor.setDataSource(audioFile.absolutePath)
+            var trackIdx = -1
+            var format: MediaFormat? = null
+            for (i in 0 until extractor.trackCount) {
+                val f = extractor.getTrackFormat(i)
+                val mime = f.getString(MediaFormat.KEY_MIME).orEmpty()
+                if (mime.startsWith("audio/")) {
+                    trackIdx = i
+                    format = f
+                    break
+                }
+            }
+            if (trackIdx < 0 || format == null) error("音频文件中未找到有效音轨")
+            extractor.selectTrack(trackIdx)
+            val mime = format.getString(MediaFormat.KEY_MIME) ?: error("无法识别音频编码格式")
+            var outSampleRate = if (format.containsKey(MediaFormat.KEY_SAMPLE_RATE)) format.getInteger(MediaFormat.KEY_SAMPLE_RATE) else TARGET_SAMPLE_RATE
+            var outChannels = if (format.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) format.getInteger(MediaFormat.KEY_CHANNEL_COUNT) else 1
+
+            codec = MediaCodec.createDecoderByType(mime)
+            codec.configure(format, null, null, 0)
+            codec.start()
+
+            val pcmOut = ByteArrayOutputStream()
+            val info = MediaCodec.BufferInfo()
+            var sawInputEos = false
+            var sawOutputEos = false
+
+            while (!sawOutputEos) {
+                if (!sawInputEos) {
+                    val inIdx = codec.dequeueInputBuffer(10_000L)
+                    if (inIdx >= 0) {
+                        val inBuf = codec.getInputBuffer(inIdx)
+                        if (inBuf != null) {
+                            val sampleSize = extractor.readSampleData(inBuf, 0)
+                            if (sampleSize < 0) {
+                                codec.queueInputBuffer(inIdx, 0, 0, 0L, MediaCodec.BUFFER_FLAG_END_OF_STREAM)
+                                sawInputEos = true
+                            } else {
+                                codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                extractor.advance()
+                            }
+                        }
+                    }
+                }
+                val outIdx = codec.dequeueOutputBuffer(info, 10_000L)
+                when {
+                    outIdx >= 0 -> {
+                        val outBuf = codec.getOutputBuffer(outIdx)
+                        if (outBuf != null && info.size > 0) {
+                            outBuf.position(info.offset)
+                            outBuf.limit(info.offset + info.size)
+                            val chunk = ByteArray(info.size)
+                            outBuf.get(chunk)
+                            pcmOut.write(chunk)
+                        }
+                        codec.releaseOutputBuffer(outIdx, false)
+                        if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
+                            sawOutputEos = true
+                        }
+                    }
+                    outIdx == MediaCodec.INFO_OUTPUT_FORMAT_CHANGED -> {
+                        val nf = codec.outputFormat
+                        if (nf.containsKey(MediaFormat.KEY_SAMPLE_RATE)) outSampleRate = nf.getInteger(MediaFormat.KEY_SAMPLE_RATE)
+                        if (nf.containsKey(MediaFormat.KEY_CHANNEL_COUNT)) outChannels = nf.getInteger(MediaFormat.KEY_CHANNEL_COUNT)
+                    }
+                }
+            }
+            return pcm16LeBytesToMono16kFloat(pcmOut.toByteArray(), outSampleRate, outChannels)
+        } finally {
+            runCatching { codec?.stop() }
+            runCatching { codec?.release() }
+            runCatching { extractor.release() }
+        }
+    }
+
+    private fun formatDownloadProgress(done: Long, total: Long): String {
+        return if (total > 0L) {
+            val pct = ((done * 100L) / total).toInt().coerceIn(0, 100)
+            "正在下载模型：$pct%（${formatMb(done)} / ${formatMb(total)}）"
+        } else {
+            "正在下载模型：${formatMb(done)}"
+        }
+    }
+
+    fun formatMb(bytes: Long): String = String.format(java.util.Locale.US, "%.1f MB", bytes / (1024f * 1024f))
+}

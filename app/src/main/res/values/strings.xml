@@ -1,0 +1,9 @@
+<resources>
+    <string name="app_name">课记 Pad</string>
+    <string name="widget_default_title">课记 Pad · 第 13 周</string>
+    <string name="widget_default_subtitle">课前 3 分钟自动弹窗守护中</string>
+    <string name="widget_btn_refresh">刷新</string>
+    <string name="widget_empty_text">本周暂无排课，点击进入课记 Pad 管理课表</string>
+    <string name="widget_day_placeholder">周一</string>
+    <string name="widget_courses_placeholder">今日无课</string>
+</resources>
