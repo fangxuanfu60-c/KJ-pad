@@ -14,6 +14,13 @@
 - **手机伴侣端远程拍照**：通过 `:companion` 与 `:protocol` 模块支持手机端与平板端局域网扫码配对、远程拍照传图。
 - **多格式导出**：支持笔记与图表导出（含 `.docx` 等格式）。
 
+## 下载与安装
+
+前往 [Releases](https://github.com/fangxuanfu60-c/KJ-pad/releases/latest) 直接下载预编译 APK（Android 8.0+ / API 26+）：
+
+- `KJ-pad-v1.0.0-debug.apk`：平板主端应用
+- `KJ-pad-companion-v1.0.0-debug.apk`：手机拍照助手伴侣端（可选，用于局域网/蓝牙配对远程拍照传图）
+
 ## 项目结构
 
 ```text
