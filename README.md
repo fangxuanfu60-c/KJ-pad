@@ -32,8 +32,8 @@
 
 前往 [Releases](https://github.com/fangxuanfu60-c/KJ-pad/releases/latest) 直接下载预编译 APK（要求 Android 8.0+ / API 26+）：
 
-- **`KJ-pad-v1.0.0-debug.apk` / 最新版主端 APK**：平板主端应用（核心课堂自动听记、AI 问答、知识库与导出）
-- **`KJ-pad-companion-v1.0.0-debug.apk` / 最新版伴侣端 APK**：手机拍照助手伴侣端（可选，用于平板不方便举起拍照时，通过手机局域网/蓝牙配对远程拍黑板/PPT 并直传平板）
+- **`KJ-pad-v1.0.1-debug.apk` / 最新版主端 APK**：平板主端应用（核心课堂自动听记、AI 问答、知识库与导出）
+- **`KJ-pad-companion-v1.0.1-debug.apk` / 最新版伴侣端 APK**：手机拍照助手伴侣端（可选，用于平板不方便举起拍照时，通过手机局域网/蓝牙配对远程拍黑板/PPT 并直传平板）
 
 ---
 
