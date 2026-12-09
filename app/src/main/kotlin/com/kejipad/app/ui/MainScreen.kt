@@ -55,6 +55,18 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Brush
 import androidx.compose.ui.graphics.Color
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.ui.input.pointer.PointerEventPass
+import androidx.compose.ui.input.pointer.pointerInput
+import androidx.compose.ui.layout.LayoutCoordinates
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.platform.LocalDensity
+import androidx.compose.ui.platform.LocalFocusManager
+import androidx.compose.runtime.CompositionLocalProvider
+import com.kejipad.app.ui.components.LocalSelectionClearController
+import com.kejipad.app.ui.components.SelectionClearController
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.layout.layout
 import androidx.compose.ui.platform.LocalContext
@@ -134,13 +146,49 @@ fun MainAppScreen(
         )
     }
 
-    BoxWithConstraints(
-        modifier = Modifier
-            .fillMaxSize()
-            .background(MaterialTheme.colorScheme.background)
-            .systemBarsPadding()
-            .imePadding()
-    ) {
+    val selectionClearController = remember { SelectionClearController() }
+    val focusManager = LocalFocusManager.current
+    val density = LocalDensity.current
+    var rootCoords by remember { mutableStateOf<LayoutCoordinates?>(null) }
+
+    LaunchedEffect(selectedTab) {
+        selectionClearController.clearIfActive()
+        focusManager.clearFocus(force = true)
+    }
+
+    CompositionLocalProvider(LocalSelectionClearController provides selectionClearController) {
+        BoxWithConstraints(
+            modifier = Modifier
+                .fillMaxSize()
+                .background(MaterialTheme.colorScheme.background)
+                .systemBarsPadding()
+                .imePadding()
+                .onGloballyPositioned { coords ->
+                    if (coords.isAttached) rootCoords = coords
+                }
+                .pointerInput(selectionClearController, density) {
+                    val handleMarginPx = with(density) { 40.dp.toPx() }
+                    awaitEachGesture {
+                        val down = awaitFirstDown(requireUnconsumed = false, pass = PointerEventPass.Initial)
+                        val activeCoords = selectionClearController.activeCoords
+                        val rCoords = rootCoords
+                        if (selectionClearController.activeSession != null) {
+                            val insideActive = if (activeCoords != null && activeCoords.isAttached && rCoords != null && rCoords.isAttached) {
+                                val winPos = rCoords.localToWindow(down.position)
+                                val rect = activeCoords.boundsInWindow()
+                                winPos.x >= rect.left - handleMarginPx &&
+                                    winPos.x <= rect.right + handleMarginPx &&
+                                    winPos.y >= rect.top - handleMarginPx &&
+                                    winPos.y <= rect.bottom + handleMarginPx
+                            } else false
+                            if (!insideActive) {
+                                selectionClearController.clearIfActive()
+                                focusManager.clearFocus(force = true)
+                            }
+                        }
+                    }
+                }
+        ) {
         val isTabletWide = maxWidth >= KeJiLayout.NavigationRailWindowMin
 
         if (isTabletWide) {
@@ -301,6 +349,7 @@ fun MainAppScreen(
                 }
             }
         }
+    }
     }
 }
 

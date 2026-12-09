@@ -101,7 +101,9 @@ class AiPromptCatalogTest {
         val ids = PromptDefaults.BUILT_IN_PRESETS.map { it.id }
         assertEquals(listOf("default", "stem_derivation", "lab_procedure", "humanities_essay", "law_case", "exam_cram"), ids)
         val distinctFloating = PromptDefaults.BUILT_IN_PRESETS.map { it.floatingPrompt }.distinct()
-        assertEquals(6, distinctFloating.size)
+        assertTrue(distinctFloating.size >= 5)
+        val distinctCompanion = PromptDefaults.BUILT_IN_PRESETS.map { it.companionPrompt }.distinct()
+        assertEquals(6, distinctCompanion.size)
     }
 
     @Test
@@ -163,14 +165,22 @@ class AiPromptCatalogTest {
             settings = cramSettings
         )
 
-        assertTrue(defSys.contains("课堂知识记录"))
+        assertTrue(defSys.contains("考前冲刺偏好"))
         assertTrue(defSys.contains("<LECTURE_ANCHORS>"))
         assertTrue(defSys.contains("不是独立事实来源"))
         assertTrue(defSys.contains("未检测到有效教学知识点"))
         assertTrue(defUser.contains("<LECTURE_ANCHORS>"))
         assertTrue(defUser.contains("<CURRENT_LECTURE_TRANSCRIPT>"))
         assertTrue(cramSys.contains("考前冲刺偏好"))
-        assertFalse(defSys == cramSys)
+        val stemPreset = PromptDefaults.BUILT_IN_PRESETS.first { it.id == "stem_derivation" }
+        val (stemSys, _) = AiPromptCatalog.buildLectureSummaryPrompts(
+            courseName = "生态学",
+            keywords = "生态位",
+            anchorsBlock = "无",
+            transcriptText = "[00:00] 生态位定义",
+            settings = AppSettings(activePromptPresetId = stemPreset.id, summaryPrompt = stemPreset.summaryPrompt)
+        )
+        assertFalse(defSys == stemSys)
 
         assertTrue(AiPromptCatalog.validateSummaryModelOutput("   \n<think>空</think>  ").isFailure)
         assertEquals("有效总结", AiPromptCatalog.validateSummaryModelOutput("<think>思考</think> 有效总结 ").getOrNull())

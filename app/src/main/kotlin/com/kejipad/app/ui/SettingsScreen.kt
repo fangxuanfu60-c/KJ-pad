@@ -38,6 +38,7 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Edit
+import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Security
 import androidx.compose.material.icons.filled.Tune
@@ -46,6 +47,8 @@ import com.kejipad.app.ui.components.showWeekMondayDatePicker
 import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
+import androidx.compose.material3.DropdownMenu
+import androidx.compose.material3.DropdownMenuItem
 import androidx.compose.material3.FilterChip
 import androidx.compose.material3.HorizontalDivider
 import androidx.compose.material3.Icon
@@ -128,6 +131,36 @@ fun SettingsScreen(
     var refreshTick by remember { mutableIntStateOf(0) }
     var pendingProfileTarget by remember { mutableStateOf<String?>(null) } // "llm" / "vision" / "asr"
     var profileNameDraft by remember { mutableStateOf("") }
+    var newProfUrlDraft by remember { mutableStateOf("") }
+    var newProfModelDraft by remember { mutableStateOf("") }
+    var newProfKeyDraft by remember { mutableStateOf("") }
+    var activeLlmProfileId by remember {
+        mutableStateOf(
+            settings.savedModelProfiles.firstOrNull {
+                it.targetType == "llm" &&
+                    it.baseUrl.trim() == settings.deepseekBaseUrl.trim() &&
+                    it.model.trim() == settings.deepseekModel.trim()
+            }?.id
+        )
+    }
+    var activeVisionProfileId by remember {
+        mutableStateOf(
+            settings.savedModelProfiles.firstOrNull {
+                it.targetType == "vision" &&
+                    it.baseUrl.trim() == settings.visionBaseUrl.trim() &&
+                    it.model.trim() == settings.visionModel.trim()
+            }?.id
+        )
+    }
+    var activeAsrProfileId by remember {
+        mutableStateOf(
+            settings.savedModelProfiles.firstOrNull {
+                it.targetType == "asr" &&
+                    it.baseUrl.trim() == settings.asrBaseUrl.trim() &&
+                    it.model.trim() == settings.asrModel.trim()
+            }?.id
+        )
+    }
     var editingProfile by remember { mutableStateOf<SavedModelProfile?>(null) }
     var deletingProfile by remember { mutableStateOf<SavedModelProfile?>(null) }
     var editProfName by remember { mutableStateOf("") }
@@ -139,32 +172,64 @@ fun SettingsScreen(
     var editProfLiveMode by remember { mutableStateOf("dashscope_ws") }
     var editProfLiveModel by remember { mutableStateOf("paraformer-realtime-v2") }
 
-    fun buildLlmDraftSettings(): AppSettings = settings.copy(
-        deepseekBaseUrl = dsUrl.trim(),
-        deepseekApiKey = dsKey.trim(),
-        deepseekModel = dsModel.trim(),
-        visionModel = visionModel.trim(),
-        visionBaseUrl = visionBaseUrl.trim(),
-        visionApiKey = visionApiKey.trim(),
-        tavilyApiKey = tavilyKey.trim()
-    )
+    fun buildLlmDraftSettings(): AppSettings {
+        val syncedProfiles = settings.savedModelProfiles.map { p ->
+            when {
+                p.targetType == "llm" &&
+                    p.baseUrl.trim() == dsUrl.trim() &&
+                    p.model.trim() == dsModel.trim() -> p.copy(apiKey = dsKey.trim())
+                p.targetType == "vision" &&
+                    p.baseUrl.trim() == visionBaseUrl.trim() &&
+                    p.model.trim() == visionModel.trim() -> p.copy(apiKey = visionApiKey.trim())
+                else -> p
+            }
+        }
+        return settings.copy(
+            deepseekBaseUrl = dsUrl.trim(),
+            deepseekApiKey = dsKey.trim(),
+            deepseekModel = dsModel.trim(),
+            visionModel = visionModel.trim(),
+            visionBaseUrl = visionBaseUrl.trim(),
+            visionApiKey = visionApiKey.trim(),
+            tavilyApiKey = tavilyKey.trim(),
+            savedModelProfiles = syncedProfiles
+        )
+    }
 
     fun saveLlmSettings() {
         AppRepository.updateSettings(context, buildLlmDraftSettings(), reschedule = false)
         Toast.makeText(context, "已保存大模型、视觉与联网配置", Toast.LENGTH_SHORT).show()
     }
 
-    fun buildAsrDraftSettings(): AppSettings = settings.copy(
-        asrEngineMode = asrEngineMode,
-        localAsrModelDir = localAsrModelDir.trim(),
-        asrBaseUrl = asrUrl.trim(),
-        asrApiKey = asrKey.trim(),
-        asrAppId = asrAppId.trim(),
-        asrApiSecret = asrSecret.trim(),
-        asrModel = asrModel.trim(),
-        liveAsrMode = liveAsrMode,
-        liveAsrModel = liveAsrModel.trim().ifBlank { "paraformer-realtime-v2" }
-    )
+    fun buildAsrDraftSettings(): AppSettings {
+        val effLiveModel = liveAsrModel.trim().ifBlank { "paraformer-realtime-v2" }
+        val syncedProfiles = settings.savedModelProfiles.map { p ->
+            if (p.targetType == "asr" &&
+                p.baseUrl.trim() == asrUrl.trim() &&
+                p.model.trim() == asrModel.trim()
+            ) {
+                p.copy(
+                    apiKey = asrKey.trim(),
+                    appId = asrAppId.trim(),
+                    apiSecret = asrSecret.trim(),
+                    liveAsrMode = liveAsrMode,
+                    liveAsrModel = effLiveModel
+                )
+            } else p
+        }
+        return settings.copy(
+            asrEngineMode = asrEngineMode,
+            localAsrModelDir = localAsrModelDir.trim(),
+            asrBaseUrl = asrUrl.trim(),
+            asrApiKey = asrKey.trim(),
+            asrAppId = asrAppId.trim(),
+            asrApiSecret = asrSecret.trim(),
+            asrModel = asrModel.trim(),
+            liveAsrMode = liveAsrMode,
+            liveAsrModel = effLiveModel,
+            savedModelProfiles = syncedProfiles
+        )
+    }
 
     fun saveAsrSettings() {
         AppRepository.updateSettings(context, buildAsrDraftSettings(), reschedule = false)
@@ -176,6 +241,7 @@ fun SettingsScreen(
     val asrProfiles = settings.savedModelProfiles.filter { it.targetType == "asr" }
 
     fun applyVisionProfile(p: SavedModelProfile) {
+        activeVisionProfileId = p.id
         visionBaseUrl = p.baseUrl
         visionModel = p.model
         visionApiKey = p.apiKey
@@ -192,6 +258,7 @@ fun SettingsScreen(
     }
 
     fun applyLlmProfile(p: SavedModelProfile) {
+        activeLlmProfileId = p.id
         dsUrl = p.baseUrl
         dsModel = p.model
         dsKey = p.apiKey
@@ -207,6 +274,7 @@ fun SettingsScreen(
     }
 
     fun applyAsrProfile(p: SavedModelProfile) {
+        activeAsrProfileId = p.id
         asrUrl = p.baseUrl
         asrModel = p.model
         asrKey = p.apiKey
@@ -229,6 +297,57 @@ fun SettingsScreen(
         Toast.makeText(context, "已切换并应用语音方案「${p.name}」", Toast.LENGTH_SHORT).show()
     }
 
+    fun updateProfileFromCurrent(p: SavedModelProfile) {
+        val updated = when (p.targetType) {
+            "llm" -> p.copy(
+                baseUrl = dsUrl.trim(),
+                model = dsModel.trim(),
+                apiKey = dsKey.trim()
+            )
+            "vision" -> p.copy(
+                baseUrl = visionBaseUrl.trim(),
+                model = visionModel.trim(),
+                apiKey = visionApiKey.trim()
+            )
+            else -> p.copy(
+                baseUrl = asrUrl.trim(),
+                model = asrModel.trim(),
+                apiKey = asrKey.trim(),
+                appId = asrAppId.trim(),
+                apiSecret = asrSecret.trim(),
+                liveAsrMode = liveAsrMode.ifBlank { "dashscope_ws" },
+                liveAsrModel = liveAsrModel.trim().ifBlank { "paraformer-realtime-v2" }
+            )
+        }
+        val updatedList = settings.savedModelProfiles.map { if (it.id == p.id) updated else it }
+        val nextSettings = when (p.targetType) {
+            "llm" -> settings.copy(
+                deepseekBaseUrl = updated.baseUrl,
+                deepseekModel = updated.model,
+                deepseekApiKey = updated.apiKey,
+                savedModelProfiles = updatedList
+            )
+            "vision" -> settings.copy(
+                visionBaseUrl = updated.baseUrl,
+                visionModel = updated.model,
+                visionApiKey = updated.apiKey,
+                savedModelProfiles = updatedList
+            )
+            else -> settings.copy(
+                asrBaseUrl = updated.baseUrl,
+                asrModel = updated.model,
+                asrApiKey = updated.apiKey,
+                asrAppId = updated.appId,
+                asrApiSecret = updated.apiSecret,
+                liveAsrMode = updated.liveAsrMode,
+                liveAsrModel = updated.liveAsrModel,
+                savedModelProfiles = updatedList
+            )
+        }
+        AppRepository.updateSettings(context, nextSettings, reschedule = false)
+        Toast.makeText(context, "已更新方案「${updated.name}」", Toast.LENGTH_SHORT).show()
+    }
+
     fun confirmDeleteProfile(id: String) {
         val target = settings.savedModelProfiles.firstOrNull { it.id == id }
         if (target != null) {
@@ -237,6 +356,9 @@ fun SettingsScreen(
     }
 
     fun deleteProfile(id: String) {
+        if (activeLlmProfileId == id) activeLlmProfileId = null
+        if (activeVisionProfileId == id) activeVisionProfileId = null
+        if (activeAsrProfileId == id) activeAsrProfileId = null
         AppRepository.updateSettings(
             context,
             settings.copy(savedModelProfiles = settings.savedModelProfiles.filterNot { it.id == id }),
@@ -246,6 +368,11 @@ fun SettingsScreen(
     }
 
     fun openEditProfile(p: SavedModelProfile) {
+        when (p.targetType) {
+            "llm" -> activeLlmProfileId = p.id
+            "vision" -> activeVisionProfileId = p.id
+            "asr" -> activeAsrProfileId = p.id
+        }
         editingProfile = p
         editProfName = p.name
         editProfUrl = p.baseUrl
@@ -317,16 +444,25 @@ fun SettingsScreen(
                         tavilyKey = tavilyKey, onTavilyKey = { tavilyKey = it },
                         profiles = llmProfiles,
                         visionProfiles = visionProfiles,
+                        activeProfileId = activeLlmProfileId,
+                        activeVisionProfileId = activeVisionProfileId,
                         onSaveNewProfile = {
                             profileNameDraft = "${dsModel.trim().ifBlank { "大模型" }} 方案"
+                            newProfUrlDraft = dsUrl.trim()
+                            newProfModelDraft = dsModel.trim()
+                            newProfKeyDraft = dsKey.trim()
                             pendingProfileTarget = "llm"
                         },
                         onApplyProfile = ::applyLlmProfile,
                         onSaveNewVisionProfile = {
                             profileNameDraft = "${visionModel.trim().ifBlank { "看图视觉" }} 方案"
+                            newProfUrlDraft = visionBaseUrl.trim()
+                            newProfModelDraft = visionModel.trim()
+                            newProfKeyDraft = visionApiKey.trim()
                             pendingProfileTarget = "vision"
                         },
                         onApplyVisionProfile = ::applyVisionProfile,
+                        onUpdateActiveProfile = ::updateProfileFromCurrent,
                         onEditProfile = ::openEditProfile,
                         onDeleteProfile = ::confirmDeleteProfile,
                         testing = testingConn,
@@ -363,11 +499,16 @@ fun SettingsScreen(
                         liveAsrMode = liveAsrMode, onLiveAsrMode = { liveAsrMode = it },
                         liveAsrModel = liveAsrModel, onLiveAsrModel = { liveAsrModel = it },
                         profiles = asrProfiles,
+                        activeProfileId = activeAsrProfileId,
                         onSaveNewProfile = {
                             profileNameDraft = "${asrModel.trim().ifBlank { "语音识别" }} 方案"
+                            newProfUrlDraft = asrUrl.trim()
+                            newProfModelDraft = asrModel.trim()
+                            newProfKeyDraft = asrKey.trim()
                             pendingProfileTarget = "asr"
                         },
                         onApplyProfile = ::applyAsrProfile,
+                        onUpdateActiveProfile = ::updateProfileFromCurrent,
                         onEditProfile = ::openEditProfile,
                         onDeleteProfile = ::confirmDeleteProfile,
                         testing = testingAsr,
@@ -531,25 +672,103 @@ fun SettingsScreen(
     }
 
     pendingProfileTarget?.let { target ->
+        var showOfficialUrlMenu by remember(target) { mutableStateOf(false) }
+        val officialUrlPresets = remember(target) {
+            when (target) {
+                "asr" -> listOf(
+                    Triple("阿里百炼 千问 ASR 官方", "https://dashscope.aliyuncs.com/api/v1", "qwen3-asr-flash")
+                )
+                else -> listOf(
+                    Triple("阿里百炼 千问官方", "https://dashscope.aliyuncs.com/compatible-mode/v1", "qwen-plus"),
+                    Triple("DeepSeek 官方", "https://api.deepseek.com/v1", "deepseek-chat")
+                )
+            }
+        }
         AlertDialog(
             onDismissRequest = { pendingProfileTarget = null },
             title = {
                 Text(
                     when (target) {
-                        "llm" -> "保存大模型配置方案"
-                        "vision" -> "保存独立看图方案"
-                        else -> "保存 ASR 语音方案"
+                        "llm" -> "新建大模型配置方案"
+                        "vision" -> "新建独立看图方案"
+                        else -> "新建 ASR 语音方案"
                     },
                     fontWeight = FontWeight.Bold
                 )
             },
             text = {
-                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
                     Text("保存后可在各厂商配置间一键切换（含 Base URL、模型名与 API Key）。", style = MaterialTheme.typography.bodySmall)
                     OutlinedTextField(
                         value = profileNameDraft,
                         onValueChange = { profileNameDraft = it },
-                        label = { Text("方案名称（如：百炼 qwen3.8-flash / DeepSeek）") },
+                        label = { Text("方案名称（如：百炼千问 / DeepSeek）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    Box(modifier = Modifier.fillMaxWidth()) {
+                        OutlinedButton(
+                            onClick = { showOfficialUrlMenu = true },
+                            shape = RoundedCornerShape(10.dp),
+                            modifier = Modifier.fillMaxWidth()
+                        ) {
+                            Text(
+                                text = officialUrlPresets.firstOrNull { it.second == newProfUrlDraft.trim() }?.let { "官方预设：${it.first}" }
+                                    ?: "选择内置官方 URL（千问 / DeepSeek）",
+                                style = MaterialTheme.typography.labelMedium,
+                                modifier = Modifier.weight(1f)
+                            )
+                            Icon(Icons.Default.KeyboardArrowDown, contentDescription = null, modifier = Modifier.size(18.dp))
+                        }
+                        DropdownMenu(
+                            expanded = showOfficialUrlMenu,
+                            onDismissRequest = { showOfficialUrlMenu = false }
+                        ) {
+                            officialUrlPresets.forEach { (label, presetUrl, defaultModel) ->
+                                DropdownMenuItem(
+                                    text = {
+                                        Column {
+                                            Text(label, style = MaterialTheme.typography.bodySmall, fontWeight = FontWeight.SemiBold)
+                                            Text(presetUrl, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                        }
+                                    },
+                                    onClick = {
+                                        newProfUrlDraft = presetUrl
+                                        if (newProfModelDraft.isBlank() || officialUrlPresets.any { it.third == newProfModelDraft.trim() }) {
+                                            newProfModelDraft = defaultModel
+                                        }
+                                        showOfficialUrlMenu = false
+                                    }
+                                )
+                            }
+                            DropdownMenuItem(
+                                text = { Text("自定义手动输入", style = MaterialTheme.typography.bodySmall) },
+                                onClick = { showOfficialUrlMenu = false }
+                            )
+                        }
+                    }
+                    OutlinedTextField(
+                        value = newProfUrlDraft,
+                        onValueChange = { newProfUrlDraft = it },
+                        label = { Text("请求地址（Base URL）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = newProfModelDraft,
+                        onValueChange = { newProfModelDraft = it },
+                        label = { Text("模型名称（Model）") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = newProfKeyDraft,
+                        onValueChange = { newProfKeyDraft = it },
+                        label = { Text("API Key") },
+                        visualTransformation = PasswordVisualTransformation(),
                         singleLine = true,
                         modifier = Modifier.fillMaxWidth()
                     )
@@ -564,30 +783,33 @@ fun SettingsScreen(
                             else -> "自定义语音方案"
                         }
                     }
+                    val effUrl = newProfUrlDraft.trim()
+                    val effModel = newProfModelDraft.trim()
+                    val effKey = newProfKeyDraft.trim()
                     val newProfile = when (target) {
                         "llm" -> SavedModelProfile(
                             id = "mp_${java.util.UUID.randomUUID().toString().take(8)}",
                             name = name,
                             targetType = "llm",
-                            baseUrl = dsUrl.trim(),
-                            apiKey = dsKey.trim(),
-                            model = dsModel.trim()
+                            baseUrl = effUrl,
+                            apiKey = effKey,
+                            model = effModel
                         )
                         "vision" -> SavedModelProfile(
                             id = "mp_${java.util.UUID.randomUUID().toString().take(8)}",
                             name = name,
                             targetType = "vision",
-                            baseUrl = visionBaseUrl.trim(),
-                            apiKey = visionApiKey.trim(),
-                            model = visionModel.trim()
+                            baseUrl = effUrl,
+                            apiKey = effKey,
+                            model = effModel
                         )
                         else -> SavedModelProfile(
                             id = "mp_${java.util.UUID.randomUUID().toString().take(8)}",
                             name = name,
                             targetType = "asr",
-                            baseUrl = asrUrl.trim(),
-                            apiKey = asrKey.trim(),
-                            model = asrModel.trim(),
+                            baseUrl = effUrl,
+                            apiKey = effKey,
+                            model = effModel,
                             appId = asrAppId.trim(),
                             apiSecret = asrSecret.trim(),
                             liveAsrMode = liveAsrMode,
@@ -597,6 +819,11 @@ fun SettingsScreen(
                     val updatedList = settings.savedModelProfiles.filterNot {
                         it.targetType == target && it.name == name
                     } + newProfile
+                    when (target) {
+                        "llm" -> activeLlmProfileId = newProfile.id
+                        "vision" -> activeVisionProfileId = newProfile.id
+                        "asr" -> activeAsrProfileId = newProfile.id
+                    }
                     AppRepository.updateSettings(context, settings.copy(savedModelProfiles = updatedList), reschedule = false)
                     pendingProfileTarget = null
                     Toast.makeText(context, "已保存方案「$name」", Toast.LENGTH_SHORT).show()
@@ -805,10 +1032,13 @@ private fun LlmConfigCard(
     onTavilyKey: (String) -> Unit,
     profiles: List<SavedModelProfile>,
     visionProfiles: List<SavedModelProfile>,
+    activeProfileId: String?,
+    activeVisionProfileId: String?,
     onSaveNewProfile: () -> Unit,
     onApplyProfile: (SavedModelProfile) -> Unit,
     onSaveNewVisionProfile: () -> Unit,
     onApplyVisionProfile: (SavedModelProfile) -> Unit,
+    onUpdateActiveProfile: (SavedModelProfile) -> Unit,
     onEditProfile: (SavedModelProfile) -> Unit,
     onDeleteProfile: (String) -> Unit,
     testing: Boolean,
@@ -832,9 +1062,11 @@ private fun LlmConfigCard(
             ModelProfileBar(
                 title = "已保存的大模型方案（点按一键切换）",
                 profiles = profiles,
+                activeProfileId = activeProfileId,
                 activeBaseUrl = dsUrl,
                 activeModel = dsModel,
                 onSaveCurrent = onSaveNewProfile,
+                onUpdateActive = onUpdateActiveProfile,
                 onApply = onApplyProfile,
                 onEdit = onEditProfile,
                 onDelete = onDeleteProfile
@@ -914,9 +1146,11 @@ private fun LlmConfigCard(
                         ModelProfileBar(
                             title = "已保存的看图方案（点按一键切换）",
                             profiles = visionProfiles,
+                            activeProfileId = activeVisionProfileId,
                             activeBaseUrl = visionBaseUrl,
                             activeModel = visionModel,
                             onSaveCurrent = onSaveNewVisionProfile,
+                            onUpdateActive = onUpdateActiveProfile,
                             onApply = onApplyVisionProfile,
                             onEdit = onEditProfile,
                             onDelete = onDeleteProfile
@@ -1045,8 +1279,10 @@ private fun AsrConfigCard(
     liveAsrModel: String,
     onLiveAsrModel: (String) -> Unit,
     profiles: List<SavedModelProfile>,
+    activeProfileId: String?,
     onSaveNewProfile: () -> Unit,
     onApplyProfile: (SavedModelProfile) -> Unit,
+    onUpdateActiveProfile: (SavedModelProfile) -> Unit,
     onEditProfile: (SavedModelProfile) -> Unit,
     onDeleteProfile: (String) -> Unit,
     testing: Boolean,
@@ -1078,14 +1314,14 @@ private fun AsrConfigCard(
     ) {
         Column(modifier = Modifier.padding(24.dp), verticalArrangement = Arrangement.spacedBy(14.dp)) {
             Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                Text("语音转文字 ASR 引擎（云端高精度 / 端侧零费用离线切换）", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                Text("支持按需在云端 API（百炼/讯飞/Whisper）与端侧免费离线 SenseVoice 模型之间一键切换，离线权重不强制随 APK 安装。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                Text("语音转文字 ASR 引擎", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                Text("按需在云端 API 与端侧离线 SenseVoice 之间切换，界面仅展示当前启用模式。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
             }
 
             // 顶层引擎切换
             Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
                 listOf(
-                    "cloud_openai" to "云端高精度 API（推荐主用）",
+                    "cloud_openai" to "云端高精度 API（推荐）",
                     "local_sherpa" to "端侧离线 SenseVoice（0 费用）"
                 ).forEach { (mode, label) ->
                     val selected = asrEngineMode == mode
@@ -1104,285 +1340,269 @@ private fun AsrConfigCard(
                 }
             }
 
-            // 按需下载的端侧 SenseVoice 离线模型管理面板（仅端侧模式默认展开，云端模式折叠）
-            var showOfflineModels by rememberSaveable(asrEngineMode) { mutableStateOf(asrEngineMode == "local_sherpa") }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = if (readyLocalModel != null) SuccessGreen.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                border = BorderStroke(1.dp, if (readyLocalModel != null) SuccessGreen.copy(alpha = 0.4f) else MaterialTheme.colorScheme.outlineVariant)
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Row(
-                        modifier = Modifier
-                            .fillMaxWidth()
-                            .clickable { showOfflineModels = !showOfflineModels },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                            Text("端侧离线语音包 · SenseVoice-small (int8)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                            Text(
-                                text = if (readyLocalModel != null) {
-                                    "已就绪（${LocalSherpaAsrEngine.formatMb(readyLocalModel.totalBytes)}）" +
-                                        if (readyPunctFile != null) " · 标点模型已就绪" else " · 可补充标点模型"
+            if (asrEngineMode == "local_sherpa") {
+                var showAdvancedOfflinePaths by rememberSaveable { mutableStateOf(false) }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = if (readyLocalModel != null) SuccessGreen.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
+                    border = BorderStroke(1.dp, if (readyLocalModel != null) SuccessGreen.copy(alpha = 0.4f) else MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("SenseVoice-small (int8) 主模型", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (readyLocalModel != null) "已就绪（${LocalSherpaAsrEngine.formatMb(readyLocalModel.totalBytes)}）" else "未下载（约 228 MB，国内加速直链已就绪）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (readyLocalModel != null) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                            val isBusy = dlState.phase == OfflineDownloadPhase.DOWNLOADING || dlState.phase == OfflineDownloadPhase.EXTRACTING
+                            if (isBusy) {
+                                OutlinedButton(onClick = { LocalSherpaAsrEngine.cancelDownload() }, shape = RoundedCornerShape(10.dp)) {
+                                    Text("取消下载")
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            LocalSherpaAsrEngine.startDownloadModel(context = context, downloadUrl = mirrorUrlDraft) { readyDir ->
+                                                onOfflineModelReady(readyDir)
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) { Text(if (readyLocalModel != null) "重新下载" else "一键下载 (~228 MB)") }
+                                    if (readyLocalModel != null) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                LocalSherpaAsrEngine.deleteDownloadedModel(context, localAsrModelDir)
+                                                onLocalAsrModelDir("")
+                                                onAsrEngineMode("cloud_openai")
+                                                modelScanTick++
+                                                Toast.makeText(context, "已卸载 SenseVoice 模型并释放存储空间", Toast.LENGTH_SHORT).show()
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                        ) { Text("卸载") }
+                                    }
+                                }
+                            }
+                        }
+
+                        if (dlState.phase == OfflineDownloadPhase.DOWNLOADING || dlState.phase == OfflineDownloadPhase.EXTRACTING) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(dlState.message, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                if (dlState.phase == OfflineDownloadPhase.DOWNLOADING && dlState.totalBytes > 0L) {
+                                    LinearProgressIndicator(progress = { dlState.progress }, modifier = Modifier.fillMaxWidth())
                                 } else {
-                                    "未下载（约 228 MB，国内加速直链已就绪）"
-                                },
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
+                            }
+                        } else if (dlState.message.isNotBlank()) {
+                            Text(
+                                text = dlState.message,
                                 style = MaterialTheme.typography.labelSmall,
-                                color = if (readyLocalModel != null) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                color = if (dlState.phase == OfflineDownloadPhase.ERROR) MaterialTheme.colorScheme.error else SuccessGreen
                             )
                         }
-                        Text(
-                            text = if (showOfflineModels) "收起 ▴" else "展开管理 ▾",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.primary
-                        )
-                    }
-                    if (showOfflineModels) {
 
-                    OutlinedTextField(
-                        value = mirrorUrlDraft,
-                        onValueChange = { mirrorUrlDraft = it },
-                        label = { Text("模型包下载地址（国内直连慢时可替换为 GitHub 加速镜像链接）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
+                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
 
-                    if (dlState.phase == OfflineDownloadPhase.DOWNLOADING || dlState.phase == OfflineDownloadPhase.EXTRACTING) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(dlState.message, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            if (dlState.phase == OfflineDownloadPhase.DOWNLOADING && dlState.totalBytes > 0L) {
-                                LinearProgressIndicator(progress = { dlState.progress }, modifier = Modifier.fillMaxWidth())
-                            } else {
-                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                Text("离线标点恢复补充包（可选）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                                Text(
+                                    text = if (readyPunctFile != null) "已就绪（${LocalSherpaAsrEngine.formatMb(readyPunctFile.length())}）" else "未下载（补全中文逗号、句号与问号）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (readyPunctFile != null) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                )
                             }
-                        }
-                    } else if (dlState.message.isNotBlank()) {
-                        Text(
-                            text = dlState.message,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (dlState.phase == OfflineDownloadPhase.ERROR) MaterialTheme.colorScheme.error else SuccessGreen
-                        )
-                    }
-
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val isBusy = dlState.phase == OfflineDownloadPhase.DOWNLOADING || dlState.phase == OfflineDownloadPhase.EXTRACTING
-                        if (isBusy) {
-                            OutlinedButton(
-                                onClick = { LocalSherpaAsrEngine.cancelDownload() },
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text("取消下载") }
-                        } else {
-                            Button(
-                                onClick = {
-                                    LocalSherpaAsrEngine.startDownloadModel(
-                                        context = context,
-                                        downloadUrl = mirrorUrlDraft
-                                    ) { readyDir ->
-                                        onOfflineModelReady(readyDir)
+                            val isPunctBusy = punctDlState.phase == OfflineDownloadPhase.DOWNLOADING || punctDlState.phase == OfflineDownloadPhase.EXTRACTING
+                            if (isPunctBusy) {
+                                OutlinedButton(onClick = { LocalSherpaAsrEngine.cancelPunctDownload() }, shape = RoundedCornerShape(10.dp)) {
+                                    Text("取消下载")
+                                }
+                            } else {
+                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    Button(
+                                        onClick = {
+                                            LocalSherpaAsrEngine.startDownloadPunctModel(context = context, downloadUrl = punctUrlDraft) {
+                                                modelScanTick++
+                                            }
+                                        },
+                                        shape = RoundedCornerShape(10.dp)
+                                    ) { Text(if (readyPunctFile != null) "重新下载" else "下载标点包") }
+                                    if (readyPunctFile != null) {
+                                        OutlinedButton(
+                                            onClick = {
+                                                LocalSherpaAsrEngine.deleteDownloadedPunctModel(context)
+                                                modelScanTick++
+                                                Toast.makeText(context, "已卸载离线标点模型", Toast.LENGTH_SHORT).show()
+                                            },
+                                            shape = RoundedCornerShape(10.dp),
+                                            colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
+                                        ) { Text("卸载") }
                                     }
-                                },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(if (readyLocalModel != null) "重新下载 / 更新权重" else "按需下载离线模型 (~228 MB)")
-                            }
-                            if (readyLocalModel != null) {
-                                OutlinedButton(
-                                    onClick = {
-                                        LocalSherpaAsrEngine.deleteDownloadedModel(context, localAsrModelDir)
-                                        onLocalAsrModelDir("")
-                                        if (asrEngineMode == "local_sherpa") onAsrEngineMode("cloud_openai")
-                                        modelScanTick++
-                                        Toast.makeText(context, "已卸载 SenseVoice 模型并释放存储空间", Toast.LENGTH_SHORT).show()
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                                ) { Text("卸载模型释放空间") }
+                                }
                             }
                         }
-                    }
 
-                    OutlinedTextField(
-                        value = localAsrModelDir,
-                        onValueChange = onLocalAsrModelDir,
-                        label = { Text("本地模型目录（下载后自动填入；也可手动拷入 model.int8.onnx + tokens.txt 路径）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-
-                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.6f))
-                    Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                        Text("离线标点恢复补充包 · ct-transformer-zh-en (int8)", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                        Text(
-                            text = if (readyPunctFile != null) {
-                                "已就绪（${LocalSherpaAsrEngine.formatMb(readyPunctFile.length())}）· 自动为 SenseVoice 补全中文逗号、句号与问号"
-                            } else {
-                                "未下载（可选 · 下载后 0 成本本地加标点；未下载时也能正常识别但无标点）"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (readyPunctFile != null) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                    OutlinedTextField(
-                        value = punctUrlDraft,
-                        onValueChange = { punctUrlDraft = it },
-                        label = { Text("标点模型下载地址（国内直连慢时可替换为 GitHub 加速镜像链接）") },
-                        singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
-                    )
-                    if (punctDlState.phase == OfflineDownloadPhase.DOWNLOADING || punctDlState.phase == OfflineDownloadPhase.EXTRACTING) {
-                        Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Text(punctDlState.message, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                            if (punctDlState.phase == OfflineDownloadPhase.DOWNLOADING && punctDlState.totalBytes > 0L) {
-                                LinearProgressIndicator(progress = { punctDlState.progress }, modifier = Modifier.fillMaxWidth())
-                            } else {
-                                LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                        if (punctDlState.phase == OfflineDownloadPhase.DOWNLOADING || punctDlState.phase == OfflineDownloadPhase.EXTRACTING) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                Text(punctDlState.message, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                                if (punctDlState.phase == OfflineDownloadPhase.DOWNLOADING && punctDlState.totalBytes > 0L) {
+                                    LinearProgressIndicator(progress = { punctDlState.progress }, modifier = Modifier.fillMaxWidth())
+                                } else {
+                                    LinearProgressIndicator(modifier = Modifier.fillMaxWidth())
+                                }
                             }
+                        } else if (punctDlState.message.isNotBlank()) {
+                            Text(
+                                text = punctDlState.message,
+                                style = MaterialTheme.typography.labelSmall,
+                                color = if (punctDlState.phase == OfflineDownloadPhase.ERROR) MaterialTheme.colorScheme.error else SuccessGreen
+                            )
                         }
-                    } else if (punctDlState.message.isNotBlank()) {
-                        Text(
-                            text = punctDlState.message,
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (punctDlState.phase == OfflineDownloadPhase.ERROR) MaterialTheme.colorScheme.error else SuccessGreen
-                        )
-                    }
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        val isPunctBusy = punctDlState.phase == OfflineDownloadPhase.DOWNLOADING || punctDlState.phase == OfflineDownloadPhase.EXTRACTING
-                        if (isPunctBusy) {
-                            OutlinedButton(
-                                onClick = { LocalSherpaAsrEngine.cancelPunctDownload() },
-                                shape = RoundedCornerShape(10.dp)
-                            ) { Text("取消下载") }
-                        } else {
-                            Button(
-                                onClick = {
-                                    LocalSherpaAsrEngine.startDownloadPunctModel(
-                                        context = context,
-                                        downloadUrl = punctUrlDraft
-                                    ) {
-                                        modelScanTick++
-                                    }
-                                },
-                                shape = RoundedCornerShape(10.dp)
-                            ) {
-                                Text(if (readyPunctFile != null) "重新下载标点模型" else "按需下载离线标点模型")
-                            }
-                            if (readyPunctFile != null) {
-                                OutlinedButton(
-                                    onClick = {
-                                        LocalSherpaAsrEngine.deleteDownloadedPunctModel(context)
-                                        modelScanTick++
-                                        Toast.makeText(context, "已卸载离线标点模型", Toast.LENGTH_SHORT).show()
-                                    },
-                                    shape = RoundedCornerShape(10.dp),
-                                    colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
-                                ) { Text("卸载标点模型") }
-                            }
-                        }
-                    }
-                    }
-                }
-            }
-            ModelProfileBar(
-                title = "已保存的语音识别方案（点按一键切换）",
-                profiles = profiles,
-                activeBaseUrl = asrUrl,
-                activeModel = asrModel,
-                onSaveCurrent = onSaveNewProfile,
-                onApply = onApplyProfile,
-                onEdit = onEditProfile,
-                onDelete = onDeleteProfile
-            )
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = asrUrl, onValueChange = onAsrUrl, label = { Text("请求地址（Base URL）") }, placeholder = { Text("https://dashscope.aliyuncs.com/api/v1") }, singleLine = true, modifier = Modifier.weight(1.1f))
-                OutlinedTextField(value = asrModel, onValueChange = onAsrModel, label = { Text("课后全量转写模型") }, placeholder = { Text("qwen3-asr-flash") }, singleLine = true, modifier = Modifier.weight(0.9f))
-            }
-            OutlinedTextField(value = asrKey, onValueChange = onAsrKey, label = { Text("API Key（Bearer Token）") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
 
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f),
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
-            ) {
-                Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                    Text("课中实时字幕轨道（与课后总结纠错分离）", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                        listOf(
-                            "dashscope_ws" to "百炼流式 WebSocket（秒级出字）",
-                            "chunk_http" to "兼容分片 HTTP 识别"
-                        ).forEach { (mode, label) ->
-                            val selected = liveAsrMode == mode
-                            OutlinedButton(
-                                onClick = { onLiveAsrMode(mode) },
-                                shape = RoundedCornerShape(10.dp),
-                                border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
-                            ) {
-                                Text(label, color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
-                            }
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { showAdvancedOfflinePaths = !showAdvancedOfflinePaths },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("高级镜像地址与本地目录", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text(if (showAdvancedOfflinePaths) "收起 ▴" else "展开 ▾", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
                         }
-                    }
-                    if (liveAsrMode == "dashscope_ws") {
-                        OutlinedTextField(
-                            value = liveAsrModel,
-                            onValueChange = onLiveAsrModel,
-                            label = { Text("课中实时流式模型（支持 paraformer-realtime-v2 / fun-asr-realtime）") },
-                            placeholder = { Text("paraformer-realtime-v2") },
-                            singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    } else {
-                        Text(
-                            text = "兼容模式将按「提醒与实时速记 → 分片整理周期」切片提交上方主 ASR 接口。",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
-                }
-            }
-
-            var showXunfeiFields by rememberSaveable { mutableStateOf(asrAppId.isNotBlank() || asrSecret.isNotBlank()) }
-            Surface(
-                shape = RoundedCornerShape(14.dp),
-                color = MaterialTheme.colorScheme.background,
-                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-            ) {
-                Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth().clickable { showXunfeiFields = !showXunfeiFields },
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text("讯飞专用参数（选填，非讯飞接口可忽略）", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
-                        Text(if (showXunfeiFields) "收起 ▴" else "展开 ▾", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
-                    }
-                    if (showXunfeiFields) {
-                        Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
-                            OutlinedTextField(value = asrAppId, onValueChange = onAsrAppId, label = { Text("AppID") }, singleLine = true, modifier = Modifier.weight(1f))
-                            OutlinedTextField(value = asrSecret, onValueChange = onAsrSecret, label = { Text("SecretKey") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.weight(1f))
+                        if (showAdvancedOfflinePaths) {
+                            OutlinedTextField(
+                                value = mirrorUrlDraft,
+                                onValueChange = { mirrorUrlDraft = it },
+                                label = { Text("主模型下载地址") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = punctUrlDraft,
+                                onValueChange = { punctUrlDraft = it },
+                                label = { Text("标点模型下载地址") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                            OutlinedTextField(
+                                value = localAsrModelDir,
+                                onValueChange = onLocalAsrModelDir,
+                                label = { Text("本地模型目录") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
                         }
                     }
                 }
-            }
-            testStatus?.let { (ok, msg) ->
+            } else {
+                ModelProfileBar(
+                    title = "已保存的语音识别方案（点按一键切换）",
+                    profiles = profiles,
+                    activeProfileId = activeProfileId,
+                    activeBaseUrl = asrUrl,
+                    activeModel = asrModel,
+                    onSaveCurrent = onSaveNewProfile,
+                    onUpdateActive = onUpdateActiveProfile,
+                    onApply = onApplyProfile,
+                    onEdit = onEditProfile,
+                    onDelete = onDeleteProfile
+                )
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                    OutlinedTextField(value = asrUrl, onValueChange = onAsrUrl, label = { Text("请求地址（Base URL）") }, placeholder = { Text("https://dashscope.aliyuncs.com/api/v1") }, singleLine = true, modifier = Modifier.weight(1.1f))
+                    OutlinedTextField(value = asrModel, onValueChange = onAsrModel, label = { Text("课后全量转写模型") }, placeholder = { Text("qwen3-asr-flash") }, singleLine = true, modifier = Modifier.weight(0.9f))
+                }
+                OutlinedTextField(value = asrKey, onValueChange = onAsrKey, label = { Text("API Key（Bearer Token）") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.fillMaxWidth())
+
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = if (ok) SuccessGreen.copy(alpha = 0.12f) else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
-                    modifier = Modifier.fillMaxWidth()
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f),
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.28f))
                 ) {
-                    Text(
-                        text = msg,
-                        style = MaterialTheme.typography.bodySmall,
-                        color = if (ok) SuccessGreen else MaterialTheme.colorScheme.onErrorContainer,
-                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
-                    )
+                    Column(modifier = Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Text("课中实时字幕轨道", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
+                        Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                            listOf(
+                                "dashscope_ws" to "百炼流式 WebSocket（秒级出字）",
+                                "chunk_http" to "兼容分片 HTTP"
+                            ).forEach { (mode, label) ->
+                                val selected = liveAsrMode == mode
+                                OutlinedButton(
+                                    onClick = { onLiveAsrMode(mode) },
+                                    shape = RoundedCornerShape(10.dp),
+                                    border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant)
+                                ) {
+                                    Text(label, color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface)
+                                }
+                            }
+                        }
+                        if (liveAsrMode == "dashscope_ws") {
+                            OutlinedTextField(
+                                value = liveAsrModel,
+                                onValueChange = onLiveAsrModel,
+                                label = { Text("实时流式模型（paraformer-realtime-v2 / fun-asr-realtime）") },
+                                placeholder = { Text("paraformer-realtime-v2") },
+                                singleLine = true,
+                                modifier = Modifier.fillMaxWidth()
+                            )
+                        }
+                    }
                 }
-            }
-            Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
-                OutlinedButton(onClick = onTest, enabled = !testing, shape = RoundedCornerShape(12.dp)) {
-                    Text(if (testing) "测试中..." else "测试 ASR 连通性")
+
+                var showXunfeiFields by rememberSaveable { mutableStateOf(asrAppId.isNotBlank() || asrSecret.isNotBlank()) }
+                Surface(
+                    shape = RoundedCornerShape(14.dp),
+                    color = MaterialTheme.colorScheme.background,
+                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
+                ) {
+                    Column(modifier = Modifier.padding(horizontal = 14.dp, vertical = 10.dp), verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth().clickable { showXunfeiFields = !showXunfeiFields },
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Text("讯飞专用参数（选填，非讯飞接口可忽略）", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
+                            Text(if (showXunfeiFields) "收起 ▴" else "展开 ▾", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.primary)
+                        }
+                        if (showXunfeiFields) {
+                            Row(horizontalArrangement = Arrangement.spacedBy(10.dp)) {
+                                OutlinedTextField(value = asrAppId, onValueChange = onAsrAppId, label = { Text("AppID") }, singleLine = true, modifier = Modifier.weight(1f))
+                                OutlinedTextField(value = asrSecret, onValueChange = onAsrSecret, label = { Text("SecretKey") }, visualTransformation = PasswordVisualTransformation(), singleLine = true, modifier = Modifier.weight(1f))
+                            }
+                        }
+                    }
                 }
-                Spacer(Modifier.width(10.dp))
-                Button(onClick = onSave, shape = RoundedCornerShape(12.dp)) { Text("保存 ASR 配置") }
+                testStatus?.let { (ok, msg) ->
+                    Surface(
+                        shape = RoundedCornerShape(12.dp),
+                        color = if (ok) SuccessGreen.copy(alpha = 0.12f) else MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.6f),
+                        modifier = Modifier.fillMaxWidth()
+                    ) {
+                        Text(
+                            text = msg,
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (ok) SuccessGreen else MaterialTheme.colorScheme.onErrorContainer,
+                            modifier = Modifier.padding(horizontal = 12.dp, vertical = 8.dp)
+                        )
+                    }
+                }
+                Row(modifier = Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End) {
+                    OutlinedButton(onClick = onTest, enabled = !testing, shape = RoundedCornerShape(12.dp)) {
+                        Text(if (testing) "测试中..." else "测试 ASR 连通性")
+                    }
+                    Spacer(Modifier.width(10.dp))
+                    Button(onClick = onSave, shape = RoundedCornerShape(12.dp)) { Text("保存 ASR 配置") }
+                }
             }
         }
     }
@@ -2053,9 +2273,17 @@ private fun AdvancedPromptWorkshopSection(
     var showResetAllConfirm by remember { mutableStateOf(false) }
     var showSavePresetDialog by remember { mutableStateOf(false) }
     var newPresetNameDraft by remember { mutableStateOf("") }
+    var editingPromptPreset by remember { mutableStateOf<PromptPreset?>(null) }
+    var editPresetName by remember { mutableStateOf("") }
+    var editPresetSummary by remember { mutableStateOf("") }
+    var editPresetCompanion by remember { mutableStateOf("") }
+    var editPresetFloating by remember { mutableStateOf("") }
 
     val allPresets = remember(settings.customPromptPresets) {
         PromptDefaults.allPresets(settings.customPromptPresets)
+    }
+    val activeCustomPreset = remember(settings.customPromptPresets, settings.activePromptPresetId) {
+        settings.customPromptPresets.firstOrNull { it.id == settings.activePromptPresetId }
     }
     val hasPendingEdits = summaryDraft.trim() != settings.summaryPrompt.trim() ||
         companionDraft.trim() != settings.companionPrompt.trim() ||
@@ -2123,27 +2351,45 @@ private fun AdvancedPromptWorkshopSection(
                                     label = { Text(preset.name, style = MaterialTheme.typography.labelSmall) },
                                     trailingIcon = if (!preset.builtIn) {
                                         {
-                                            Icon(
-                                                imageVector = Icons.Default.Close,
-                                                contentDescription = "删除预设",
-                                                modifier = Modifier
-                                                    .size(14.dp)
-                                                    .clickable {
-                                                        val remaining = settings.customPromptPresets.filterNot { it.id == preset.id }
-                                                        val fallbackId = if (settings.activePromptPresetId == preset.id) "default" else settings.activePromptPresetId
-                                                        val fallbackPreset = PromptDefaults.allPresets(remaining).firstOrNull { it.id == fallbackId }
-                                                            ?: PromptDefaults.BUILT_IN_PRESETS.first()
-                                                        onUpdateSettings(
-                                                            settings.copy(
-                                                                customPromptPresets = remaining,
-                                                                activePromptPresetId = fallbackPreset.id,
-                                                                summaryPrompt = if (settings.activePromptPresetId == preset.id) fallbackPreset.summaryPrompt else settings.summaryPrompt,
-                                                                companionPrompt = if (settings.activePromptPresetId == preset.id) fallbackPreset.companionPrompt else settings.companionPrompt,
-                                                                floatingPrompt = if (settings.activePromptPresetId == preset.id) fallbackPreset.floatingPrompt else settings.floatingPrompt
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Icon(
+                                                    imageVector = Icons.Default.Edit,
+                                                    contentDescription = "编辑预设",
+                                                    modifier = Modifier
+                                                        .size(14.dp)
+                                                        .clickable {
+                                                            editingPromptPreset = preset
+                                                            editPresetName = preset.name
+                                                            editPresetSummary = preset.summaryPrompt
+                                                            editPresetCompanion = preset.companionPrompt
+                                                            editPresetFloating = preset.floatingPrompt
+                                                        }
+                                                )
+                                                Icon(
+                                                    imageVector = Icons.Default.Close,
+                                                    contentDescription = "删除预设",
+                                                    modifier = Modifier
+                                                        .size(14.dp)
+                                                        .clickable {
+                                                            val remaining = settings.customPromptPresets.filterNot { it.id == preset.id }
+                                                            val fallbackId = if (settings.activePromptPresetId == preset.id) "default" else settings.activePromptPresetId
+                                                            val fallbackPreset = PromptDefaults.allPresets(remaining).firstOrNull { it.id == fallbackId }
+                                                                ?: PromptDefaults.BUILT_IN_PRESETS.first()
+                                                            onUpdateSettings(
+                                                                settings.copy(
+                                                                    customPromptPresets = remaining,
+                                                                    activePromptPresetId = fallbackPreset.id,
+                                                                    summaryPrompt = if (settings.activePromptPresetId == preset.id) fallbackPreset.summaryPrompt else settings.summaryPrompt,
+                                                                    companionPrompt = if (settings.activePromptPresetId == preset.id) fallbackPreset.companionPrompt else settings.companionPrompt,
+                                                                    floatingPrompt = if (settings.activePromptPresetId == preset.id) fallbackPreset.floatingPrompt else settings.floatingPrompt
+                                                                )
                                                             )
-                                                        )
-                                                    }
-                                            )
+                                                        }
+                                                )
+                                            }
                                         }
                                     } else null
                                 )
@@ -2230,7 +2476,7 @@ private fun AdvancedPromptWorkshopSection(
                                 showSavePresetDialog = true
                             },
                             shape = RoundedCornerShape(10.dp)
-                        ) { Text("另存为场景预设") }
+                        ) { Text("另存为新方案") }
 
                         OutlinedButton(
                             onClick = { showResetAllConfirm = true },
@@ -2241,7 +2487,12 @@ private fun AdvancedPromptWorkshopSection(
                             enabled = hasPendingEdits,
                             onClick = { showApplyConfirm = true },
                             shape = RoundedCornerShape(10.dp)
-                        ) { Text("保存修改（需确认）") }
+                        ) {
+                            Text(
+                                if (activeCustomPreset != null) "更新「${activeCustomPreset.name}」"
+                                else "保存修改（需确认）"
+                            )
+                        }
                     }
                 }
             }
@@ -2251,10 +2502,20 @@ private fun AdvancedPromptWorkshopSection(
     if (showApplyConfirm) {
         AlertDialog(
             onDismissRequest = { showApplyConfirm = false },
-            title = { Text("二次确认：应用自定义 Prompt？", fontWeight = FontWeight.Bold) },
+            title = {
+                Text(
+                    if (activeCustomPreset != null) "更新自定义方案「${activeCustomPreset.name}」？"
+                    else "二次确认：应用自定义 Prompt？",
+                    fontWeight = FontWeight.Bold
+                )
+            },
             text = {
                 Text(
-                    "确认后将覆盖当前生效的 AI 系统提示词（后续笔记总结、AI 陪学与课中悬浮窗将立即采用新指令）。若效果不理想，可随时点「全部恢复默认」无损还原。",
+                    if (activeCustomPreset != null) {
+                        "确认后将直接更新已保存方案「${activeCustomPreset.name}」并立即生效；若想保留原方案，请点击「另存为新方案」。"
+                    } else {
+                        "确认后将覆盖当前生效的 AI 系统提示词（后续笔记总结、AI 陪学与课中悬浮窗将立即采用新指令）。若效果不理想，可随时点「全部恢复默认」无损还原。"
+                    },
                     style = MaterialTheme.typography.bodySmall
                 )
             },
@@ -2266,20 +2527,125 @@ private fun AdvancedPromptWorkshopSection(
                     summaryDraft = sPrompt
                     companionDraft = cPrompt
                     floatingDraft = fPrompt
-                    onUpdateSettings(
-                        settings.copy(
-                            summaryPrompt = sPrompt,
-                            companionPrompt = cPrompt,
-                            floatingPrompt = fPrompt,
-                            activePromptPresetId = "custom_live"
+                    val targetCustom = activeCustomPreset
+                    if (targetCustom != null) {
+                        val updatedPresets = settings.customPromptPresets.map { p ->
+                            if (p.id == targetCustom.id) {
+                                p.copy(
+                                    summaryPrompt = sPrompt,
+                                    companionPrompt = cPrompt,
+                                    floatingPrompt = fPrompt
+                                )
+                            } else p
+                        }
+                        onUpdateSettings(
+                            settings.copy(
+                                customPromptPresets = updatedPresets,
+                                activePromptPresetId = targetCustom.id,
+                                summaryPrompt = sPrompt,
+                                companionPrompt = cPrompt,
+                                floatingPrompt = fPrompt
+                            )
                         )
-                    )
+                        Toast.makeText(context, "已更新方案「${targetCustom.name}」", Toast.LENGTH_SHORT).show()
+                    } else {
+                        onUpdateSettings(
+                            settings.copy(
+                                summaryPrompt = sPrompt,
+                                companionPrompt = cPrompt,
+                                floatingPrompt = fPrompt,
+                                activePromptPresetId = "custom_live"
+                            )
+                        )
+                        Toast.makeText(context, "已保存自定义 Prompt 配置", Toast.LENGTH_SHORT).show()
+                    }
                     showApplyConfirm = false
-                    Toast.makeText(context, "已保存自定义 Prompt 配置", Toast.LENGTH_SHORT).show()
-                }) { Text("确认应用") }
+                }) { Text(if (activeCustomPreset != null) "确认更新" else "确认应用") }
             },
             dismissButton = {
                 TextButton(onClick = { showApplyConfirm = false }) { Text("取消") }
+            }
+        )
+    }
+
+    editingPromptPreset?.let { preset ->
+        AlertDialog(
+            onDismissRequest = { editingPromptPreset = null },
+            title = { Text("编辑自定义 Prompt 方案（按 ID 更新）", fontWeight = FontWeight.Bold) },
+            text = {
+                Column(
+                    modifier = Modifier.verticalScroll(rememberScrollState()),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    OutlinedTextField(
+                        value = editPresetName,
+                        onValueChange = { editPresetName = it },
+                        label = { Text("方案名称") },
+                        singleLine = true,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editPresetSummary,
+                        onValueChange = { editPresetSummary = it },
+                        label = { Text("① 课后知识提纲整理 Prompt") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editPresetCompanion,
+                        onValueChange = { editPresetCompanion = it },
+                        label = { Text("② 知识库与录音台 AI 陪学 Prompt") },
+                        minLines = 3,
+                        maxLines = 5,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                    OutlinedTextField(
+                        value = editPresetFloating,
+                        onValueChange = { editPresetFloating = it },
+                        label = { Text("③ 课中悬浮窗极简速答 Prompt") },
+                        minLines = 2,
+                        maxLines = 4,
+                        modifier = Modifier.fillMaxWidth()
+                    )
+                }
+            },
+            confirmButton = {
+                Button(onClick = {
+                    val newName = editPresetName.trim().ifBlank { preset.name }
+                    val sPrompt = editPresetSummary.trim().ifBlank { PromptDefaults.DEFAULT_SUMMARY_PROMPT }
+                    val cPrompt = editPresetCompanion.trim().ifBlank { PromptDefaults.DEFAULT_COMPANION_PROMPT }
+                    val fPrompt = editPresetFloating.trim().ifBlank { PromptDefaults.DEFAULT_FLOATING_PROMPT }
+                    val updatedPresets = settings.customPromptPresets.map { p ->
+                        if (p.id == preset.id) {
+                            p.copy(
+                                name = newName,
+                                summaryPrompt = sPrompt,
+                                companionPrompt = cPrompt,
+                                floatingPrompt = fPrompt
+                            )
+                        } else p
+                    }
+                    val isCurrent = settings.activePromptPresetId == preset.id
+                    if (isCurrent) {
+                        summaryDraft = sPrompt
+                        companionDraft = cPrompt
+                        floatingDraft = fPrompt
+                    }
+                    onUpdateSettings(
+                        settings.copy(
+                            customPromptPresets = updatedPresets,
+                            summaryPrompt = if (isCurrent) sPrompt else settings.summaryPrompt,
+                            companionPrompt = if (isCurrent) cPrompt else settings.companionPrompt,
+                            floatingPrompt = if (isCurrent) fPrompt else settings.floatingPrompt
+                        )
+                    )
+                    editingPromptPreset = null
+                    Toast.makeText(context, "已按 ID 更新方案「$newName」", Toast.LENGTH_SHORT).show()
+                }) { Text("保存修改") }
+            },
+            dismissButton = {
+                TextButton(onClick = { editingPromptPreset = null }) { Text("取消") }
             }
         )
     }
@@ -2489,13 +2855,19 @@ private fun OemKeepAliveCard(
 private fun ModelProfileBar(
     title: String,
     profiles: List<SavedModelProfile>,
+    activeProfileId: String? = null,
     activeBaseUrl: String,
     activeModel: String,
     onSaveCurrent: () -> Unit,
+    onUpdateActive: ((SavedModelProfile) -> Unit)? = null,
     onApply: (SavedModelProfile) -> Unit,
     onEdit: (SavedModelProfile) -> Unit,
     onDelete: (String) -> Unit
 ) {
+    val matchedByFields = profiles.firstOrNull {
+        activeBaseUrl.trim() == it.baseUrl.trim() && activeModel.trim() == it.model.trim()
+    }
+    val activeProfile = profiles.firstOrNull { it.id == activeProfileId } ?: matchedByFields
     Surface(
         shape = RoundedCornerShape(14.dp),
         color = MaterialTheme.colorScheme.background,
@@ -2507,9 +2879,16 @@ private fun ModelProfileBar(
                 horizontalArrangement = Arrangement.SpaceBetween,
                 verticalAlignment = Alignment.CenterVertically
             ) {
-                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                OutlinedButton(onClick = onSaveCurrent, shape = RoundedCornerShape(999.dp)) {
-                    Text("+ 保存当前为方案", style = MaterialTheme.typography.labelSmall)
+                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, modifier = Modifier.weight(1f))
+                Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
+                    if (activeProfile != null && onUpdateActive != null) {
+                        OutlinedButton(onClick = { onUpdateActive(activeProfile) }, shape = RoundedCornerShape(999.dp)) {
+                            Text("更新「${activeProfile.name}」", style = MaterialTheme.typography.labelSmall)
+                        }
+                    }
+                    OutlinedButton(onClick = onSaveCurrent, shape = RoundedCornerShape(999.dp)) {
+                        Text("+ 另存为新方案", style = MaterialTheme.typography.labelSmall)
+                    }
                 }
             }
             if (profiles.isEmpty()) {

@@ -917,11 +917,36 @@ class DeepSeekClassroomStreamTest {
         assertNotNull(parsedQwen)
         assertEquals(1, parsedQwen!!.citations.size)
         assertEquals("https://help.aliyun.com/qwen", parsedQwen.citations[0].url)
+        val qwenBasicSearchPayload = com.kejipad.app.ai.ClassroomAskClient.buildClassroomChatPayload(
+            model = "qwen-long",
+            systemPrompt = "sys",
+            history = emptyList(),
+            currentUserPrompt = "hi",
+            enableWebSearch = true,
+            enableThinking = false,
+            allowDeepSeekExtensions = false,
+            allowQwenThinkingControl = false,
+            allowQwenSearchControl = true,
+            allowQwenSearchOptions = false
+        )
+        assertFalse(qwenBasicSearchPayload.has("enable_thinking"))
+        assertTrue(qwenBasicSearchPayload.getBoolean("enable_search"))
+        assertFalse(qwenBasicSearchPayload.has("search_options"))
+
+        val qwenSysPrompt = com.kejipad.app.ai.ClassroomAskClient.buildClassroomSystemPrompt(
+            courseName = "地籍学",
+            keywords = "不动产",
+            compactFloatingMode = false
+        )
+        assertTrue(qwenSysPrompt.contains("原生联网检索"))
+        assertTrue(qwenSysPrompt.contains("最近 1~3 分钟"))
     }
 
     @Test
     fun smartWebSearchSkipsLocalQuestionsAndTriggersOnExplicitLookup() {
         assertFalse(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("刚才老师这段话什么意思？", hasImage = false))
+        assertFalse(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("正在讲什么", hasImage = false))
+        assertFalse(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("现在讲到哪了", hasImage = false))
         assertFalse(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("这是什么生物", hasImage = true))
         assertFalse(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("请总结一下刚才的公式推导", hasImage = false))
         assertTrue(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("2026年自然资源部最新不动产登记政策规定是什么？", hasImage = false))

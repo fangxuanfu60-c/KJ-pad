@@ -137,24 +137,26 @@ fun FilesScreen(
         isScanning = false
     }
 
-    val folderGroups = remember(allFiles) {
-        allFiles.groupBy { "${it.semesterName} / ${it.courseName}" }
-    }
     var selectedFolder by rememberSaveable { mutableStateOf("全部文件") }
     var fileSearchQuery by rememberSaveable { mutableStateOf("") }
     var fileTypeFilter by rememberSaveable { mutableStateOf("all") } // all / audio / doc
     var mobileShowFiles by rememberSaveable { mutableStateOf(false) }
-    val shownFiles = remember(allFiles, selectedFolder, fileSearchQuery, fileTypeFilter) {
-        val folderFiltered = if (selectedFolder == "全部文件") allFiles
-        else allFiles.filter { "${it.semesterName} / ${it.courseName}" == selectedFolder }
-        val typeFiltered = when (fileTypeFilter) {
-            "audio" -> folderFiltered.filter { it.isAudio }
-            "doc" -> folderFiltered.filter { !it.isAudio }
-            else -> folderFiltered
+    val typeFilteredAllFiles = remember(allFiles, fileTypeFilter) {
+        when (fileTypeFilter) {
+            "audio" -> allFiles.filter { it.isAudio }
+            "doc" -> allFiles.filter { !it.isAudio }
+            else -> allFiles
         }
+    }
+    val folderGroups = remember(typeFilteredAllFiles) {
+        typeFilteredAllFiles.groupBy { "${it.semesterName} / ${it.courseName}" }
+    }
+    val shownFiles = remember(typeFilteredAllFiles, selectedFolder, fileSearchQuery) {
+        val folderFiltered = if (selectedFolder == "全部文件") typeFilteredAllFiles
+        else typeFilteredAllFiles.filter { "${it.semesterName} / ${it.courseName}" == selectedFolder }
         val q = fileSearchQuery.trim().lowercase(Locale.getDefault())
-        if (q.isBlank()) typeFiltered
-        else typeFiltered.filter {
+        if (q.isBlank()) folderFiltered
+        else folderFiltered.filter {
             it.file.name.lowercase(Locale.getDefault()).contains(q) ||
                 it.courseName.lowercase(Locale.getDefault()).contains(q)
         }
@@ -326,7 +328,7 @@ fun FilesScreen(
                         Row(
                             modifier = Modifier
                                 .fillMaxWidth()
-                                .padding(horizontal = 14.dp, vertical = 14.dp),
+                                .padding(horizontal = 14.dp, vertical = 12.dp),
                             horizontalArrangement = Arrangement.SpaceBetween,
                             verticalAlignment = Alignment.CenterVertically
                         ) {
@@ -336,6 +338,39 @@ fun FilesScreen(
                             }
                             IconButton(onClick = { refreshTick++ }, modifier = Modifier.size(32.dp)) {
                                 Icon(Icons.Default.Refresh, contentDescription = "刷新文件")
+                            }
+                        }
+                        Surface(
+                            shape = RoundedCornerShape(10.dp),
+                            color = MaterialTheme.colorScheme.background,
+                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(start = 12.dp, end = 12.dp, bottom = 10.dp)
+                        ) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth().padding(3.dp),
+                                horizontalArrangement = Arrangement.spacedBy(4.dp)
+                            ) {
+                                listOf("all" to "全部", "doc" to "笔记", "audio" to "录音").forEach { (key, label) ->
+                                    val selected = fileTypeFilter == key
+                                    Surface(
+                                        shape = RoundedCornerShape(8.dp),
+                                        color = if (selected) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent,
+                                        modifier = Modifier
+                                            .weight(1f)
+                                            .clickable { fileTypeFilter = key }
+                                    ) {
+                                        Text(
+                                            text = label,
+                                            style = MaterialTheme.typography.labelMedium,
+                                            fontWeight = if (selected) FontWeight.SemiBold else FontWeight.Normal,
+                                            color = if (selected) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            textAlign = androidx.compose.ui.text.style.TextAlign.Center,
+                                            modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
@@ -349,7 +384,7 @@ fun FilesScreen(
                         ) {
                             FolderTreeRow(
                                 title = "全部文件",
-                                subtitle = "${allFiles.size} 个文件 · ${CourseStorageManager.formatSize(allFiles.sumOf { it.sizeBytes })}",
+                                subtitle = "${typeFilteredAllFiles.size} 个文件 · ${CourseStorageManager.formatSize(typeFilteredAllFiles.sumOf { it.sizeBytes })}",
                                 selected = selectedFolder == "全部文件",
                                 onClick = {
                                     selectedFolder = "全部文件"
@@ -444,15 +479,6 @@ fun FilesScreen(
                             shape = RoundedCornerShape(12.dp),
                             modifier = Modifier.weight(1f)
                         )
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            listOf("all" to "全部", "audio" to "录音音频", "doc" to "导出笔记").forEach { (key, label) ->
-                                FilterChip(
-                                    selected = fileTypeFilter == key,
-                                    onClick = { fileTypeFilter = key },
-                                    label = { Text(label, style = MaterialTheme.typography.labelSmall) }
-                                )
-                            }
-                        }
                     }
 
                     if (isScanning && allFiles.isEmpty()) {

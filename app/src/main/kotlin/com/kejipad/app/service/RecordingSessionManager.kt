@@ -883,7 +883,10 @@ object RecordingSessionManager {
                 it.visionAnalysis.isNotBlank() && it.id !in alreadySentSlideIds
             }
         } else emptyList()
-        val cleanPartial = if (isQuickTeacherQuestion) livePartialText.trim() else ""
+        val isRecencyQuery = listOf(
+            "正在", "现在", "刚才", "刚刚", "目前", "这会儿", "当前", "讲到哪", "刚刚讲", "最后讲"
+        ).any { cleanQuestion.contains(it) }
+        val cleanPartial = if (isQuickTeacherQuestion || isRecencyQuery) livePartialText.trim() else ""
         val hasCtx = effectiveIncludeContext && (
             deltaCompact.isNotBlank() ||
                 alreadySentSpeechIds.isNotEmpty() ||
@@ -919,6 +922,8 @@ object RecordingSessionManager {
             append(cleanQuestion)
             if (isQuickTeacherQuestion && hasCtx) {
                 append("\n（提示：请优先结合上方及前文课堂语音实录与课件解析，自动忽略‘有没有同学回答一下上节课’等点名垫话，直接识别并解答老师抛出的实质专业问题。）")
+            } else if (isRecencyQuery && hasCtx) {
+                append("\n（时效权重提示：用户询问的是老师此刻正在讲或刚才讲的内容，请高权重聚焦实录末尾最近 1~3 分钟及【老师刚说到的实时尾句】作答，切勿从头到尾总结整节课。）")
             }
         }
         return IncrementalLiveTurn(

@@ -370,6 +370,7 @@ internal object ClassroomAskClient {
         if (hasImage) return false
         val localOrConceptCues = listOf(
             "总结", "刚刚", "老师", "这段", "这张", "这道", "翻译",
+            "正在", "现在", "讲到哪", "刚才", "这会儿",
             "解释", "什么意思", "怎么算", "推导", "公式", "原理",
             "区别", "对比", "举个例", "举例", "为什么", "是不是",
             "怎么理解", "是什么", "干什么", "讲了什么", "什么生物"
@@ -426,6 +427,7 @@ internal object ClassroomAskClient {
         useReasoningEffort: Boolean = false,
         allowQwenThinkingControl: Boolean = false,
         allowQwenSearchControl: Boolean = false,
+        allowQwenSearchOptions: Boolean = allowQwenSearchControl,
         streamResponse: Boolean = true
     ): JSONObject {
         val messages = JSONArray().apply {
@@ -486,10 +488,12 @@ internal object ClassroomAskClient {
                 }
                 if (allowQwenSearchControl && enableWebSearch) {
                     put("enable_search", true)
-                    put("search_options", JSONObject().apply {
-                        put("enable_source", true)
-                        put("forced_search", true)
-                    })
+                    if (allowQwenSearchOptions) {
+                        put("search_options", JSONObject().apply {
+                            put("enable_source", true)
+                            put("forced_search", true)
+                        })
+                    }
                 }
             }
             put("messages", messages)
@@ -696,6 +700,8 @@ internal object ClassroomAskClient {
                 }
             } else if (enableWebSearch && webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE && isDeepRelay) {
                 onStatusUpdate("未配置 Tavily 搜索 Key（DeepRelay 当前未接服务端联网），按纯模型作答…")
+            } else if (enableWebSearch && needWebSearchNow && webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE) {
+                onStatusUpdate("当前接口未识别为官方联网端点且未配置 Tavily Key，按纯模型作答…")
             }
 
             val allowNativeDeepSeekSearch = webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_DEEPSEEK
@@ -710,6 +716,7 @@ internal object ClassroomAskClient {
                 allowReasoningEffort: Boolean = isDeepRelay,
                 allowQwenThinking: Boolean = isDashScopeOrQwen && !allowReasoningEffort && !allowExt,
                 allowQwenSearch: Boolean = allowNativeQwenSearch && !allowReasoningEffort && !allowExt,
+                allowQwenSearchOptions: Boolean = allowQwenSearch,
                 forceFreshConnection: Boolean = false,
                 streamMode: Boolean = true
             ): Pair<Int, DeepSeekAndAsrClient.ClassroomStreamResult?> {
@@ -726,6 +733,7 @@ internal object ClassroomAskClient {
                     useReasoningEffort = allowReasoningEffort,
                     allowQwenThinkingControl = allowQwenThinking,
                     allowQwenSearchControl = allowQwenSearch,
+                    allowQwenSearchOptions = allowQwenSearchOptions,
                     streamResponse = streamMode
                 )
                 val reqBuilder = Request.Builder()
@@ -774,7 +782,7 @@ internal object ClassroomAskClient {
                         runCatching { android.util.Log.i("ClassroomAsk", "RESP model=$model code=${r.code} headersMs=$headerMs stream=$streamMode") }
                         if (!r.isSuccessful) {
                             val errBody = r.body?.string().orEmpty()
-                            if ((allowExt || allowReasoningEffort || includeUsage || allowQwenThinking || allowQwenSearch) && (r.code == 400 || r.code == 422)) {
+                            if ((allowExt || allowReasoningEffort || includeUsage || allowQwenThinking || allowQwenSearch || allowQwenSearchOptions) && (r.code == 400 || r.code == 422)) {
                                 return r.code to null
                             }
                             error("HTTP ${r.code}: ${errBody.take(220)}")
@@ -895,12 +903,48 @@ internal object ClassroomAskClient {
             }
 
             if (allowNativeQwenSearch) {
+                // 优先保留联网参数，先去掉可能不被部分千问型号（如 qwen-long/qwen-max）支持的 enable_thinking
+                val (_, qwenSearchNoThinkRes) = executeAttempt(
+                    allowExt = false,
+                    allowWebExt = false,
+                    includeUsage = true,
+                    allowQwenThinking = false,
+                    allowQwenSearch = true,
+                    allowQwenSearchOptions = true
+                )
+                if (qwenSearchNoThinkRes != null) return@runCatchingCancellable qwenSearchNoThinkRes
+
+                // 兼容仅支持 enable_search=true、不支持 search_options（forced_search/enable_source）的千问型号
+                val (_, qwenBasicSearchRes) = executeAttempt(
+                    allowExt = false,
+                    allowWebExt = false,
+                    includeUsage = true,
+                    allowQwenThinking = isDashScopeOrQwen && !isDeepRelay && enableThinking,
+                    allowQwenSearch = true,
+                    allowQwenSearchOptions = false
+                )
+                if (qwenBasicSearchRes != null) return@runCatchingCancellable qwenBasicSearchRes
+
+                if (enableThinking) {
+                    val (_, qwenBasicSearchNoThinkRes) = executeAttempt(
+                        allowExt = false,
+                        allowWebExt = false,
+                        includeUsage = true,
+                        allowQwenThinking = false,
+                        allowQwenSearch = true,
+                        allowQwenSearchOptions = false
+                    )
+                    if (qwenBasicSearchNoThinkRes != null) return@runCatchingCancellable qwenBasicSearchNoThinkRes
+                }
+
                 onStatusUpdate("当前千问模型未开启原生联网参数，已切换直答…")
                 val (_, qwenNoSearchRes) = executeAttempt(
                     allowExt = false,
                     allowWebExt = false,
                     includeUsage = true,
-                    allowQwenSearch = false
+                    allowQwenThinking = false,
+                    allowQwenSearch = false,
+                    allowQwenSearchOptions = false
                 )
                 if (qwenNoSearchRes != null) return@runCatchingCancellable qwenNoSearchRes
             }

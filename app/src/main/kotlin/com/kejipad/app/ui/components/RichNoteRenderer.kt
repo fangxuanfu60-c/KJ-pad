@@ -61,8 +61,10 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.VerticalDivider
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
+import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.key
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.produceState
@@ -200,16 +202,53 @@ private class QuoteContextMenuSession(
 
 private val LocalInsideOuterSelectionContainer = staticCompositionLocalOf { false }
 
+internal class SelectionClearController {
+    var activeCoords: LayoutCoordinates? = null
+    var activeSession: Any? = null
+    var onClear: (() -> Unit)? = null
+
+    fun register(coords: LayoutCoordinates?, session: Any?, clear: () -> Unit) {
+        if (activeSession != null && activeSession !== session) {
+            onClear?.invoke()
+        }
+        activeCoords = coords
+        activeSession = session
+        onClear = clear
+    }
+
+    fun unregisterIfMatches(session: Any?) {
+        if (session != null && activeSession === session) {
+            activeSession = null
+            activeCoords = null
+            onClear = null
+        }
+    }
+
+    fun clearIfActive() {
+        val clear = onClear
+        activeSession = null
+        activeCoords = null
+        onClear = null
+        clear?.invoke()
+    }
+}
+
+internal val LocalSelectionClearController = staticCompositionLocalOf<SelectionClearController?> { null }
+
 @Composable
 private fun QuotableSelectionContainer(
     onQuote: ((String) -> Unit)?,
     modifier: Modifier = Modifier,
     content: @Composable () -> Unit
 ) {
+    val controller = LocalSelectionClearController.current
+    var clearTick by remember { mutableIntStateOf(0) }
     if (onQuote == null) {
-        SelectionContainer(modifier = modifier) {
-            CompositionLocalProvider(LocalInsideOuterSelectionContainer provides true) {
-                content()
+        key(clearTick) {
+            SelectionContainer(modifier = modifier) {
+                CompositionLocalProvider(LocalInsideOuterSelectionContainer provides true) {
+                    content()
+                }
             }
         }
         return
@@ -247,9 +286,17 @@ private fun QuotableSelectionContainer(
             override suspend fun showTextContextMenu(dataProvider: TextContextMenuDataProvider) {
                 val session = QuoteContextMenuSession(dataProvider)
                 activeSession = session
+                controller?.register(anchorCoords, session) {
+                    session.close()
+                    if (activeSession === session) {
+                        activeSession = null
+                    }
+                    clearTick++
+                }
                 try {
                     session.awaitClose()
                 } finally {
+                    controller?.unregisterIfMatches(session)
                     if (activeSession === session) {
                         activeSession = null
                     }
@@ -258,9 +305,24 @@ private fun QuotableSelectionContainer(
         }
     }
 
+    DisposableEffect(Unit) {
+        onDispose {
+            activeSession?.let { s ->
+                controller?.unregisterIfMatches(s)
+                s.close()
+            }
+            activeSession = null
+        }
+    }
+
     Box(
         modifier = modifier.onGloballyPositioned { coords ->
-            if (coords.isAttached) anchorCoords = coords
+            if (coords.isAttached) {
+                anchorCoords = coords
+                if (activeSession != null && controller?.activeSession === activeSession) {
+                    controller?.activeCoords = coords
+                }
+            }
         }
     ) {
         CompositionLocalProvider(
@@ -268,8 +330,10 @@ private fun QuotableSelectionContainer(
             LocalTextContextMenuToolbarProvider provides toolbarProvider,
             LocalInsideOuterSelectionContainer provides true
         ) {
-            SelectionContainer(modifier = Modifier.fillMaxWidth()) {
-                content()
+            key(clearTick) {
+                SelectionContainer(modifier = Modifier.fillMaxWidth()) {
+                    content()
+                }
             }
         }
 
