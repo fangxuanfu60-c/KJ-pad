@@ -1,5 +1,7 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.theme.keJiColors
 import android.Manifest
 import android.app.Activity
 import android.content.Intent
@@ -10,6 +12,14 @@ import android.provider.Settings
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.animateFloatAsState
+import androidx.compose.animation.core.snap
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.expandVertically
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.shrinkVertically
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
@@ -17,6 +27,11 @@ import androidx.compose.foundation.border
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.draganddrop.dragAndDropTarget
 import androidx.compose.foundation.gestures.detectHorizontalDragGestures
+import androidx.compose.foundation.gestures.detectTapGestures
+import com.kejipad.app.ui.components.KeJiStatusTag
+import com.kejipad.app.ui.components.KeJiStatusTone
+import com.kejipad.app.ui.components.keJiConfirmPop
+import com.kejipad.app.ui.components.rememberKeJiHaptics
 import androidx.compose.foundation.horizontalScroll
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -42,6 +57,7 @@ import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.HelpOutline
@@ -52,16 +68,21 @@ import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CameraAlt
+import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.ContentCut
+import androidx.compose.material.icons.filled.ContentPaste
 import androidx.compose.material.icons.filled.Delete
+import androidx.compose.material.icons.filled.FormatQuote
 import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.Lock
 import androidx.compose.material.icons.filled.LockOpen
 import androidx.compose.material.icons.filled.Mic
 import androidx.compose.material.icons.filled.Pause
+import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.PictureInPictureAlt
 import androidx.compose.material.icons.filled.PlayArrow
+import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Star
 import androidx.compose.material.icons.filled.Stop
 import androidx.compose.material.icons.filled.Summarize
@@ -89,7 +110,9 @@ import androidx.compose.runtime.derivedStateOf
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableFloatStateOf
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.produceState
 import androidx.compose.runtime.remember
 import androidx.compose.runtime.rememberCoroutineScope
 import androidx.compose.runtime.rememberUpdatedState
@@ -101,10 +124,19 @@ import androidx.compose.ui.Modifier
 import androidx.compose.ui.draganddrop.DragAndDropEvent
 import androidx.compose.ui.draganddrop.DragAndDropTarget
 import androidx.compose.ui.draganddrop.toAndroidDragEvent
+import androidx.compose.animation.core.animateFloat
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.draw.drawWithContent
+import com.kejipad.app.ui.components.keJiPressScale
+import com.kejipad.app.ui.components.LocalKeJiMotionAllowed
+import androidx.compose.ui.focus.FocusRequester
+import androidx.compose.ui.focus.focusRequester
+import androidx.compose.ui.graphics.SolidColor
 import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.layout.ContentScale
+import androidx.compose.ui.layout.onSizeChanged
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
@@ -120,8 +152,10 @@ import androidx.compose.ui.unit.sp
 import androidx.compose.ui.window.Dialog
 import androidx.core.content.ContextCompat
 import androidx.core.content.FileProvider
+import com.kejipad.app.alarm.ClassAlarmScheduler
 import com.kejipad.app.data.AppRepository
 import com.kejipad.app.model.ClassNote
+import com.kejipad.app.model.CourseItem
 import com.kejipad.app.model.LiveFeedItem
 import com.kejipad.app.model.LiveFeedType
 import com.kejipad.app.model.SlideAttachment
@@ -135,15 +169,16 @@ import com.kejipad.app.service.RecordingUiState
 import com.kejipad.app.storage.CourseStorageManager
 import com.kejipad.app.storage.ExternalSlideIntakeHelper
 import com.kejipad.app.storage.RecordedSpanMapper
+import com.kejipad.app.ui.components.LocalKeJiFeedback
 import com.kejipad.app.ui.components.QaAnnotationCard
 import com.kejipad.app.ui.components.QaTogglePill
 import com.kejipad.app.ui.components.RemoteCameraCaptureDialog
 import com.kejipad.app.ui.components.RichNoteLazyColumn
 import com.kejipad.app.ui.components.SlideAttachmentsStrip
+import com.kejipad.app.ui.components.showSmart
+import com.kejipad.app.ui.theme.courseAccentColor
 import com.kejipad.app.ui.theme.KeJiLayout
 import com.kejipad.app.ui.theme.KeJiRadius
-import com.kejipad.app.ui.theme.SuccessGreen
-import com.kejipad.app.ui.theme.WarningAmber
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
 import kotlinx.coroutines.launch
@@ -156,36 +191,89 @@ import java.util.UUID
 
 @Composable
 fun RecorderScreen(
-    onFinishedToNotes: () -> Unit
+    onFinishedToNotes: () -> Unit,
+    isActiveTab: Boolean = true
 ) {
+    val motionAllowed = isActiveTab && LocalKeJiMotionAllowed.current
     val context = LocalContext.current
+    val feedback = LocalKeJiFeedback.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val recState by RecordingSessionManager.state.collectAsState()
     val activeSemester by AppRepository.activeSemester.collectAsState()
+    val effectiveWeek = remember(activeSemester.id, activeSemester.startDate, activeSemester.currentWeek) {
+        AppRepository.resolveEffectiveWeek(activeSemester)
+    }
     val courses by AppRepository.courses.collectAsState()
     val settings by AppRepository.settings.collectAsState()
+
+    val hasAsrKey = settings.asrApiKey.isNotBlank() || settings.asrApiSecret.isNotBlank() || settings.asrEngineMode == "local_sherpa"
+    val useRealtimeWs = ClassRecordingService.shouldUseRealtimeWsStream(settings)
+    val deepseekModelLabel = settings.deepseekModel.trim().ifBlank { "deepseek-flash" }
+    val asrReadinessLabel = when {
+        settings.asrEngineMode == "local_sherpa" -> "端侧离线识别就绪"
+        hasAsrKey && useRealtimeWs -> "流式实时字幕就绪"
+        hasAsrKey -> "分段实时听讲就绪"
+        else -> "仅本地录音（未配 ASR 字幕）"
+    }
+
+    var manualSelectedCourseId by rememberSaveable { mutableStateOf<String?>(null) }
+    var preflightNowMs by remember { mutableStateOf(System.currentTimeMillis()) }
+    LaunchedEffect(recState.isRecording) {
+        if (!recState.isRecording) {
+            preflightNowMs = System.currentTimeMillis()
+            while (true) {
+                delay(30_000L)
+                preflightNowMs = System.currentTimeMillis()
+            }
+        }
+    }
+    val autoMatchedCourse = remember(courses, effectiveWeek, settings.leadMinutes, preflightNowMs) {
+        ClassAlarmScheduler.resolveContextCourse(courses, effectiveWeek, settings.leadMinutes, preflightNowMs)
+    }
+    val selectedCourseForStart = remember(manualSelectedCourseId, courses, autoMatchedCourse) {
+        when (manualSelectedCourseId) {
+            null -> autoMatchedCourse
+            "__FREE__" -> null
+            else -> courses.find { it.id == manualSelectedCourseId } ?: autoMatchedCourse
+        }
+    }
+
+    fun startRecordingForSelectedCourse() {
+        val c = selectedCourseForStart
+        val mergedEnd = if (c != null) {
+            ClassAlarmScheduler.resolveMergedEndTime(
+                course = c,
+                allCourses = courses,
+                currentWeek = effectiveWeek,
+                mergeEnabled = settings.mergeConsecutiveClasses
+            )
+        } else {
+            ""
+        }
+        val desc = when {
+            c != null && manualSelectedCourseId != null -> "手动指定课程 · 教师：${c.teacher} · ${c.startTime}-${mergedEnd.ifBlank { c.endTime }}"
+            c != null -> "课表自动匹配 · 教师：${c.teacher} · ${c.startTime}-${mergedEnd.ifBlank { c.endTime }}"
+            else -> "手动自由录制"
+        }
+        ClassRecordingService.startRecording(
+            context = context,
+            courseId = c?.id.orEmpty(),
+            courseName = c?.name ?: "课堂自由录音",
+            teacher = c?.teacher ?: "教师",
+            room = c?.room ?: "教室",
+            endTime = mergedEnd,
+            scheduleDesc = desc
+        )
+    }
 
     val permLauncher = rememberLauncherForActivityResult(
         ActivityResultContracts.RequestPermission()
     ) { granted ->
         if (granted) {
-            val c = com.kejipad.app.alarm.ClassAlarmScheduler.resolveContextCourse(
-                courses,
-                activeSemester.currentWeek,
-                settings.leadMinutes
-            )
-            ClassRecordingService.startRecording(
-                context = context,
-                courseId = c?.id.orEmpty(),
-                courseName = c?.name ?: "课堂自由录音",
-                teacher = c?.teacher ?: "教师",
-                room = c?.room ?: "教室",
-                endTime = c?.endTime.orEmpty(),
-                scheduleDesc = "手动开启录制"
-            )
+            startRecordingForSelectedCourse()
         } else {
-            Toast.makeText(context, "未授予麦克风权限，无法录音", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "未授予麦克风权限，无法录音", Toast.LENGTH_SHORT)
         }
     }
 
@@ -198,27 +286,14 @@ fun RecorderScreen(
                 permLauncher.launch(Manifest.permission.RECORD_AUDIO)
                 return
             }
-            val c = com.kejipad.app.alarm.ClassAlarmScheduler.resolveContextCourse(
-                courses,
-                activeSemester.currentWeek,
-                settings.leadMinutes
-            )
-            ClassRecordingService.startRecording(
-                context = context,
-                courseId = c?.id.orEmpty(),
-                courseName = c?.name ?: "课堂自由录音",
-                teacher = c?.teacher ?: "教师",
-                room = c?.room ?: "教室",
-                endTime = c?.endTime.orEmpty(),
-                scheduleDesc = if (c != null) "教师：${c.teacher} · 定时：${c.startTime}-${c.endTime}" else "手动自由录制"
-            )
+            startRecordingForSelectedCourse()
         }
     }
 
     fun toggleFloatingWindow() {
         val ok = FloatingCaptionService.toggle(context)
         if (!ok) {
-            Toast.makeText(context, "请先授予「悬浮窗/显示在其他应用上层」权限", Toast.LENGTH_LONG).show()
+            feedback.showSmart(context, "请先授予「悬浮窗/显示在其他应用上层」权限", Toast.LENGTH_LONG)
             runCatching {
                 context.startActivity(
                     Intent(
@@ -234,10 +309,10 @@ fun RecorderScreen(
         scope.launch {
             ClassRecordingService.generateBreakSnapshotSummary(context)
                 .onSuccess {
-                    Toast.makeText(context, "已整理上半节阶段小结（底层录音继续不中断）", Toast.LENGTH_SHORT).show()
+                    feedback.showSmart(context, "已整理上半节阶段小结（底层录音继续不中断）", Toast.LENGTH_SHORT)
                 }
                 .onFailure { err ->
-                    Toast.makeText(context, err.message ?: "阶段小结生成失败", Toast.LENGTH_LONG).show()
+                    feedback.showSmart(context, err.message ?: "阶段小结生成失败", Toast.LENGTH_LONG)
                 }
         }
     }
@@ -252,7 +327,7 @@ fun RecorderScreen(
         val draftNote = ClassNote(
             id = "n_${UUID.randomUUID().toString().take(8)}",
             courseName = recState.courseName,
-            title = "第 ${activeSemester.currentWeek} 周 · ${recState.courseName} 阶段笔记 (${recState.breakSummaryUpdatedAtText})",
+            title = "第 $effectiveWeek 周 · ${recState.courseName} 阶段笔记 (${recState.breakSummaryUpdatedAtText})",
             createdAtText = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.CHINA).format(Date()),
             room = recState.room,
             durationSec = recState.elapsedSec.coerceAtLeast(1),
@@ -267,12 +342,13 @@ fun RecorderScreen(
             attachments = recState.attachments
         )
         AppRepository.addOrUpdateNote(context, draftNote)
-        Toast.makeText(context, "已将当前阶段小结存入「个人知识库」", Toast.LENGTH_SHORT).show()
+        feedback.showSmart(context, "已将当前阶段小结存入「个人知识库」", Toast.LENGTH_SHORT)
     }
 
     var pendingLiveCameraFile by remember { mutableStateOf<File?>(null) }
     var pendingChatCameraFile by remember { mutableStateOf<File?>(null) }
     var pendingChatImagePath by rememberSaveable { mutableStateOf<String?>(null) }
+    var pendingChatImageSourceLabel by rememberSaveable { mutableStateOf("问答插图") }
     var showRemoteCaptureDialog by remember { mutableStateOf(false) }
     var remoteCaptureForChatBox by remember { mutableStateOf(true) }
     var isExternalDragHovering by remember { mutableStateOf(false) }
@@ -287,18 +363,21 @@ fun RecorderScreen(
             } ?: error("无法读取图片流")
             outFile.takeIf { it.exists() && it.length() > 0L } ?: error("图片为空")
         }.getOrElse { err ->
-            Toast.makeText(context, "暂存图片失败：${err.message}", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "暂存图片失败：${err.message}", Toast.LENGTH_SHORT)
             return
         }
         pendingChatImagePath = stagedFile.absolutePath
+        pendingChatImageSourceLabel = sourceLabel.trim().ifBlank { "问答插图" }
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        Toast.makeText(context, "已将「$sourceLabel」图片停驻聊天框，可直接点「速查」识图或补充文字", Toast.LENGTH_SHORT).show()
+        feedback.showSmart(context, "已将「$sourceLabel」图片停驻聊天框，发送提问后将自动归档入本课课件与课堂记录", Toast.LENGTH_SHORT)
     }
 
     fun ingestLiveSlideUris(
         uris: List<Uri>,
         defaultSourceTag: String,
         sourceLabel: String,
+        targetSession: com.kejipad.app.service.RecordingUiState? = null,
+        phoneTime: Long = 0L,
         onFinallyRelease: () -> Unit = {}
     ) {
         val hasVisionKey = latestHasVisionKey
@@ -306,6 +385,7 @@ fun RecorderScreen(
             context = context,
             uris = uris,
             defaultSourceTag = defaultSourceTag,
+            targetSession = targetSession, phoneTime = phoneTime,
             onFinallyReleasePermissions = onFinallyRelease,
             onCompleted = { savedCount, lastSec, errMsg ->
                 if (savedCount > 0) {
@@ -318,19 +398,19 @@ fun RecorderScreen(
                     errorMsg = errMsg,
                     sourceLabel = sourceLabel
                 )
-                Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+                feedback.showSmart(context, msg, Toast.LENGTH_SHORT)
             }
         )
     }
 
     fun pasteSlideFromClipboard() {
         if (!recState.isRecording) {
-            Toast.makeText(context, "请先开始录音再粘贴课堂图片", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "请先开始录音再粘贴课堂图片", Toast.LENGTH_SHORT)
             return
         }
         val uris = ExternalSlideIntakeHelper.extractClipboardImageUris(context)
         if (uris.isEmpty()) {
-            Toast.makeText(context, "剪贴板暂无可导入图片（先复制图片或截屏后再点此粘贴）", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "剪贴板暂无可导入图片（先复制图片或截屏后再点此粘贴）", Toast.LENGTH_SHORT)
             return
         }
         ingestLiveSlideUris(uris, defaultSourceTag = "剪贴板粘贴", sourceLabel = "剪贴板")
@@ -339,7 +419,7 @@ fun RecorderScreen(
     fun pasteSlideToChatBox() {
         val uris = ExternalSlideIntakeHelper.extractClipboardImageUris(context)
         if (uris.isEmpty()) {
-            Toast.makeText(context, "剪贴板暂无可导入图片（先复制图片或截屏后再点此粘贴）", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "剪贴板暂无可导入图片（先复制图片或截屏后再点此粘贴）", Toast.LENGTH_SHORT)
             return
         }
         stageUriToChatBox(uris.first(), "剪贴板")
@@ -374,7 +454,7 @@ fun RecorderScreen(
             pendingChatCameraFile = file
             chatCameraLauncher.launch(uri)
         }.onFailure { err ->
-            Toast.makeText(context, "无法启动相机：${err.message}", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "无法启动相机：${err.message}", Toast.LENGTH_SHORT)
         }
     }
 
@@ -395,17 +475,14 @@ fun RecorderScreen(
             pendingLiveCameraFile = file
             slideCameraLauncher.launch(uri)
         }.onFailure { err ->
-            Toast.makeText(context, "无法启动相机：${err.message}", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "无法启动相机：${err.message}", Toast.LENGTH_SHORT)
         }
     }
 
-    val hasAsrKey = settings.asrApiKey.isNotBlank() || settings.asrApiSecret.isNotBlank() || settings.asrEngineMode == "local_sherpa"
-    val useRealtimeWs = ClassRecordingService.shouldUseRealtimeWsStream(settings)
-    val deepseekModelLabel = settings.deepseekModel.trim().ifBlank { "deepseek-flash" }
-
-    var leftTabMode by rememberSaveable { mutableIntStateOf(0) } // 0 = 随堂速查 DeepSeek, 1 = 课间小结
-    var qaDraft by rememberSaveable { mutableStateOf("") }
-    var quotedInClassText by rememberSaveable { mutableStateOf<String?>(null) }
+    var leftTabMode by rememberSaveable { mutableIntStateOf(0) } // 0 = 随堂速查, 1 = 课间小结, 2 = 手机端实录, 3 = 课件图
+    val savedQuestion = rememberQaDraft(context, recState.sessionNoteId)
+    var qaDraft by savedQuestion.text
+    var quotedInClassText by savedQuestion.quote
     var includeLectureContext by rememberSaveable { mutableStateOf(true) }
     // 默认关闭非必要自动联网，避免每次问课堂概念都触发网页检索烧未命中 Token；需查课外资料时一键点开
     var enableWebSearch by rememberSaveable { mutableStateOf(false) }
@@ -418,15 +495,17 @@ fun RecorderScreen(
     fun submitQaQuestion(questionText: String, isQuickTeacherQ: Boolean) {
         val q = questionText.trim()
         val imgPath = if (isQuickTeacherQ) null else pendingChatImagePath
+        val imgSourceTag = if (isQuickTeacherQ) "问答插图" else pendingChatImageSourceLabel
         val quotedSnapshot = if (isQuickTeacherQ) null else quotedInClassText
         if (q.isBlank() && imgPath.isNullOrBlank()) {
-            Toast.makeText(context, "请输入想要检索的问题或先添加图片", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "请输入想要检索的问题或先添加图片", Toast.LENGTH_SHORT)
             return
         }
         leftTabMode = 0
         if (!isQuickTeacherQ) {
             pendingChatImagePath = null
-            quotedInClassText = null
+            pendingChatImageSourceLabel = "问答插图"
+            savedQuestion.replace("")
         }
         RecordingSessionManager.askDeepSeekInClass(
             question = q,
@@ -435,13 +514,15 @@ fun RecorderScreen(
             enableWebSearch = enableWebSearch,
             enableThinking = enableThinking,
             imagePath = imgPath,
-            quotedExcerpt = quotedSnapshot
+            quotedExcerpt = quotedSnapshot,
+            context = context,
+            imageSourceTag = imgSourceTag
         )
     }
 
     fun triggerManualCutQuestionPicker() {
         if (!recState.isRecording) {
-            Toast.makeText(context, "请先开始录音再使用截断识问", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "请先开始录音再使用截断识问", Toast.LENGTH_SHORT)
             return
         }
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
@@ -465,7 +546,7 @@ fun RecorderScreen(
             override fun onDrop(event: DragAndDropEvent): Boolean {
                 isExternalDragHovering = false
                 if (!latestIsRecording) {
-                    Toast.makeText(context, "请先开始录音再拖入课堂图片", Toast.LENGTH_SHORT).show()
+                    feedback.showSmart(context, "请先开始录音再拖入课堂图片", Toast.LENGTH_SHORT)
                     return false
                 }
                 val androidEvt = event.toAndroidDragEvent()
@@ -473,7 +554,7 @@ fun RecorderScreen(
                     runCatching { context.contentResolver.getType(uri) }.getOrNull()
                 }
                 if (uris.isEmpty()) {
-                    Toast.makeText(context, "未识别到可导入的图片文件", Toast.LENGTH_SHORT).show()
+                    feedback.showSmart(context, "未识别到可导入的图片文件", Toast.LENGTH_SHORT)
                     return false
                 }
                 val dragPerms = (context as? Activity)?.requestDragAndDropPermissions(androidEvt)
@@ -500,32 +581,44 @@ fun RecorderScreen(
                 target = externalDropTarget
             )
     ) {
-    var splitFraction by rememberSaveable { mutableFloatStateOf(0.715f) }
+    var splitFraction by rememberSaveable { mutableFloatStateOf(0.618034f) }
+    var quickBookmarkFeedId by remember { mutableStateOf<String?>(null) }
+    var quickBookmarkSec by remember { mutableIntStateOf(0) }
+    var quickBookmarkEditing by remember { mutableStateOf(false) }
+    var quickBookmarkDraft by remember { mutableStateOf("") }
+    var qaFocusTick by remember { mutableIntStateOf(0) }
+
+    LaunchedEffect(quickBookmarkFeedId, quickBookmarkEditing, recState.isRecording) {
+        if (!recState.isRecording) {
+            quickBookmarkFeedId = null
+            quickBookmarkEditing = false
+        } else if (quickBookmarkFeedId != null && !quickBookmarkEditing) {
+            delay(4000L)
+            quickBookmarkFeedId = null
+        }
+    }
+
     val saveAllQaToNote: () -> Unit = {
         val saved = RecordingSessionManager.archiveCurrentQaSessionToNote(
             context = context,
             semesterId = activeSemester.id,
-            currentWeek = activeSemester.currentWeek
+            currentWeek = effectiveWeek
         )
         val msg = if (saved > 0) {
             "已将当前全部 $saved 轮课中对话合并保存至本节课「AI 陪学」"
         } else {
             "当前对话已保存或尚无新完成回答"
         }
-        Toast.makeText(context, msg, Toast.LENGTH_SHORT).show()
+        feedback.showSmart(context, msg, Toast.LENGTH_SHORT)
     }
     val saveSingleQaToNote: (String) -> Unit = { entryId ->
         val ok = RecordingSessionManager.archiveSingleQaTurnToNote(
             context = context,
             semesterId = activeSemester.id,
-            currentWeek = activeSemester.currentWeek,
+            currentWeek = effectiveWeek,
             entryId = entryId
         )
-        Toast.makeText(
-            context,
-            if (ok) "已单独保存该条问答至本节课「AI 陪学」" else "暂未可保存的内容",
-            Toast.LENGTH_SHORT
-        ).show()
+        feedback.showSmart(context, if (ok) "已单独保存该条问答至本节课「AI 陪学」" else "暂未可保存的内容", Toast.LENGTH_SHORT)
     }
     val toggleLiveAction: () -> Unit = {
         if (recState.isRecording) {
@@ -533,13 +626,43 @@ fun RecorderScreen(
         } else {
             val next = !settings.liveTranscriptEnabled
             AppRepository.updateSettings(context, settings.copy(liveTranscriptEnabled = next), reschedule = false)
-            Toast.makeText(context, if (next) "已默认开启实时听讲与重点捕捉" else "已关闭实时听讲", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, if (next) "已开启实时字幕" else "已关闭实时听讲", Toast.LENGTH_SHORT)
         }
     }
     val bookmarkAction: () -> Unit = {
         haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-        RecordingSessionManager.addBookmark()
-        Toast.makeText(context, "已无声标记重点时间戳", Toast.LENGTH_SHORT).show()
+        quickBookmarkFeedId = RecordingSessionManager.addManualBookmarkAndReturnFeedId()
+        quickBookmarkSec = recState.elapsedSec
+        quickBookmarkEditing = false
+        quickBookmarkDraft = ""
+    }
+    val applyQuickBookmarkMemo: (String) -> Unit = { memoText ->
+        val fid = quickBookmarkFeedId
+        if (fid != null && RecordingSessionManager.updateManualBookmarkMemo(fid, memoText)) {
+            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
+            feedback.showSmart(context, "已补充重点备注：${memoText.trim()}", Toast.LENGTH_SHORT)
+        }
+        quickBookmarkFeedId = null
+        quickBookmarkEditing = false
+        quickBookmarkDraft = ""
+    }
+    val preflightMergedEndTime = remember(selectedCourseForStart, courses, effectiveWeek, settings.mergeConsecutiveClasses) {
+        selectedCourseForStart?.let {
+            ClassAlarmScheduler.resolveMergedEndTime(
+                course = it,
+                allCourses = courses,
+                currentWeek = effectiveWeek,
+                mergeEnabled = settings.mergeConsecutiveClasses
+            )
+        }.orEmpty()
+    }
+    val quoteTranscriptToChat: (String) -> Unit = { excerpt ->
+        val clean = excerpt.trim()
+        if (clean.isNotBlank()) {
+            quotedInClassText = clean
+            leftTabMode = 0
+            qaFocusTick++
+        }
     }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
         val isWide = maxWidth >= KeJiLayout.WideContentMin
@@ -552,17 +675,26 @@ fun RecorderScreen(
             val totalWidthPx = with(LocalDensity.current) { (maxWidth - 44.dp).toPx().coerceAtLeast(1f) }
             Row(modifier = Modifier.fillMaxSize().padding(14.dp)) {
                 RecorderMainCard(
-                    modifier = Modifier.weight(splitFraction.coerceIn(0.34f, 0.76f)).fillMaxHeight(),
+                    modifier = Modifier.weight(splitFraction.coerceIn(0.38f, 0.72f)).fillMaxHeight(),
                     isCompactHeight = false,
+                    motionAllowed = motionAllowed,
                     recState = recState,
                     hasAsrKey = hasAsrKey,
+                    asrReadinessLabel = asrReadinessLabel,
                     deepseekModelLabel = deepseekModelLabel,
+                    courses = courses,
+                    autoMatchedCourse = autoMatchedCourse,
+                    selectedCourseForStart = selectedCourseForStart,
+                    manualSelectedCourseId = manualSelectedCourseId,
+                    preflightMergedEndTime = preflightMergedEndTime,
+                    onSelectPreflightCourse = { manualSelectedCourseId = it },
                     leftTabMode = leftTabMode,
                     onLeftTabChange = { leftTabMode = it },
                     qaDraft = qaDraft,
                     onQaDraftChange = { qaDraft = it },
+                    qaFocusTick = qaFocusTick,
                     quotedText = quotedInClassText,
-                    onQuoteText = { quotedInClassText = it; leftTabMode = 0 },
+                    onQuoteText = { quotedInClassText = it; leftTabMode = 0; qaFocusTick++ },
                     onClearQuote = { quotedInClassText = null },
                     pendingChatImagePath = pendingChatImagePath,
                     onClearPendingChatImage = { pendingChatImagePath = null },
@@ -575,7 +707,6 @@ fun RecorderScreen(
                     latestQuestionText = latestQuestion?.text,
                     onSubmitQuestion = { q, isQuick ->
                         submitQaQuestion(q, isQuick)
-                        if (!isQuick) qaDraft = ""
                     },
                     onStopAi = { RecordingSessionManager.stopMainAiAsk() },
                     onSaveQaSession = saveAllQaToNote,
@@ -585,7 +716,20 @@ fun RecorderScreen(
                     onToggleLive = toggleLiveAction,
                     onToggleFloating = ::toggleFloatingWindow,
                     onBookmark = bookmarkAction,
+                    quickBookmarkVisible = quickBookmarkFeedId != null,
+                    quickBookmarkSec = quickBookmarkSec,
+                    quickBookmarkEditing = quickBookmarkEditing,
+                    quickBookmarkDraft = quickBookmarkDraft,
+                    onQuickBookmarkStartEdit = { quickBookmarkEditing = true },
+                    onQuickBookmarkDraftChange = { quickBookmarkDraft = it },
+                    onQuickBookmarkSubmitMemo = applyQuickBookmarkMemo,
+                    onDismissQuickBookmark = {
+                        quickBookmarkFeedId = null
+                        quickBookmarkEditing = false
+                    },
                     onAttachSlide = { slidePickerLauncher.launch("image/*") },
+                    onArchiveCameraSlide = ::launchLiveCameraSlideCapture,
+                    onArchiveClipboardSlide = ::pasteSlideFromClipboard,
                     onChatAttachSlide = { chatImagePickerLauncher.launch("image/*") },
                     onPasteClipboardSlide = ::pasteSlideToChatBox,
                     onCameraSlide = ::launchChatCameraCapture,
@@ -604,6 +748,7 @@ fun RecorderScreen(
                         if (qaDraft.isBlank()) {
                             qaDraft = "请结合这张《${att.caption}》讲解："
                         }
+                        qaFocusTick++
                     },
                     onGenerateBreakSummary = {
                         leftTabMode = 1
@@ -611,8 +756,13 @@ fun RecorderScreen(
                     },
                     onSaveBreakDraft = ::saveBreakSummaryDraft,
                     onStopAndProcess = {
+                        val unsent = savedQuestion.combined.takeIf { recState.sessionNoteId.isNotBlank() }.orEmpty()
                         ClassRecordingService.stopAndProcess(context)
-                        Toast.makeText(context, "已停止录音，正在后台队列生成完整笔记", Toast.LENGTH_SHORT).show()
+                        feedback.showSmart(
+                            context,
+                            if (unsent.isNotBlank()) "已停止录音，未发出的问题已留在笔记草稿里" else "已停止录音，正在后台生成笔记",
+                            Toast.LENGTH_SHORT
+                        )
                         onFinishedToNotes()
                     }
                 )
@@ -623,7 +773,7 @@ fun RecorderScreen(
                         .pointerInput(totalWidthPx) {
                             detectHorizontalDragGestures { change, dragAmount ->
                                 change.consume()
-                                splitFraction = (splitFraction + dragAmount / totalWidthPx).coerceIn(0.34f, 0.76f)
+                                splitFraction = (splitFraction + dragAmount / totalWidthPx).coerceIn(0.38f, 0.72f)
                             }
                         },
                     contentAlignment = Alignment.Center
@@ -633,34 +783,43 @@ fun RecorderScreen(
                             .width(4.dp)
                             .height(58.dp)
                             .clip(RoundedCornerShape(999.dp))
-                            .background(Color.White)
+                            .background(MaterialTheme.colorScheme.surface)
                             .border(0.75.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(999.dp))
                     )
                 }
                 LiveFeedAndAnchorsCard(
-                    modifier = Modifier.weight((1f - splitFraction).coerceIn(0.24f, 0.66f)).fillMaxHeight(),
+                    modifier = Modifier.weight((1f - splitFraction).coerceIn(0.28f, 0.62f)).fillMaxHeight(),
+                    isActiveTab = isActiveTab,
                     recState = recState,
-                    useRealtimeWs = useRealtimeWs,
-                    chunkSeconds = settings.liveChunkSeconds,
                     onQuickAskQuestion = { qText -> submitQaQuestion(qText, true) },
+                    onQuoteToChat = quoteTranscriptToChat,
                     onUpdateText = { id, txt -> RecordingSessionManager.updateLiveFeedText(id, txt) },
                     onRemove = { id -> RecordingSessionManager.removeLiveFeedItem(id) }
                 )
             }
         } else {
-            // 手机竖屏单页结构：固定顶部 7 键控制区 + 中下部弹性双/三 Tab 视口，禁止外层整页滚动淹没安全锁与高频按键
+            // 手机竖屏单页结构：固定顶部控台 + 中下部弹性多 Tab 视口，禁止外层整页滚动淹没安全锁与高频按键
             RecorderMainCard(
                 modifier = Modifier.fillMaxSize().padding(8.dp),
                 isCompactHeight = true,
+                motionAllowed = motionAllowed,
                 recState = recState,
                 hasAsrKey = hasAsrKey,
+                asrReadinessLabel = asrReadinessLabel,
                 deepseekModelLabel = deepseekModelLabel,
+                courses = courses,
+                autoMatchedCourse = autoMatchedCourse,
+                selectedCourseForStart = selectedCourseForStart,
+                manualSelectedCourseId = manualSelectedCourseId,
+                preflightMergedEndTime = preflightMergedEndTime,
+                onSelectPreflightCourse = { manualSelectedCourseId = it },
                 leftTabMode = leftTabMode,
                 onLeftTabChange = { leftTabMode = it },
                 qaDraft = qaDraft,
                 onQaDraftChange = { qaDraft = it },
+                qaFocusTick = qaFocusTick,
                 quotedText = quotedInClassText,
-                onQuoteText = { quotedInClassText = it; leftTabMode = 0 },
+                onQuoteText = { quotedInClassText = it; leftTabMode = 0; qaFocusTick++ },
                 onClearQuote = { quotedInClassText = null },
                 pendingChatImagePath = pendingChatImagePath,
                 onClearPendingChatImage = { pendingChatImagePath = null },
@@ -674,7 +833,6 @@ fun RecorderScreen(
                 onSubmitQuestion = { q, isQuick ->
                     leftTabMode = 0
                     submitQaQuestion(q, isQuick)
-                    if (!isQuick) qaDraft = ""
                 },
                 onStopAi = { RecordingSessionManager.stopMainAiAsk() },
                 onSaveQaSession = saveAllQaToNote,
@@ -684,7 +842,20 @@ fun RecorderScreen(
                 onToggleLive = toggleLiveAction,
                 onToggleFloating = ::toggleFloatingWindow,
                 onBookmark = bookmarkAction,
+                quickBookmarkVisible = quickBookmarkFeedId != null,
+                quickBookmarkSec = quickBookmarkSec,
+                quickBookmarkEditing = quickBookmarkEditing,
+                quickBookmarkDraft = quickBookmarkDraft,
+                onQuickBookmarkStartEdit = { quickBookmarkEditing = true },
+                onQuickBookmarkDraftChange = { quickBookmarkDraft = it },
+                onQuickBookmarkSubmitMemo = applyQuickBookmarkMemo,
+                onDismissQuickBookmark = {
+                    quickBookmarkFeedId = null
+                    quickBookmarkEditing = false
+                },
                 onAttachSlide = { slidePickerLauncher.launch("image/*") },
+                onArchiveCameraSlide = ::launchLiveCameraSlideCapture,
+                onArchiveClipboardSlide = ::pasteSlideFromClipboard,
                 onChatAttachSlide = { chatImagePickerLauncher.launch("image/*") },
                 onPasteClipboardSlide = ::pasteSlideToChatBox,
                 onCameraSlide = ::launchChatCameraCapture,
@@ -703,6 +874,7 @@ fun RecorderScreen(
                     if (qaDraft.isBlank()) {
                         qaDraft = "请结合这张《${att.caption}》讲解："
                     }
+                    qaFocusTick++
                 },
                 onGenerateBreakSummary = {
                     leftTabMode = 1
@@ -710,21 +882,26 @@ fun RecorderScreen(
                 },
                 onSaveBreakDraft = ::saveBreakSummaryDraft,
                 onStopAndProcess = {
+                    val unsent = savedQuestion.combined.takeIf { recState.sessionNoteId.isNotBlank() }.orEmpty()
                     ClassRecordingService.stopAndProcess(context)
-                    Toast.makeText(context, "已停止录音，正在后台队列生成完整笔记", Toast.LENGTH_SHORT).show()
+                    feedback.showSmart(
+                        context,
+                        if (unsent.isNotBlank()) "已停止录音，未发出的问题已留在笔记草稿里" else "已停止录音，正在后台生成笔记",
+                        Toast.LENGTH_SHORT
+                    )
                     onFinishedToNotes()
                 },
                 liveFeedContent = { liveMod ->
                     LiveFeedAndAnchorsCard(
                         modifier = liveMod,
+                        isActiveTab = isActiveTab,
                         recState = recState,
-                        useRealtimeWs = useRealtimeWs,
-                        chunkSeconds = settings.liveChunkSeconds,
                         embedded = true,
                         onQuickAskQuestion = { qText ->
                             leftTabMode = 0
                             submitQaQuestion(qText, true)
                         },
+                        onQuoteToChat = quoteTranscriptToChat,
                         onUpdateText = { id, txt -> RecordingSessionManager.updateLiveFeedText(id, txt) },
                         onRemove = { id -> RecordingSessionManager.removeLiveFeedItem(id) }
                     )
@@ -738,7 +915,7 @@ fun RecorderScreen(
                 modifier = Modifier
                     .fillMaxSize()
                     .padding(16.dp),
-                shape = RoundedCornerShape(22.dp),
+                shape = RoundedCornerShape(KeJiRadius.Container),
                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.90f),
                 border = BorderStroke(2.5.dp, MaterialTheme.colorScheme.primary)
             ) {
@@ -804,6 +981,7 @@ fun RecorderScreen(
     }
 
     if (showRemoteCaptureDialog) {
+        val originalSession = remember { recState }
         RemoteCameraCaptureDialog(
             courseName = recState.courseName.ifBlank { "当前课堂" },
             settings = settings,
@@ -816,6 +994,7 @@ fun RecorderScreen(
                     ingestLiveSlideUris(
                         uris = listOf(uri),
                         defaultSourceTag = "手机拍照",
+                        targetSession = originalSession, phoneTime = result.takenWallMillis,
                         sourceLabel = "手机联动(${result.channelLabel})"
                     )
                 }
@@ -824,18 +1003,83 @@ fun RecorderScreen(
     }
 }
 
+@Composable
+private fun MicroAudioLevelBars(
+    audioLevel: Float,
+    isActive: Boolean,
+    isQuietWarning: Boolean,
+    modifier: Modifier = Modifier
+) {
+    val history = remember { androidx.compose.runtime.mutableStateListOf(0f, 0f, 0f, 0f, 0f) }
+    val latestLevel by androidx.compose.runtime.rememberUpdatedState(audioLevel)
+    LaunchedEffect(isActive) {
+        androidx.compose.runtime.snapshotFlow { if (isActive) latestLevel.coerceIn(0f, 1f) else 0f }
+            .collect { level ->
+                if (level <= .001f) {
+                    for (i in history.indices) history[i] = 0f
+                } else {
+                    for (i in 0..3) history[i] = history[i + 1]
+                    history[4] = level
+                }
+                kotlinx.coroutines.delay(55L)
+            }
+    }
+    val bars = history.map { animateFloatAsState(it, tween(100), label = "audioSample") }
+    val tint = androidx.compose.animation.animateColorAsState(
+        when {
+            !isActive -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = .28f)
+            isQuietWarning -> keJiColors.warning.copy(alpha = .78f)
+            audioLevel > .78f -> MaterialTheme.colorScheme.primary
+            else -> keJiColors.success
+        }, tween(145), label = "audioState"
+    )
+    androidx.compose.foundation.Canvas(modifier.size(23.dp, 14.dp)) {
+        val width = size.width * 3f / 23f
+        bars.forEachIndexed { index, sample ->
+            val h = size.height * (.18f + .82f * sample.value)
+            drawRoundRect(tint.value,
+                androidx.compose.ui.geometry.Offset(index * size.width * 5f / 23f, (size.height - h) / 2),
+                androidx.compose.ui.geometry.Size(width, h),
+                androidx.compose.ui.geometry.CornerRadius(width / 2))
+        }
+    }
+}
+
+private fun buildRecorderStarterPrompts(courseName: String): List<String> {
+    val clean = courseName.trim()
+    val subject = if (clean.isNotBlank() && clean != "课堂笔记" && clean != "课堂自由录音") {
+        "《$clean》"
+    } else {
+        "这节课"
+    }
+    return listOf(
+        "通俗解释${subject}刚才讲的核心概念",
+        "提炼刚才这段的必背关键词与考点",
+        "这部分知识点期末考试常如何考查？"
+    )
+}
+
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun RecorderMainCard(
     modifier: Modifier,
     isCompactHeight: Boolean,
+    motionAllowed: Boolean,
     recState: RecordingUiState,
     hasAsrKey: Boolean,
+    asrReadinessLabel: String,
     deepseekModelLabel: String,
+    courses: List<CourseItem>,
+    autoMatchedCourse: CourseItem?,
+    selectedCourseForStart: CourseItem?,
+    manualSelectedCourseId: String?,
+    preflightMergedEndTime: String,
+    onSelectPreflightCourse: (String?) -> Unit,
     leftTabMode: Int,
     onLeftTabChange: (Int) -> Unit,
     qaDraft: String,
     onQaDraftChange: (String) -> Unit,
+    qaFocusTick: Int,
     quotedText: String?,
     onQuoteText: (String) -> Unit,
     onClearQuote: () -> Unit,
@@ -857,7 +1101,17 @@ private fun RecorderMainCard(
     onToggleLive: () -> Unit,
     onToggleFloating: () -> Unit,
     onBookmark: () -> Unit,
+    quickBookmarkVisible: Boolean,
+    quickBookmarkSec: Int,
+    quickBookmarkEditing: Boolean,
+    quickBookmarkDraft: String,
+    onQuickBookmarkStartEdit: () -> Unit,
+    onQuickBookmarkDraftChange: (String) -> Unit,
+    onQuickBookmarkSubmitMemo: (String) -> Unit,
+    onDismissQuickBookmark: () -> Unit,
     onAttachSlide: () -> Unit,
+    onArchiveCameraSlide: () -> Unit,
+    onArchiveClipboardSlide: () -> Unit,
     onChatAttachSlide: () -> Unit,
     onPasteClipboardSlide: () -> Unit,
     onCameraSlide: () -> Unit,
@@ -871,13 +1125,22 @@ private fun RecorderMainCard(
     liveFeedContent: (@Composable (Modifier) -> Unit)? = null
 ) {
     val context = LocalContext.current
-    val haptic = LocalHapticFeedback.current
+    val feedback = LocalKeJiFeedback.current
+    val haptics = rememberKeJiHaptics()
+    val qaFocusRequester = remember { FocusRequester() }
+
+    LaunchedEffect(qaFocusTick) {
+        if (qaFocusTick > 0) {
+            runCatching { qaFocusRequester.requestFocus() }
+        }
+    }
 
     // 两层安全锁：开录瞬间自动进入安全锁定，需点独立解锁开关开启 5 秒窗口才允许暂停/停止
     var safetyLocked by rememberSaveable { mutableStateOf(true) }
     var unlockRemainSec by rememberSaveable { mutableIntStateOf(0) }
     var wasRecording by remember { mutableStateOf(recState.isRecording) }
-    var showLiveSlidesStrip by rememberSaveable { mutableStateOf(false) }
+    var showCoursePickerMenu by remember { mutableStateOf(false) }
+    var showArchiveSlideMenu by remember { mutableStateOf(false) }
 
     LaunchedEffect(recState.isRecording) {
         if (recState.isRecording && !wasRecording) {
@@ -901,6 +1164,38 @@ private fun RecorderMainCard(
         }
     }
 
+    val realAudioSizeBytes by produceState(
+        initialValue = 0L,
+        key1 = recState.isRecording,
+        key2 = recState.currentAudioPath,
+        key3 = recState.elapsedSec / 10
+    ) {
+        value = if (!recState.isRecording || recState.currentAudioPath.isBlank()) {
+            0L
+        } else {
+            withContext(Dispatchers.IO) {
+                runCatching { File(recState.currentAudioPath).takeIf { it.exists() }?.length() ?: 0L }.getOrDefault(0L)
+            }
+        }
+    }
+    val realSizeText = remember(realAudioSizeBytes) {
+        if (realAudioSizeBytes <= 0L) "准备中"
+        else String.format(Locale.US, "%.2f MB", realAudioSizeBytes / (1024f * 1024f))
+    }
+
+    val activeCourseName = if (recState.isRecording) {
+        recState.courseName
+    } else {
+        selectedCourseForStart?.name ?: "课堂自由录音"
+    }
+    val activeRoom = if (recState.isRecording) {
+        recState.room
+    } else {
+        selectedCourseForStart?.room?.ifBlank { "教室" } ?: "手动归档"
+    }
+    val courseAccent = courseAccentColor(activeCourseName.hashCode())
+    val isQuietWarning = recState.isRecording && !recState.isPaused && recState.consecutiveQuietSec >= 15
+
     Surface(
         modifier = modifier,
         shape = RoundedCornerShape(KeJiRadius.Container),
@@ -911,7 +1206,7 @@ private fun RecorderMainCard(
             modifier = Modifier.padding(if (isCompactHeight) 10.dp else 12.dp),
             verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 6.dp else 8.dp)
         ) {
-            // 1. 顶部低调标题行与双开关胶囊（实时听讲 + 应用外迷你悬浮窗）
+            // 1. 顶部身份栏（待机支持智能预匹配 + 一键选课；录制中展示真实电平与计时）
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.SpaceBetween,
@@ -922,38 +1217,182 @@ private fun RecorderMainCard(
                     horizontalArrangement = Arrangement.spacedBy(6.dp),
                     modifier = Modifier.weight(1f)
                 ) {
-                    val dotColor = when {
-                        recState.isRecording && !recState.isPaused -> SuccessGreen
-                        recState.isPaused -> WarningAmber
-                        else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.55f)
-                    }
-                    Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
-                    Text(
-                        text = if (isCompactHeight) recState.courseName else "《${recState.courseName}》· ${recState.room}",
-                        style = MaterialTheme.typography.titleSmall,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        overflow = TextOverflow.Ellipsis,
-                        modifier = Modifier.weight(1f, fill = false)
-                    )
-                    Surface(shape = RoundedCornerShape(6.dp), color = MaterialTheme.colorScheme.surfaceVariant) {
-                        Text(
-                            text = when {
-                                recState.isRecording && !recState.isPaused -> formatHhMmSs(recState.elapsedSec)
-                                recState.isPaused -> "暂停 ${formatHhMmSs(recState.elapsedSec)}"
-                                else -> "待机"
-                            },
-                            style = MaterialTheme.typography.labelSmall,
-                            fontFamily = FontFamily.Monospace,
-                            maxLines = 1,
-                            modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                    if (!recState.isRecording) {
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(KeJiRadius.Control),
+                                color = MaterialTheme.colorScheme.background,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.clickable {
+                                    haptics.tick()
+                                    showCoursePickerMenu = true
+                                }
+                            ) {
+                                Row(
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp),
+                                    verticalAlignment = Alignment.CenterVertically,
+                                    horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .size(7.dp)
+                                            .clip(CircleShape)
+                                            .background(courseAccent)
+                                    )
+                                    Text(
+                                        text = if (isCompactHeight || selectedCourseForStart == null) {
+                                            activeCourseName
+                                        } else {
+                                            "$activeCourseName · $activeRoom"
+                                        },
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis,
+                                        modifier = Modifier.widthIn(max = if (isCompactHeight) 165.dp else 280.dp)
+                                    )
+                                    Icon(
+                                        imageVector = Icons.Default.KeyboardArrowDown,
+                                        contentDescription = "切换课程",
+                                        modifier = Modifier.size(16.dp),
+                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                            }
+                            DropdownMenu(
+                                expanded = showCoursePickerMenu,
+                                onDismissRequest = { showCoursePickerMenu = false }
+                            ) {
+                                DropdownMenuItem(
+                                    text = {
+                                        val autoLabel = autoMatchedCourse?.let { "${it.name} (${it.startTime})" } ?: "暂无当前课表，按自由录音"
+                                        Text(
+                                            text = "自动匹配课表 · $autoLabel",
+                                            fontWeight = if (manualSelectedCourseId == null) FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        if (manualSelectedCourseId == null) {
+                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                    },
+                                    onClick = {
+                                        showCoursePickerMenu = false
+                                        onSelectPreflightCourse(null)
+                                    }
+                                )
+                                DropdownMenuItem(
+                                    text = {
+                                        Text(
+                                            text = "课堂自由录音（不设自动停录）",
+                                            fontWeight = if (manualSelectedCourseId == "__FREE__") FontWeight.Bold else FontWeight.Normal
+                                        )
+                                    },
+                                    leadingIcon = {
+                                        if (manualSelectedCourseId == "__FREE__") {
+                                            Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.primary)
+                                        }
+                                    },
+                                    onClick = {
+                                        showCoursePickerMenu = false
+                                        onSelectPreflightCourse("__FREE__")
+                                    }
+                                )
+                                if (courses.isNotEmpty()) {
+                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                                    val dayNames = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+                                    courses.sortedWith(compareBy<CourseItem> { it.dayOfWeek }.thenBy { it.startTime }).forEach { courseItem ->
+                                        val isPicked = manualSelectedCourseId == courseItem.id
+                                        val dayLabel = dayNames.getOrElse(courseItem.dayOfWeek) { "课表" }
+                                        val dotColor = courseAccentColor(courseItem.name.hashCode())
+                                        DropdownMenuItem(
+                                            text = {
+                                                Text(
+                                                    text = "${courseItem.name} · $dayLabel ${courseItem.startTime}-${courseItem.endTime}",
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis,
+                                                    fontWeight = if (isPicked) FontWeight.Bold else FontWeight.Normal
+                                                )
+                                            },
+                                            leadingIcon = {
+                                                Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                                            },
+                                            onClick = {
+                                                showCoursePickerMenu = false
+                                                onSelectPreflightCourse(courseItem.id)
+                                            }
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                        KeJiStatusTag(
+                            text = if (manualSelectedCourseId == null && autoMatchedCourse != null) "已匹配" else if (selectedCourseForStart != null) "已选" else "自由",
+                            tone = if (selectedCourseForStart != null) KeJiStatusTone.PRIMARY else KeJiStatusTone.NEUTRAL
                         )
+                    } else {
+                        val pauseRingColor = keJiColors.warning
+                        val dotColor by androidx.compose.animation.animateColorAsState(
+                            if (isQuietWarning || recState.isPaused) pauseRingColor else keJiColors.success,
+                            tween(160), label = "pauseTint")
+                        val breathLevel by androidx.compose.animation.core.animateFloatAsState(
+                            targetValue = if (recState.isPaused) 0f else recState.audioLevel.coerceIn(0f, 1f),
+                            animationSpec = tween(durationMillis = 180),
+                            label = "recDotBreathLevel"
+                        )
+                        Box(
+                            modifier = Modifier
+                                .size(14.dp)
+                                .drawBehind {
+                                    val base = 4.dp.toPx()
+                                    if (recState.isPaused) {
+                                        drawCircle(
+                                            color = pauseRingColor.copy(alpha = 0.55f),
+                                            radius = base * 1.55f,
+                                            style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.2.dp.toPx())
+                                        )
+                                    } else {
+                                        val r = base * (1.25f + 0.85f * breathLevel)
+                                        val a = 0.12f + 0.24f * breathLevel
+                                        drawCircle(color = dotColor.copy(alpha = a), radius = r)
+                                        drawCircle(color = dotColor.copy(alpha = a * 0.45f), radius = r * 1.28f)
+                                    }
+                                },
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Box(modifier = Modifier.size(8.dp).clip(CircleShape).background(dotColor))
+                        }
+                        Text(
+                            text = if (isCompactHeight || activeRoom == "教室") activeCourseName else "$activeCourseName · $activeRoom",
+                            style = MaterialTheme.typography.titleSmall,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            overflow = TextOverflow.Ellipsis,
+                            modifier = Modifier.weight(1f, fill = false)
+                        )
+                        MicroAudioLevelBars(
+                            audioLevel = recState.audioLevel,
+                            isActive = !recState.isPaused,
+                            isQuietWarning = isQuietWarning
+                        )
+                        Surface(shape = RoundedCornerShape(KeJiRadius.Badge), color = MaterialTheme.colorScheme.surfaceVariant) {
+                            Text(
+                                text = if (recState.isPaused) "暂停 ${formatHhMmSs(recState.elapsedSec)}" else formatHhMmSs(recState.elapsedSec),
+                                style = MaterialTheme.typography.labelSmall,
+                                fontFamily = FontFamily.Monospace,
+                                maxLines = 1,
+                                modifier = Modifier.padding(horizontal = 6.dp, vertical = 3.dp)
+                            )
+                        }
+                        if (isQuietWarning) {
+                            KeJiStatusTag(text = if (isCompactHeight) "收音弱" else "收音极弱，检查麦克风", tone = KeJiStatusTone.WARNING)
+                        }
                     }
                 }
 
                 Row(horizontalArrangement = Arrangement.spacedBy(5.dp)) {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = if (recState.floatingCaptionActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                         else MaterialTheme.colorScheme.background,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -984,7 +1423,7 @@ private fun RecorderMainCard(
                     }
 
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = if (recState.liveTranscriptActive) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.7f)
                         else MaterialTheme.colorScheme.background,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
@@ -1012,11 +1451,15 @@ private fun RecorderMainCard(
                 }
             }
 
-            if (recState.isRecording && recState.isPaused && recState.nextAutoResumeAtMillis > 0L) {
+            androidx.compose.animation.AnimatedVisibility(
+                visible = recState.isRecording && recState.isPaused && recState.nextAutoResumeAtMillis > 0L,
+                enter = androidx.compose.animation.fadeIn(tween(160)) + androidx.compose.animation.expandVertically(tween(175)),
+                exit = androidx.compose.animation.fadeOut(tween(95)) + androidx.compose.animation.shrinkVertically(tween(130))
+            ) {
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
-                    color = WarningAmber.copy(alpha = 0.14f),
-                    border = BorderStroke(1.dp, WarningAmber.copy(alpha = 0.45f)),
+                    shape = RoundedCornerShape(KeJiRadius.Card),
+                    color = keJiColors.warning.copy(alpha = 0.14f),
+                    border = BorderStroke(1.dp, keJiColors.warning.copy(alpha = 0.45f)),
                     modifier = Modifier.fillMaxWidth()
                 ) {
                     Row(
@@ -1032,15 +1475,15 @@ private fun RecorderMainCard(
                             modifier = Modifier.weight(1f)
                         )
                         Surface(
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = MaterialTheme.colorScheme.surface,
-                            border = BorderStroke(1.dp, WarningAmber.copy(alpha = 0.5f)),
+                            border = BorderStroke(1.dp, keJiColors.warning.copy(alpha = 0.5f)),
                             modifier = Modifier.clickable { ClassRecordingService.cancelAutoResume(context) }
                         ) {
                             Text(
                                 text = "取消本次自动续录",
                                 style = MaterialTheme.typography.labelSmall,
-                                color = WarningAmber,
+                                color = keJiColors.warning,
                                 fontWeight = FontWeight.SemiBold,
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
@@ -1049,223 +1492,489 @@ private fun RecorderMainCard(
                 }
             }
 
-            // 2. 低调紧凑按键工具条（无大音波，含两层安全防误触锁 + 课间不断录小结）
+            // 2. 一体化声学控台（高频无损左组 + 折叠安全舱右组 + 真实文件大小与底部 2dp 进度线）
             Surface(
                 shape = RoundedCornerShape(KeJiRadius.Card),
                 color = MaterialTheme.colorScheme.background,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
-                Column(modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp), verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 6.dp else 8.dp)) {
-                    val primaryClick: () -> Unit = {
-                        if (!recState.isRecording) {
-                            haptic.performHapticFeedback(HapticFeedbackType.LongPress)
-                            onStartOrPause()
-                        } else if (safetyLocked) {
-                            Toast.makeText(context, "防误触保护中：请先点「🔓 解锁」后再暂停/继续", Toast.LENGTH_SHORT).show()
-                        } else {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
-                            onStartOrPause()
+                Column {
+                    Column(
+                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                        verticalArrangement = Arrangement.spacedBy(if (isCompactHeight) 6.dp else 7.dp)
+                    ) {
+                        val primaryClick: () -> Unit = {
+                            if (!recState.isRecording) {
+                                haptics.confirm()
+                                onStartOrPause()
+                            } else if (safetyLocked) {
+                                haptics.reject()
+                                feedback.showSmart(context, "防误触保护中：请先点「安全锁」后再暂停或停止", Toast.LENGTH_SHORT)
+                            } else {
+                                haptics.confirm()
+                                onStartOrPause()
+                            }
                         }
-                    }
-                    val lockClick: () -> Unit = {
-                        if (safetyLocked) {
-                            safetyLocked = false
-                            unlockRemainSec = 5
-                            Toast.makeText(context, "安全锁已开启（5 秒后自动回锁）", Toast.LENGTH_SHORT).show()
-                        } else {
-                            safetyLocked = true
-                            unlockRemainSec = 0
+                        val lockClick: () -> Unit = {
+                            haptics.tick()
+                            if (safetyLocked) {
+                                safetyLocked = false
+                                unlockRemainSec = 5
+                            } else {
+                                safetyLocked = true
+                                unlockRemainSec = 0
+                            }
                         }
-                    }
-                    val stopClick: () -> Unit = {
-                        if (safetyLocked) {
-                            Toast.makeText(context, "防误触拦截：误点无效！请先按「点此解锁」后再结束录音", Toast.LENGTH_SHORT).show()
-                        } else {
-                            onStopAndProcess()
+                        val stopClick: () -> Unit = {
+                            if (safetyLocked) {
+                                haptics.reject()
+                                feedback.showSmart(context, "防误触拦截：请先点「安全锁」后再结束录音", Toast.LENGTH_SHORT)
+                            } else {
+                                haptics.confirm()
+                                onStopAndProcess()
+                            }
                         }
-                    }
-                    val primaryText = when {
-                        !recState.isRecording -> "开始记录"
-                        recState.isPaused -> if (safetyLocked) "继续(锁)" else "继续"
-                        safetyLocked -> "暂停(锁)"
-                        else -> "暂停"
-                    }
-                    val primaryIcon = when {
-                        !recState.isRecording -> Icons.Default.Mic
-                        recState.isPaused -> Icons.Default.PlayArrow
-                        else -> Icons.Default.Pause
-                    }
-                    val primaryAccent = if (!recState.isRecording || !safetyLocked) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
-                    val lockAccent = if (safetyLocked) MaterialTheme.colorScheme.onSurfaceVariant else WarningAmber
-                    val stopAccent = if (!safetyLocked) MaterialTheme.colorScheme.error else MaterialTheme.colorScheme.onSurfaceVariant
 
-                    if (isCompactHeight) {
-                        // 手机竖屏：固定两行 7 键矩阵，锁与结束分列间距明确，绝不随列表滚走
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(8.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CompactActionPill(
-                                text = primaryText,
-                                icon = primaryIcon,
-                                accentColor = primaryAccent,
-                                emphasized = !recState.isRecording,
-                                solidPrimary = !recState.isRecording,
-                                compact = true,
-                                modifier = Modifier.weight(1.1f),
-                                onClick = primaryClick
-                            )
-                            CompactActionPill(
-                                text = if (safetyLocked) "点此解锁" else "解锁 ${unlockRemainSec}s",
-                                icon = if (safetyLocked) Icons.Default.Lock else Icons.Default.LockOpen,
-                                accentColor = lockAccent,
-                                emphasized = !safetyLocked,
-                                enabled = recState.isRecording,
-                                compact = true,
-                                modifier = Modifier.weight(1.15f),
-                                onClick = lockClick
-                            )
-                            CompactActionPill(
-                                text = "结束",
-                                icon = Icons.Default.Stop,
-                                accentColor = stopAccent,
-                                emphasized = !safetyLocked,
-                                enabled = recState.isRecording,
-                                compact = true,
-                                modifier = Modifier.weight(0.75f),
-                                onClick = stopClick
-                            )
-                        }
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(5.dp),
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            CompactActionPill(
-                                text = "标重点",
-                                icon = Icons.Default.Star,
-                                accentColor = WarningAmber,
-                                enabled = recState.isRecording,
-                                compact = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = onBookmark
-                            )
-                            CompactActionPill(
-                                text = if (recState.attachments.isNotEmpty()) "课件(${recState.attachments.size})" else "课件图",
-                                icon = Icons.Default.AddPhotoAlternate,
-                                accentColor = MaterialTheme.colorScheme.primary,
-                                enabled = recState.isRecording,
-                                compact = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = onAttachSlide
-                            )
-                            CompactActionPill(
-                                text = if (recState.manualCutDialog.visible) "识问中" else "截断识问",
-                                icon = Icons.Default.ContentCut,
-                                accentColor = Color(0xFF7C3AED),
-                                emphasized = recState.isRecording,
-                                enabled = recState.isRecording && !recState.manualCutDialog.visible,
-                                compact = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = onManualCutQuestion
-                            )
-                            CompactActionPill(
-                                text = if (recState.isGeneratingBreakSummary) "总结中" else "课间小结",
-                                icon = Icons.Default.Summarize,
-                                accentColor = MaterialTheme.colorScheme.primary,
-                                enabled = recState.isRecording && !recState.isGeneratingBreakSummary,
-                                compact = true,
-                                modifier = Modifier.weight(1f),
-                                onClick = onGenerateBreakSummary
-                            )
-                        }
-                    } else {
-                        FlowRow(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            CompactActionPill(
-                                text = primaryText,
-                                icon = primaryIcon,
-                                accentColor = primaryAccent,
-                                emphasized = !recState.isRecording,
-                                solidPrimary = !recState.isRecording,
-                                onClick = primaryClick
-                            )
-                            CompactActionPill(
-                                text = "标重点",
-                                icon = Icons.Default.Star,
-                                accentColor = WarningAmber,
-                                enabled = recState.isRecording,
-                                onClick = onBookmark
-                            )
-                            CompactActionPill(
-                                text = if (recState.attachments.isNotEmpty()) "课件图(${recState.attachments.size})" else "课件图",
-                                icon = Icons.Default.AddPhotoAlternate,
-                                accentColor = MaterialTheme.colorScheme.primary,
-                                enabled = recState.isRecording,
-                                onClick = onAttachSlide
-                            )
-                            CompactActionPill(
-                                text = if (recState.manualCutDialog.visible) "识问中..." else "截断识问",
-                                icon = Icons.Default.ContentCut,
-                                accentColor = Color(0xFF7C3AED),
-                                emphasized = recState.isRecording,
-                                enabled = recState.isRecording && !recState.manualCutDialog.visible,
-                                onClick = onManualCutQuestion
-                            )
-                            CompactActionPill(
-                                text = if (recState.isGeneratingBreakSummary) "总结中..." else "课间小结(不断录)",
-                                icon = Icons.Default.Summarize,
-                                accentColor = MaterialTheme.colorScheme.primary,
-                                enabled = recState.isRecording && !recState.isGeneratingBreakSummary,
-                                onClick = onGenerateBreakSummary
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        if (!recState.isRecording) {
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.spacedBy(12.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
                                 CompactActionPill(
-                                    text = if (safetyLocked) "已锁 · 点此解锁" else "已解锁 ${unlockRemainSec}s",
-                                    icon = if (safetyLocked) Icons.Default.Lock else Icons.Default.LockOpen,
-                                    accentColor = lockAccent,
-                                    emphasized = !safetyLocked,
-                                    enabled = recState.isRecording,
-                                    onClick = lockClick
+                                    text = "开始课堂记录",
+                                    icon = Icons.Default.Mic,
+                                    accentColor = MaterialTheme.colorScheme.primary,
+                                    emphasized = true,
+                                    solidPrimary = true,
+                                    compact = isCompactHeight,
+                                    onClick = primaryClick
                                 )
-                                CompactActionPill(
-                                    text = "结束",
-                                    icon = Icons.Default.Stop,
-                                    accentColor = stopAccent,
-                                    emphasized = !safetyLocked,
-                                    enabled = recState.isRecording,
-                                    onClick = stopClick
+                                Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
+                                    Text(
+                                        text = if (selectedCourseForStart != null) {
+                                            "预计录至 ${preflightMergedEndTime.ifBlank { selectedCourseForStart.endTime }} · 点上方课程名可手动切换"
+                                        } else {
+                                            "自由录音模式 · 不设自动停录，点上方可归属课表"
+                                        },
+                                        style = MaterialTheme.typography.labelMedium,
+                                        color = MaterialTheme.colorScheme.onSurface,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                    Text(
+                                        text = "$asrReadinessLabel · 支持拍照/拖拽课件与截断识问",
+                                        style = MaterialTheme.typography.bodySmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        overflow = TextOverflow.Ellipsis
+                                    )
+                                }
+                            }
+                        } else {
+                            val remain = RecordingSessionManager.computeRemainingSeconds(recState)
+                            Row(
+                                modifier = Modifier.fillMaxWidth(),
+                                horizontalArrangement = Arrangement.SpaceBetween,
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                // 左侧高频无损采集区（使用 FlowRow 确保拉窄分栏或小屏绝不裁切）
+                                FlowRow(
+                                    horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 5.dp else 6.dp),
+                                    verticalArrangement = Arrangement.spacedBy(5.dp),
+                                    modifier = Modifier.weight(1f)
+                                ) {
+                                    val bookmarkRipple = remember { androidx.compose.animation.core.Animatable(0f) }
+                                    val bookmarkScope = rememberCoroutineScope()
+                                    val rippleColor = keJiColors.warning
+                                    Box(
+                                        modifier = Modifier.drawBehind {
+                                            val p = bookmarkRipple.value
+                                            if (p > 0f && p < 1f) {
+                                                val maxR = maxOf(size.width, size.height) * 0.85f
+                                                drawCircle(
+                                                    color = rippleColor.copy(alpha = (1f - p) * 0.42f),
+                                                    radius = maxR * p,
+                                                    center = androidx.compose.ui.geometry.Offset(size.width / 2f, size.height / 2f),
+                                                    style = androidx.compose.ui.graphics.drawscope.Stroke(width = 1.6.dp.toPx())
+                                                )
+                                            }
+                                        }
+                                    ) {
+                                        CompactActionPill(
+                                            text = "标重点",
+                                            icon = Icons.Default.Star,
+                                            accentColor = keJiColors.warning,
+                                            compact = isCompactHeight,
+                                            onClick = {
+                                                bookmarkScope.launch {
+                                                    bookmarkRipple.snapTo(0f)
+                                                    bookmarkRipple.animateTo(1f, tween(650))
+                                                    bookmarkRipple.snapTo(0f)
+                                                }
+                                                onBookmark()
+                                            }
+                                        )
+                                    }
+                                    CompactActionPill(
+                                        text = if (isCompactHeight) "手机拍" else "手机协同拍",
+                                        icon = Icons.Default.PhoneAndroid,
+                                        accentColor = MaterialTheme.colorScheme.primary,
+                                        compact = isCompactHeight,
+                                        onClick = onRemoteCameraSlideToArchive
+                                    )
+                                    Box {
+                                        CompactActionPill(
+                                            text = if (recState.attachments.isNotEmpty()) {
+                                                if (isCompactHeight) "课件(${recState.attachments.size})" else "记课件(${recState.attachments.size}) ▾"
+                                            } else {
+                                                if (isCompactHeight) "课件 ▾" else "记课件 ▾"
+                                            },
+                                            icon = Icons.Default.CameraAlt,
+                                            accentColor = MaterialTheme.colorScheme.secondary,
+                                            compact = isCompactHeight,
+                                            onClick = { showArchiveSlideMenu = true }
+                                        )
+                                        DropdownMenu(
+                                            expanded = showArchiveSlideMenu,
+                                            onDismissRequest = { showArchiveSlideMenu = false }
+                                        ) {
+                                            DropdownMenuItem(
+                                                text = { Text("本机拍照记板书 / PPT") },
+                                                leadingIcon = { Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showArchiveSlideMenu = false
+                                                    onArchiveCameraSlide()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("从相册导入课件图") },
+                                                leadingIcon = { Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showArchiveSlideMenu = false
+                                                    onAttachSlide()
+                                                }
+                                            )
+                                            DropdownMenuItem(
+                                                text = { Text("粘贴剪贴板图片") },
+                                                leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                onClick = {
+                                                    showArchiveSlideMenu = false
+                                                    onArchiveClipboardSlide()
+                                                }
+                                            )
+                                        }
+                                    }
+                                    CompactActionPill(
+                                        text = if (recState.manualCutDialog.visible) "识问中" else "截断识问",
+                                        icon = Icons.Default.ContentCut,
+                                        accentColor = keJiColors.accentPurple,
+                                        emphasized = true,
+                                        enabled = !recState.manualCutDialog.visible,
+                                        compact = isCompactHeight,
+                                        onClick = onManualCutQuestion
+                                    )
+                                }
+
+                                Spacer(Modifier.width(6.dp))
+
+                                // 右侧胶囊抽屉式防误触安全舱
+                                val armedTone = animateFloatAsState(
+                                    targetValue = if (safetyLocked) 0f else 1f,
+                                    animationSpec = if (motionAllowed) tween(175) else snap(),
+                                    label = "recordSafetyArmed"
+                                )
+                                val armedColor = MaterialTheme.colorScheme.primary
+                                // Swap the actual controls immediately. Animate only the backing
+                                // tint, so a disappearing stop/pause action is never still clickable.
+                                Box(
+                                    modifier = Modifier.drawBehind {
+                                        if (armedTone.value > 0f) {
+                                            drawRoundRect(
+                                                color = armedColor.copy(alpha = armedTone.value * 0.12f),
+                                                cornerRadius = androidx.compose.ui.geometry.CornerRadius(12.dp.toPx())
+                                            )
+                                        }
+                                    }
+                                ) {
+                                    if (safetyLocked) {
+                                        CompactActionPill(
+                                            text = if (isCompactHeight) "安全锁" else "安全锁 · 点此解锁",
+                                            icon = Icons.Default.Lock,
+                                            accentColor = MaterialTheme.colorScheme.onSurfaceVariant,
+                                            compact = isCompactHeight,
+                                            onClick = lockClick
+                                        )
+                                    } else {
+                                        Row(horizontalArrangement = Arrangement.spacedBy(if (isCompactHeight) 4.dp else 6.dp)) {
+                                            CompactActionPill(
+                                                text = if (recState.isPaused) "继续" else "暂停",
+                                                icon = if (recState.isPaused) Icons.Default.PlayArrow else Icons.Default.Pause,
+                                                accentColor = MaterialTheme.colorScheme.primary,
+                                                emphasized = true,
+                                                compact = isCompactHeight,
+                                                onClick = primaryClick
+                                            )
+                                            CompactActionPill(
+                                                text = "结束",
+                                                icon = Icons.Default.Stop,
+                                                accentColor = MaterialTheme.colorScheme.error,
+                                                emphasized = true,
+                                                compact = isCompactHeight,
+                                                onClick = stopClick
+                                            )
+                                            val unlockFraction by androidx.compose.animation.core.animateFloatAsState(
+                                                targetValue = (unlockRemainSec.coerceIn(0, 10)) / 10f,
+                                                animationSpec = if (motionAllowed) tween(280) else snap(),
+                                                label = "unlockArcFrac"
+                                            )
+                                            val isLast3 = unlockRemainSec in 1..3
+                                            val warnPulseAlpha = if (isLast3 && motionAllowed) {
+                                                androidx.compose.animation.core.rememberInfiniteTransition(label = "unlockWarnPulse")
+                                                    .animateFloat(
+                                                        initialValue = 0.50f,
+                                                        targetValue = 1.0f,
+                                                        animationSpec = androidx.compose.animation.core.infiniteRepeatable(
+                                                            animation = tween(650),
+                                                            repeatMode = androidx.compose.animation.core.RepeatMode.Reverse
+                                                        ),
+                                                        label = "unlockWarnAlpha"
+                                                    )
+                                            } else null
+                                            val arcBaseColor = if (isLast3) keJiColors.warning else MaterialTheme.colorScheme.primary
+                                            Box(
+                                                modifier = Modifier.drawWithContent {
+                                                    drawContent()
+                                                    val strokePx = 1.6.dp.toPx()
+                                                    val inset = strokePx / 2f
+                                                    val sweep = 360f * unlockFraction
+                                                    if (sweep > 0f) {
+                                                        drawArc(
+                                                            color = arcBaseColor.copy(alpha = if (isLast3) (warnPulseAlpha?.value ?: 1f) else 0.72f),
+                                                            startAngle = -90f,
+                                                            sweepAngle = sweep,
+                                                            useCenter = false,
+                                                            topLeft = androidx.compose.ui.geometry.Offset(inset, inset),
+                                                            size = androidx.compose.ui.geometry.Size(size.width - strokePx, size.height - strokePx),
+                                                            style = androidx.compose.ui.graphics.drawscope.Stroke(
+                                                                width = strokePx,
+                                                                cap = androidx.compose.ui.graphics.StrokeCap.Round
+                                                            )
+                                                        )
+                                                    }
+                                                }
+                                            ) {
+                                                CompactActionPill(
+                                                    text = "${unlockRemainSec}s",
+                                                    icon = Icons.Default.LockOpen,
+                                                    accentColor = keJiColors.warning,
+                                                    emphasized = true,
+                                                    compact = isCompactHeight,
+                                                    onClick = lockClick
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text(
+                                    text = if (hasAsrKey) recState.liveStatusHint else "请在设置中配置语音转文字",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = if (hasAsrKey) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.tertiary,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f).padding(end = 8.dp)
+                                )
+                                Text(
+                                    text = if (recState.plannedStopAtMillis == 0L) "$realSizeText · 手动结束"
+                                        else "$realSizeText · 剩余 ${formatHhMmSs(remain)}",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
                         }
                     }
 
-                    // 极简运行状态行（彻底移除波段与分贝读数）
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Text(
-                            text = if (hasAsrKey) recState.liveStatusHint else "提示：在「设置 → 语音转文字」填入 API Key 后可实时出字幕",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = if (hasAsrKey) SuccessGreen else WarningAmber,
-                            modifier = Modifier.weight(1f)
-                        )
+                    if (recState.isRecording && recState.plannedStopAtMillis > 0L) {
                         val remain = RecordingSessionManager.computeRemainingSeconds(recState)
-                        Text(
-                            text = if (recState.isRecording) {
-                                String.format(Locale.US, "%.2f MB · 停录 %s", recState.elapsedSec * 0.004f, formatHhMmSs(remain))
-                            } else {
-                                "就绪 · 定时 ${formatHhMmSs(recState.plannedDurationSec)}"
+                        val total = (recState.elapsedSec + remain).coerceAtLeast(1)
+                        val progressFraction = (recState.elapsedSec.toFloat() / total.toFloat()).coerceIn(0f, 1f)
+                        val markerColor = keJiColors.warning
+                        val photoColor = MaterialTheme.colorScheme.tertiary
+                        val markerCount = recState.bookmarks.size + recState.attachments.size
+                        var previousCount by remember(recState.sessionNoteId) { mutableIntStateOf(markerCount) }
+                        val pulse = remember(recState.sessionNoteId) { androidx.compose.animation.core.Animatable(0f) }
+                        LaunchedEffect(markerCount) {
+                            val added = markerCount > previousCount
+                            previousCount = markerCount
+                            pulse.snapTo(if (added) 1f else 0f)
+                            if (added) pulse.animateTo(0f, tween(440))
+                        }
+                        LinearProgressIndicator(
+                            progress = { progressFraction },
+                            modifier = Modifier.fillMaxWidth().height(2.dp).drawWithContent {
+                                drawContent()
+                                fun marker(second: Int, color: androidx.compose.ui.graphics.Color) {
+                                    val x = (second.toFloat() / total).coerceIn(0f, 1f) * size.width
+                                    drawCircle(color, 2.5.dp.toPx(), androidx.compose.ui.geometry.Offset(x, center.y))
+                                }
+                                recState.bookmarks.forEach { marker(it.timeSec, markerColor) }
+                                recState.attachments.forEach { marker(it.timeSec, photoColor) }
+                                if (pulse.value > 0f) drawCircle(markerColor.copy(alpha = pulse.value * .55f),
+                                    (3f + 8f * (1f - pulse.value)).dp.toPx(),
+                                    androidx.compose.ui.geometry.Offset(progressFraction * size.width, center.y))
                             },
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
+                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.72f),
+                            trackColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
                         )
+                    }
+                }
+            }
+
+            // 2.5 重点 4 秒轻便速记胶囊（标重点后原地浮现，不弹窗不打断）
+            AnimatedVisibility(
+                visible = quickBookmarkVisible && recState.isRecording,
+                enter = expandVertically() + fadeIn(),
+                exit = shrinkVertically() + fadeOut()
+            ) {
+                Surface(
+                    shape = RoundedCornerShape(KeJiRadius.Control),
+                    color = keJiColors.warning.copy(alpha = 0.11f),
+                    border = BorderStroke(1.dp, keJiColors.warning.copy(alpha = 0.42f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    if (!quickBookmarkEditing) {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = keJiColors.warning,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Text(
+                                text = "已标重点 ${formatHhMmSs(quickBookmarkSec)}",
+                                style = MaterialTheme.typography.labelSmall,
+                                fontWeight = FontWeight.SemiBold,
+                                color = MaterialTheme.colorScheme.onSurface,
+                                maxLines = 1
+                            )
+                            Spacer(Modifier.weight(1f))
+                            listOf(
+                                "必考" to "必考重点",
+                                "易混" to "易混辨析",
+                                "作业" to "作业要求"
+                            ).forEach { (chipLabel, fullMemo) ->
+                                Surface(
+                                    shape = RoundedCornerShape(KeJiRadius.Badge),
+                                    color = MaterialTheme.colorScheme.surface,
+                                    border = BorderStroke(1.dp, keJiColors.warning.copy(alpha = 0.35f)),
+                                    modifier = Modifier.clickable { onQuickBookmarkSubmitMemo(fullMemo) }
+                                ) {
+                                    Text(
+                                        text = chipLabel,
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = keJiColors.warning,
+                                        fontWeight = FontWeight.Medium,
+                                        modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                    )
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(KeJiRadius.Badge),
+                                color = MaterialTheme.colorScheme.surface,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.clickable(onClick = onQuickBookmarkStartEdit)
+                            ) {
+                                Text(
+                                    text = "+ 备注",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurface,
+                                    modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "关闭",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable(onClick = onDismissQuickBookmark)
+                            )
+                        }
+                    } else {
+                        Row(
+                            modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
+                            verticalAlignment = Alignment.CenterVertically,
+                            horizontalArrangement = Arrangement.spacedBy(8.dp)
+                        ) {
+                            Icon(
+                                imageVector = Icons.Default.Star,
+                                contentDescription = null,
+                                tint = keJiColors.warning,
+                                modifier = Modifier.size(14.dp)
+                            )
+                            Box(
+                                modifier = Modifier
+                                    .weight(1f)
+                                    .background(MaterialTheme.colorScheme.surface, RoundedCornerShape(KeJiRadius.Badge))
+                                    .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(KeJiRadius.Badge))
+                                    .padding(horizontal = 8.dp, vertical = 5.dp)
+                            ) {
+                                if (quickBookmarkDraft.isEmpty()) {
+                                    Text(
+                                        text = "输入重点备注（如：回归共线性定义）…",
+                                        style = MaterialTheme.typography.labelSmall,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant
+                                    )
+                                }
+                                BasicTextField(
+                                    value = quickBookmarkDraft,
+                                    onValueChange = onQuickBookmarkDraftChange,
+                                    singleLine = true,
+                                    textStyle = MaterialTheme.typography.labelSmall.copy(color = MaterialTheme.colorScheme.onSurface),
+                                    cursorBrush = SolidColor(MaterialTheme.colorScheme.primary),
+                                    keyboardOptions = KeyboardOptions(imeAction = ImeAction.Done),
+                                    keyboardActions = KeyboardActions(
+                                        onDone = {
+                                            if (quickBookmarkDraft.isNotBlank()) onQuickBookmarkSubmitMemo(quickBookmarkDraft)
+                                        }
+                                    ),
+                                    modifier = Modifier.fillMaxWidth()
+                                )
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(KeJiRadius.Control),
+                                color = MaterialTheme.colorScheme.primary,
+                                modifier = Modifier.clickable {
+                                    if (quickBookmarkDraft.isNotBlank()) onQuickBookmarkSubmitMemo(quickBookmarkDraft)
+                                    else onDismissQuickBookmark()
+                                }
+                            ) {
+                                Text(
+                                    text = "保存",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = MaterialTheme.colorScheme.onPrimary,
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
+                                )
+                            }
+                            Icon(
+                                imageVector = Icons.Default.Close,
+                                contentDescription = "取消",
+                                tint = MaterialTheme.colorScheme.onSurfaceVariant,
+                                modifier = Modifier
+                                    .size(16.dp)
+                                    .clickable(onClick = onDismissQuickBookmark)
+                            )
+                        }
                     }
                 }
             }
@@ -1281,10 +1990,10 @@ private fun RecorderMainCard(
                 }
             }
 
-            // 3. 原波段主空间：讲义批注风随堂速查 + 课间不断录小结（手机模式含第 3 个实时/重点 Tab）
+            // 3. 主工作区：随堂速查 / 课间小结 / 课件图（手机含实时字幕 Tab）
             Surface(
                 modifier = Modifier.weight(1f).fillMaxWidth(),
-                shape = RoundedCornerShape(16.dp),
+                shape = RoundedCornerShape(KeJiRadius.Container),
                 color = MaterialTheme.colorScheme.background,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
@@ -1320,29 +2029,35 @@ private fun RecorderMainCard(
                         horizontalArrangement = Arrangement.SpaceBetween,
                         verticalAlignment = Alignment.CenterVertically
                     ) {
+                        val slideCountLabel = if (recState.attachments.isNotEmpty()) "课件图(${recState.attachments.size})" else "课件图"
                         val headerTabs = if (isCompactHeight && liveFeedContent != null) {
                             listOf(
                                 0 to "速查",
-                                1 to "课间小结",
-                                2 to "实录(${recState.liveFeed.size})"
+                                1 to "小结",
+                                2 to "实录(${recState.liveFeed.size})",
+                                3 to if (recState.attachments.isNotEmpty()) "课件(${recState.attachments.size})" else "课件"
                             )
                         } else {
                             listOf(
-                                0 to "随堂速查 · $deepseekModelLabel",
-                                1 to "课间小结(不断录)"
+                                0 to "随堂速查",
+                                1 to "课间小结",
+                                3 to slideCountLabel
                             )
                         }
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = MaterialTheme.colorScheme.background,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                         ) {
-                            Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Row(modifier = Modifier.padding(3.dp), horizontalArrangement = Arrangement.spacedBy(3.dp)) {
                                 headerTabs.forEach { (idx, label) ->
                                     val active = leftTabMode == idx
                                     Surface(
-                                        modifier = Modifier.clickable { onLeftTabChange(idx) },
-                                        shape = RoundedCornerShape(7.dp),
+                                        modifier = Modifier.clickable {
+                                            haptics.tick()
+                                            onLeftTabChange(idx)
+                                        },
+                                        shape = RoundedCornerShape(KeJiRadius.Control),
                                         color = if (active) MaterialTheme.colorScheme.primary else Color.Transparent
                                     ) {
                                         Text(
@@ -1350,6 +2065,7 @@ private fun RecorderMainCard(
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = if (active) FontWeight.SemiBold else FontWeight.Medium,
                                             color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                            maxLines = 1,
                                             modifier = Modifier.padding(horizontal = if (isCompactHeight) 8.dp else 10.dp, vertical = 5.dp)
                                         )
                                     }
@@ -1365,9 +2081,9 @@ private fun RecorderMainCard(
                                 horizontalArrangement = Arrangement.spacedBy(6.dp),
                                 verticalAlignment = Alignment.CenterVertically
                             ) {
-                                val saveAccent = if (hasUnsavedQa) MaterialTheme.colorScheme.primary else SuccessGreen
+                                val saveAccent = if (hasUnsavedQa) MaterialTheme.colorScheme.primary else keJiColors.success
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control),
                                     color = saveAccent.copy(alpha = if (hasUnsavedQa) 0.12f else 0.1f),
                                     border = BorderStroke(1.dp, saveAccent.copy(alpha = 0.4f)),
                                     modifier = Modifier.clickable(enabled = hasUnsavedQa, onClick = onSaveQaSession)
@@ -1386,27 +2102,49 @@ private fun RecorderMainCard(
                                         Text(
                                             text = when {
                                                 hasUnsavedQa && recState.archivedQaSessionCount > 0 -> "保存新组 (${recState.archivedQaSessionCount})"
-                                                hasUnsavedQa -> "保存记录"
-                                                else -> "已归档 (${recState.archivedQaSessionCount})"
+                                                hasUnsavedQa -> "保存"
+                                                else -> "已归档"
                                             },
                                             style = MaterialTheme.typography.labelSmall,
                                             fontWeight = FontWeight.SemiBold,
-                                            color = saveAccent
+                                            color = saveAccent.onTint(0.12f)
                                         )
                                     }
                                 }
                                 TextButton(
                                     onClick = onClearQa,
-                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control)
                                 ) {
                                     Text("清空", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                                 }
                             }
                         } else if (leftTabMode == 1 && recState.breakSummaryMarkdown.isNotBlank()) {
-                            TextButton(onClick = onSaveBreakDraft) {
-                                Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(15.dp))
-                                Spacer(Modifier.width(4.dp))
-                                Text("存草稿")
+                            Row(
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                if (recState.isRecording) {
+                                    TextButton(
+                                        onClick = onGenerateBreakSummary,
+                                        enabled = !recState.isGeneratingBreakSummary,
+                                        contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                        shape = RoundedCornerShape(KeJiRadius.Control)
+                                    ) {
+                                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(14.dp))
+                                        Spacer(Modifier.width(4.dp))
+                                        Text(if (recState.isGeneratingBreakSummary) "刷新中" else "刷新", style = MaterialTheme.typography.labelSmall)
+                                    }
+                                }
+                                TextButton(
+                                    onClick = onSaveBreakDraft,
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control)
+                                ) {
+                                    Icon(Icons.Default.BookmarkAdd, contentDescription = null, modifier = Modifier.size(14.dp))
+                                    Spacer(Modifier.width(4.dp))
+                                    Text("存知识库", style = MaterialTheme.typography.labelSmall)
+                                }
                             }
                         }
                     }
@@ -1415,6 +2153,9 @@ private fun RecorderMainCard(
                     if (leftTabMode == 0) {
                         Column(modifier = Modifier.weight(1f).fillMaxWidth()) {
                             if (recState.qaHistory.isEmpty()) {
+                                val starterPrompts = remember(activeCourseName) {
+                                    buildRecorderStarterPrompts(activeCourseName)
+                                }
                                 Box(
                                     modifier = Modifier.weight(1f).fillMaxWidth().padding(20.dp),
                                     contentAlignment = Alignment.Center
@@ -1432,7 +2173,7 @@ private fun RecorderMainCard(
                                                 text = if (enableWebSearch) {
                                                     "$deepseekModelLabel · 联网检索已开启"
                                                 } else {
-                                                    "$deepseekModelLabel · 增量前缀缓存省流"
+                                                    "$deepseekModelLabel · $activeCourseName"
                                                 },
                                                 style = MaterialTheme.typography.labelSmall,
                                                 fontWeight = FontWeight.SemiBold,
@@ -1441,15 +2182,15 @@ private fun RecorderMainCard(
                                             )
                                         }
                                         Text(
-                                            text = "随堂速查已就绪",
+                                            text = "这节课，想弄懂什么？",
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
                                             text = if (enableWebSearch) {
-                                                "已开启实时联网查证，适合核对课外文献或前沿术语；关闭联网可享受更高服务端缓存命中率。"
+                                                "已开启联网搜索，可核查课外概念、公式或参考文献。"
                                             } else {
-                                                "仅按增量追加发送最新课堂实录，连续追问自动复用前缀缓存；需查课外资料时可随时点亮下方「联网搜索」。"
+                                                "输入疑问，点击右侧实录「❝ 引用」追问，或点左下「＋」拍题。"
                                             },
                                             style = MaterialTheme.typography.bodySmall,
                                             color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1459,13 +2200,9 @@ private fun RecorderMainCard(
                                             horizontalArrangement = Arrangement.spacedBy(8.dp, Alignment.CenterHorizontally),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
-                                            listOf(
-                                                "通俗解释刚才讲的核心概念",
-                                                "提炼刚才这段的必背关键词",
-                                                "这部分知识点期末常怎么考？"
-                                            ).forEach { quickPrompt ->
+                                            starterPrompts.forEach { quickPrompt ->
                                                 Surface(
-                                                    shape = RoundedCornerShape(999.dp),
+                                                    shape = RoundedCornerShape(KeJiRadius.Control),
                                                     color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
                                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                                     modifier = Modifier.clickable(enabled = !recState.isAskingAi) {
@@ -1506,9 +2243,9 @@ private fun RecorderMainCard(
                                     }
                                     if (!qaFollowBottom && qaListState.canScrollForward) {
                                         Surface(
-                                            shape = RoundedCornerShape(999.dp),
+                                            shape = RoundedCornerShape(KeJiRadius.Control),
                                             color = MaterialTheme.colorScheme.surface,
-                                            tonalElevation = 4.dp,
+                                            tonalElevation = 0.dp,
                                             shadowElevation = 4.dp,
                                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                                             modifier = Modifier
@@ -1544,69 +2281,7 @@ private fun RecorderMainCard(
                                 }
                             }
 
-                            // 底部极简速查输入控制台（含本课实时缓存插图条与直拍 PPT 快捷入口）
-                            if (recState.attachments.isNotEmpty()) {
-                                val parsedCount = recState.attachments.count { it.visionAnalysis.isNotBlank() }
-                                val analyzingCount = recState.analyzingSlideIds.size
-                                HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                                Surface(color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.35f)) {
-                                    Column(
-                                        modifier = Modifier.fillMaxWidth().padding(horizontal = 12.dp, vertical = 6.dp),
-                                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                                    ) {
-                                        Row(
-                                            modifier = Modifier
-                                                .fillMaxWidth()
-                                                .clickable { showLiveSlidesStrip = !showLiveSlidesStrip },
-                                            horizontalArrangement = Arrangement.SpaceBetween,
-                                            verticalAlignment = Alignment.CenterVertically
-                                        ) {
-                                            Text(
-                                                text = buildString {
-                                                    append("课件/板书图 ${recState.attachments.size} 张 · ")
-                                                    if (analyzingCount > 0) {
-                                                        append("$analyzingCount 张 AI 识图解析中…")
-                                                    } else {
-                                                        append("已解析 $parsedCount 张（追问自动带入上下文）")
-                                                    }
-                                                },
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontWeight = FontWeight.Medium,
-                                                color = MaterialTheme.colorScheme.primary,
-                                                modifier = Modifier.weight(1f)
-                                            )
-                                            Text(
-                                                text = if (showLiveSlidesStrip) "收起" else "展开预览",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
-                                        if (showLiveSlidesStrip) {
-                                            SlideAttachmentsStrip(
-                                                attachments = recState.attachments,
-                                                onTimestampClick = { sec ->
-                                                    Toast.makeText(context, "锚点位置：${formatHhMmSs(sec)}（录音继续中）", Toast.LENGTH_SHORT).show()
-                                                },
-                                                recordedSpans = RecordingSessionManager.buildLiveSpansSnapshot(recState),
-                                                analyzingSlideIds = recState.analyzingSlideIds,
-                                                onAddFromGallery = onAttachSlide,
-                                                onAddFromCamera = onCameraSlide,
-                                                onAddFromRemoteCamera = onRemoteCameraSlideToArchive,
-                                                onAnalyzeSlide = { att ->
-                                                    RecordingSessionManager.analyzeSlideAttachmentAsync(att.id)
-                                                },
-                                                onAskWithSlide = onFillAskWithSlide,
-                                                onUpdateCaption = { id, cap ->
-                                                    RecordingSessionManager.updateSlideCaption(id, cap)
-                                                },
-                                                onDeleteAttachment = { id ->
-                                                    RecordingSessionManager.removeSlideAttachment(id)
-                                                }
-                                            )
-                                        }
-                                    }
-                                }
-                            }
+                            // 底部收敛多模态输入台：保留 3 个核心语义开关 + 统一「＋」插图/拍照菜单
                             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                             Surface(color = MaterialTheme.colorScheme.surface) {
                                 Column(
@@ -1621,7 +2296,7 @@ private fun RecorderMainCard(
                                             }.getOrNull()
                                         }
                                         Surface(
-                                            shape = RoundedCornerShape(10.dp),
+                                            shape = RoundedCornerShape(KeJiRadius.Control),
                                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
                                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                                             modifier = Modifier.fillMaxWidth()
@@ -1638,18 +2313,18 @@ private fun RecorderMainCard(
                                                         contentScale = ContentScale.Crop,
                                                         modifier = Modifier
                                                             .size(40.dp)
-                                                            .clip(RoundedCornerShape(6.dp))
+                                                            .clip(RoundedCornerShape(KeJiRadius.Badge))
                                                     )
                                                 }
                                                 Column(modifier = Modifier.weight(1f)) {
                                                     Text(
-                                                        text = "已停驻待发送图片（独立识图，不串台当前课程）",
+                                                        text = "已停驻待提问图片",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         fontWeight = FontWeight.SemiBold,
                                                         color = MaterialTheme.colorScheme.primary
                                                     )
                                                     Text(
-                                                        text = "可直接点「速查」空发识图，或在下方补充提问文字",
+                                                        text = "可直接点「速查」识别，或在下方补充文字提问",
                                                         style = MaterialTheme.typography.labelSmall,
                                                         color = MaterialTheme.colorScheme.onSurfaceVariant
                                                     )
@@ -1668,114 +2343,55 @@ private fun RecorderMainCard(
                                             }
                                         }
                                     }
-                                    var showPhoneQaAttachMenu by remember { mutableStateOf(false) }
+
+                                    var showQaAttachMenu by remember { mutableStateOf(false) }
                                     Row(
                                         modifier = Modifier.fillMaxWidth(),
                                         horizontalArrangement = Arrangement.SpaceBetween,
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (isCompactHeight) {
-                                            // 手机端：只保留 3 个核心开关常显，免横滑盲操，拍照/相册/粘贴图收进左下「+」
-                                            Row(
-                                                modifier = Modifier.weight(1f),
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                QaTogglePill(
-                                                    text = if (includeContext) "✓ +实录" else "+实录",
-                                                    selected = includeContext,
-                                                    onClick = onToggleContext
-                                                )
-                                                QaTogglePill(
-                                                    text = if (enableWebSearch) "✓ 联网" else "联网:关",
-                                                    selected = enableWebSearch,
-                                                    onClick = onToggleWebSearch
-                                                )
-                                                QaTogglePill(
-                                                    text = if (enableThinking) "✓ 思考" else "思考:关",
-                                                    selected = enableThinking,
-                                                    onClick = onToggleThinking
-                                                )
-                                                quotedText?.takeIf { it.isNotBlank() }?.let { qSnippet ->
-                                                    Surface(
-                                                        shape = RoundedCornerShape(999.dp),
-                                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                                                        modifier = Modifier.clickable { onClearQuote() }
-                                                    ) {
-                                                        Text(
-                                                            text = "❝ 引用「${qSnippet.replace('\n', ' ').take(16)}」 ✕",
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 4.dp)
-                                                        )
-                                                    }
-                                                }
-                                            }
-                                        } else {
-                                            Row(
-                                                modifier = Modifier
-                                                    .weight(1f)
-                                                    .horizontalScroll(rememberScrollState()),
-                                                horizontalArrangement = Arrangement.spacedBy(5.dp),
-                                                verticalAlignment = Alignment.CenterVertically
-                                            ) {
-                                                QaTogglePill(
-                                                    text = if (includeContext) "✓ +实录" else "+实录",
-                                                    selected = includeContext,
-                                                    onClick = onToggleContext
-                                                )
-                                                QaTogglePill(
-                                                    text = "📷 拍PPT",
-                                                    selected = false,
-                                                    onClick = onCameraSlide
-                                                )
-                                                QaTogglePill(
-                                                    text = "📱 手机拍",
-                                                    selected = false,
-                                                    onClick = onRemoteCameraSlide
-                                                )
-                                                QaTogglePill(
-                                                    text = "+相册图",
-                                                    selected = false,
-                                                    onClick = onChatAttachSlide
-                                                )
-                                                QaTogglePill(
-                                                    text = "📋 粘贴图",
-                                                    selected = false,
-                                                    onClick = onPasteClipboardSlide
-                                                )
-                                                QaTogglePill(
-                                                    text = if (enableWebSearch) "✓ 联网" else "联网:关",
-                                                    selected = enableWebSearch,
-                                                    onClick = onToggleWebSearch
-                                                )
-                                                QaTogglePill(
-                                                    text = if (enableThinking) "✓ 思考:开" else "思考:关",
-                                                    selected = enableThinking,
-                                                    onClick = onToggleThinking
-                                                )
-                                                quotedText?.takeIf { it.isNotBlank() }?.let { qSnippet ->
-                                                    Surface(
-                                                        shape = RoundedCornerShape(999.dp),
-                                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
-                                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
-                                                        modifier = Modifier.clickable { onClearQuote() }
-                                                    ) {
-                                                        Text(
-                                                            text = "❝ 引用「${qSnippet.replace('\n', ' ').take(20)}」 ✕",
-                                                            style = MaterialTheme.typography.labelSmall,
-                                                            color = MaterialTheme.colorScheme.primary,
-                                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
-                                                        )
-                                                    }
+                                        Row(
+                                            modifier = Modifier
+                                                .weight(1f)
+                                                .horizontalScroll(rememberScrollState()),
+                                            horizontalArrangement = Arrangement.spacedBy(5.dp),
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            QaTogglePill(
+                                                text = "携实录",
+                                                selected = includeContext,
+                                                onClick = onToggleContext
+                                            )
+                                            QaTogglePill(
+                                                text = "联网",
+                                                selected = enableWebSearch,
+                                                onClick = onToggleWebSearch
+                                            )
+                                            QaTogglePill(
+                                                text = "深度思考",
+                                                selected = enableThinking,
+                                                onClick = onToggleThinking
+                                            )
+                                            quotedText?.takeIf { it.isNotBlank() }?.let { qSnippet ->
+                                                Surface(
+                                                    shape = RoundedCornerShape(KeJiRadius.Control),
+                                                    color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
+                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
+                                                    modifier = Modifier.clickable { onClearQuote() }
+                                                ) {
+                                                    Text(
+                                                        text = "❝ 「${qSnippet.replace('\n', ' ').take(if (isCompactHeight) 14 else 22)}」 ✕",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 4.dp)
+                                                    )
                                                 }
                                             }
                                         }
                                         if (!latestQuestionText.isNullOrBlank()) {
                                             Spacer(Modifier.width(6.dp))
                                             Surface(
-                                                shape = RoundedCornerShape(999.dp),
+                                                shape = RoundedCornerShape(KeJiRadius.Control),
                                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.65f),
                                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                                                 modifier = Modifier.clickable { onSubmitQuestion(latestQuestionText, true) }
@@ -1786,7 +2402,12 @@ private fun RecorderMainCard(
                                                     horizontalArrangement = Arrangement.spacedBy(3.dp)
                                                 ) {
                                                     Icon(Icons.Default.Bolt, contentDescription = null, modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.primary)
-                                                    Text(if (isCompactHeight) "直答" else "直答提问", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.primary)
+                                                    Text(
+                                                        text = if (isCompactHeight) "直答" else "直答刚问",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.primary
+                                                    )
                                                 }
                                             }
                                         }
@@ -1797,54 +2418,97 @@ private fun RecorderMainCard(
                                         horizontalArrangement = Arrangement.spacedBy(6.dp),
                                         verticalAlignment = Alignment.CenterVertically
                                     ) {
-                                        if (isCompactHeight) {
-                                            Box {
-                                                Surface(
-                                                    shape = RoundedCornerShape(10.dp),
-                                                    color = MaterialTheme.colorScheme.background,
-                                                    border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                                    modifier = Modifier.size(40.dp).clickable { showPhoneQaAttachMenu = true }
-                                                ) {
-                                                    Box(contentAlignment = Alignment.Center) {
-                                                        Icon(
-                                                            Icons.Default.Add,
-                                                            contentDescription = "插图或拍照识图",
-                                                            modifier = Modifier.size(20.dp),
-                                                            tint = MaterialTheme.colorScheme.primary
-                                                        )
-                                                    }
+                                        Box {
+                                            Surface(
+                                                shape = RoundedCornerShape(KeJiRadius.Control),
+                                                color = MaterialTheme.colorScheme.background,
+                                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                                modifier = Modifier.size(40.dp).clickable { showQaAttachMenu = true }
+                                            ) {
+                                                Box(contentAlignment = Alignment.Center) {
+                                                    Icon(
+                                                        Icons.Default.Add,
+                                                        contentDescription = "插图或拍照提问",
+                                                        modifier = Modifier.size(20.dp),
+                                                        tint = MaterialTheme.colorScheme.primary
+                                                    )
                                                 }
-                                                DropdownMenu(
-                                                    expanded = showPhoneQaAttachMenu,
-                                                    onDismissRequest = { showPhoneQaAttachMenu = false }
-                                                ) {
+                                            }
+                                            DropdownMenu(
+                                                expanded = showQaAttachMenu,
+                                                onDismissRequest = { showQaAttachMenu = false }
+                                            ) {
+                                                DropdownMenuItem(
+                                                    text = { Text("本机拍照提问（拍 PPT / 板书）") },
+                                                    leadingIcon = { Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                    onClick = {
+                                                        showQaAttachMenu = false
+                                                        onCameraSlide()
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("从相册选图提问") },
+                                                    leadingIcon = { Icon(Icons.Default.AddPhotoAlternate, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                    onClick = {
+                                                        showQaAttachMenu = false
+                                                        onChatAttachSlide()
+                                                    }
+                                                )
+                                                DropdownMenuItem(
+                                                    text = { Text("粘贴剪贴板图片") },
+                                                    leadingIcon = { Icon(Icons.Default.ContentPaste, contentDescription = null, modifier = Modifier.size(16.dp)) },
+                                                    onClick = {
+                                                        showQaAttachMenu = false
+                                                        onPasteClipboardSlide()
+                                                    }
+                                                )
+                                                if (recState.attachments.isNotEmpty()) {
+                                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                                                     DropdownMenuItem(
-                                                        text = { Text("📷 拍照提问（拍 PPT / 板书）") },
+                                                        text = { Text("从本课课件库挑图追问 (${recState.attachments.size})") },
+                                                        leadingIcon = { Icon(Icons.Default.Summarize, contentDescription = null, modifier = Modifier.size(16.dp)) },
                                                         onClick = {
-                                                            showPhoneQaAttachMenu = false
-                                                            onCameraSlide()
+                                                            showQaAttachMenu = false
+                                                            onLeftTabChange(3)
                                                         }
                                                     )
-                                                    DropdownMenuItem(
-                                                        text = { Text("📱 手机协同拍摄传图") },
-                                                        onClick = {
-                                                            showPhoneQaAttachMenu = false
-                                                            onRemoteCameraSlide()
-                                                        }
-                                                    )
-                                                    DropdownMenuItem(
-                                                        text = { Text("🖼 从相册选图提问") },
-                                                        onClick = {
-                                                            showPhoneQaAttachMenu = false
-                                                            onChatAttachSlide()
-                                                        }
-                                                    )
-                                                    DropdownMenuItem(
-                                                        text = { Text("📋 粘贴剪贴板图片") },
-                                                        onClick = {
-                                                            showPhoneQaAttachMenu = false
-                                                            onPasteClipboardSlide()
-                                                        }
+                                                }
+                                            }
+                                        }
+                                        Surface(
+                                            shape = RoundedCornerShape(KeJiRadius.Control),
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                            modifier = if (isCompactHeight) {
+                                                Modifier
+                                                    .size(40.dp)
+                                                    .clip(RoundedCornerShape(KeJiRadius.Control))
+                                                    .clickable(onClick = onRemoteCameraSlide)
+                                            } else {
+                                                Modifier
+                                                    .height(40.dp)
+                                                    .clip(RoundedCornerShape(KeJiRadius.Control))
+                                                    .clickable(onClick = onRemoteCameraSlide)
+                                            }
+                                        ) {
+                                            Row(
+                                                modifier = Modifier.padding(horizontal = if (isCompactHeight) 0.dp else 10.dp),
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp, Alignment.CenterHorizontally)
+                                            ) {
+                                                Icon(
+                                                    Icons.Default.PhoneAndroid,
+                                                    contentDescription = "手机协同拍照提问",
+                                                    modifier = Modifier.size(17.dp),
+                                                    tint = MaterialTheme.colorScheme.primary
+                                                )
+                                                if (!isCompactHeight) {
+                                                    Text(
+                                                        text = "手机拍",
+                                                        style = MaterialTheme.typography.labelMedium,
+                                                        fontWeight = FontWeight.SemiBold,
+                                                        color = MaterialTheme.colorScheme.primary,
+                                                        maxLines = 1
                                                     )
                                                 }
                                             }
@@ -1855,14 +2519,17 @@ private fun RecorderMainCard(
                                             placeholder = {
                                                 Text(
                                                     when {
-                                                        !pendingChatImagePath.isNullOrBlank() -> "可选：补充对图片的提问，或直接点右侧「速查」…"
-                                                        enableWebSearch -> "输入术语、公式或问题（按需自动联网查证）…"
-                                                        else -> "输入术语、公式或追问（增量缓存模式）…"
+                                                        !pendingChatImagePath.isNullOrBlank() -> "补充图片问题，或直接发送…"
+                                                        !quotedText.isNullOrBlank() -> "围绕引用句继续追问…"
+                                                        enableWebSearch -> "输入术语、公式或问题（联网查证）…"
+                                                        else -> "输入问题、术语或公式…"
                                                     },
-                                                    style = MaterialTheme.typography.bodySmall
+                                                    style = MaterialTheme.typography.bodySmall,
+                                                    maxLines = 1,
+                                                    overflow = TextOverflow.Ellipsis
                                                 )
                                             },
-                                            singleLine = true,
+                                            maxLines = 4,
                                             keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                             keyboardActions = KeyboardActions(
                                                 onSend = {
@@ -1871,33 +2538,123 @@ private fun RecorderMainCard(
                                                     }
                                                 }
                                             ),
-                                            modifier = Modifier.weight(1f)
+                                            modifier = Modifier.weight(1f).focusRequester(qaFocusRequester),
+                                            shape = RoundedCornerShape(KeJiRadius.Card)
                                         )
-                                        if (recState.isAskingAi) {
-                                            OutlinedButton(
-                                                onClick = onStopAi,
-                                                shape = RoundedCornerShape(12.dp)
-                                            ) {
-                                                Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("停止", color = MaterialTheme.colorScheme.error)
-                                            }
-                                        } else {
-                                            Button(
-                                                onClick = { onSubmitQuestion(qaDraft, false) },
-                                                shape = RoundedCornerShape(12.dp)
-                                            ) {
-                                                Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
-                                                Spacer(Modifier.width(4.dp))
-                                                Text("速查")
-                                            }
-                                        }
+                                        TutorSend(recState.isAskingAi, qaDraft.isNotBlank() || !pendingChatImagePath.isNullOrBlank(),
+                                            {onSubmitQuestion(qaDraft,false)},onStopAi)
                                     }
                                 }
                             }
                         }
                     } else if (leftTabMode == 2 && liveFeedContent != null) {
                         liveFeedContent(Modifier.fillMaxSize())
+                    } else if (leftTabMode == 3) {
+                        Column(
+                            modifier = Modifier
+                                .weight(1f)
+                                .fillMaxWidth()
+                                .verticalScroll(rememberScrollState())
+                                .padding(14.dp),
+                            verticalArrangement = Arrangement.spacedBy(12.dp)
+                        ) {
+                            if (recState.attachments.isEmpty()) {
+                                Box(
+                                    modifier = Modifier.fillMaxWidth().padding(vertical = 36.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(KeJiRadius.Card),
+                                        color = MaterialTheme.colorScheme.surface,
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                        modifier = Modifier.widthIn(max = 380.dp)
+                                    ) {
+                                        Column(
+                                            modifier = Modifier.padding(20.dp),
+                                            horizontalAlignment = Alignment.CenterHorizontally,
+                                            verticalArrangement = Arrangement.spacedBy(10.dp)
+                                        ) {
+                                            Icon(
+                                                imageVector = Icons.Default.AddPhotoAlternate,
+                                                contentDescription = null,
+                                                tint = MaterialTheme.colorScheme.primary,
+                                                modifier = Modifier.size(32.dp)
+                                            )
+                                            Text(
+                                                text = "本节课件与板书库",
+                                                style = MaterialTheme.typography.titleSmall,
+                                                fontWeight = FontWeight.Bold
+                                            )
+                                            Text(
+                                                text = "拍照、手机协同传图或直接将外部图片拖入界面，会自动锚定时间戳并由 AI 静默解析图文要点。",
+                                                style = MaterialTheme.typography.bodySmall,
+                                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                textAlign = TextAlign.Center
+                                            )
+                                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                                Button(
+                                                    onClick = onRemoteCameraSlideToArchive,
+                                                    enabled = recState.isRecording,
+                                                    shape = RoundedCornerShape(KeJiRadius.Control)
+                                                ) {
+                                                    Icon(Icons.Default.PhoneAndroid, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Spacer(Modifier.width(5.dp))
+                                                    Text("手机协同拍")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = onArchiveCameraSlide,
+                                                    enabled = recState.isRecording,
+                                                    shape = RoundedCornerShape(KeJiRadius.Control)
+                                                ) {
+                                                    Text("拍照归档")
+                                                }
+                                                OutlinedButton(
+                                                    onClick = onAttachSlide,
+                                                    enabled = recState.isRecording,
+                                                    shape = RoundedCornerShape(KeJiRadius.Control)
+                                                ) {
+                                                    Text("相册")
+                                                }
+                                            }
+                                            if (!recState.isRecording) {
+                                                Text(
+                                                    text = "开始录音后即可录入本课课件图",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                                )
+                                            }
+                                        }
+                                    }
+                                }
+                            } else {
+                                SlideAttachmentsStrip(
+                                    attachments = recState.attachments,
+                                    onTimestampClick = { sec ->
+                                        feedback.showSmart(context, "锚点位置：${formatHhMmSs(sec)}（录音继续中）", Toast.LENGTH_SHORT)
+                                    },
+                                    recordedSpans = RecordingSessionManager.buildLiveSpansSnapshot(recState),
+                                    analyzingSlideIds = recState.analyzingSlideIds,
+                                    onAddFromGallery = onAttachSlide,
+                                    onAddFromCamera = onArchiveCameraSlide,
+                                    onAddFromRemoteCamera = onRemoteCameraSlideToArchive,
+                                    onAnalyzeSlide = { att ->
+                                        RecordingSessionManager.analyzeSlideAttachmentAsync(att.id)
+                                    },
+                                    onAskWithSlide = onFillAskWithSlide,
+                                    onUpdateCaption = { id, cap ->
+                                        RecordingSessionManager.updateSlideCaption(id, cap)
+                                    },
+                                    onDeleteAttachment = { id ->
+                                        RecordingSessionManager.removeSlideAttachment(id)
+                                    }
+                                )
+                                Text(
+                                    text = "点击缩略图可放大查看 AI 识图全文，或点「带图追问」回到速查输入台。",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant
+                                )
+                            }
+                        }
                     } else {
                         if (recState.isGeneratingBreakSummary && recState.breakSummaryMarkdown.isBlank()) {
                             Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -1911,21 +2668,38 @@ private fun RecorderMainCard(
                             }
                         } else if (recState.breakSummaryMarkdown.isBlank()) {
                             Box(modifier = Modifier.fillMaxSize().padding(18.dp), contentAlignment = Alignment.Center) {
-                                Text(
-                                    text = if (recState.breakSummaryUpdatedAtText.isNotBlank()) {
-                                        "阶段快照于 ${recState.breakSummaryUpdatedAtText}"
-                                    } else {
-                                        "课间休息点击上方「课间小结(不断录)」，这里会生成上半节课背诵提纲，底层整段录音仍在持续。"
-                                    },
-                                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 22.sp),
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
+                                Column(
+                                    horizontalAlignment = Alignment.CenterHorizontally,
+                                    verticalArrangement = Arrangement.spacedBy(12.dp),
+                                    modifier = Modifier.widthIn(max = 360.dp)
+                                ) {
+                                    Text(
+                                        text = "课间阶段小结",
+                                        style = MaterialTheme.typography.titleSmall,
+                                        fontWeight = FontWeight.Bold
+                                    )
+                                    Text(
+                                        text = "随时一键提炼前半节课课程讲义，底层整段录音仍在持续不断。",
+                                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        textAlign = TextAlign.Center
+                                    )
+                                    Button(
+                                        onClick = onGenerateBreakSummary,
+                                        enabled = recState.isRecording && !recState.isGeneratingBreakSummary,
+                                        shape = RoundedCornerShape(KeJiRadius.Control)
+                                    ) {
+                                        Icon(Icons.Default.Summarize, contentDescription = null, modifier = Modifier.size(15.dp))
+                                        Spacer(Modifier.width(5.dp))
+                                        Text(if (recState.isRecording) "生成上半节小结" else "开录后可生成阶段小结")
+                                    }
+                                }
                             }
                         } else {
                             RichNoteLazyColumn(
                                 markdown = recState.breakSummaryMarkdown,
                                 onTimestampClick = {
-                                    Toast.makeText(context, "阶段时间戳：${formatHhMmSs(it)}（当前仍在继续录音）", Toast.LENGTH_SHORT).show()
+                                    feedback.showSmart(context, "阶段时间戳：${formatHhMmSs(it)}（当前仍在继续录音）", Toast.LENGTH_SHORT)
                                 },
                                 modifier = Modifier.fillMaxSize(),
                                 contentPadding = PaddingValues(16.dp)
@@ -1952,16 +2726,17 @@ private fun CompactActionPill(
 ) {
     val isSolid = solidPrimary && enabled
     val fgColor = when {
-        isSolid -> Color.White
-        enabled && emphasized -> accentColor
+        isSolid -> MaterialTheme.colorScheme.onPrimary
+        enabled && emphasized -> accentColor.onTint(0.14f)
         enabled -> MaterialTheme.colorScheme.onSurface
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
     }
     val iconColor = when {
-        isSolid -> Color.White
+        isSolid -> MaterialTheme.colorScheme.onPrimary
         enabled -> accentColor
         else -> MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.4f)
     }
+    val pillInteraction = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
     Surface(
         shape = RoundedCornerShape(KeJiRadius.Control),
         color = when {
@@ -1975,20 +2750,23 @@ private fun CompactActionPill(
         ),
         modifier = modifier
             .height(if (compact) 34.dp else 36.dp)
+            .keJiPressScale(0.97f, pillInteraction)
             .clip(RoundedCornerShape(KeJiRadius.Control))
-            .clickable(enabled = enabled, onClick = onClick)
+            .clickable(
+                enabled = enabled,
+                interactionSource = pillInteraction,
+                indication = androidx.compose.foundation.LocalIndication.current,
+                onClick = onClick
+            )
     ) {
         Row(
             modifier = Modifier.padding(horizontal = if (compact) 6.dp else if (isSolid) 14.dp else 11.dp),
             verticalAlignment = Alignment.CenterVertically,
             horizontalArrangement = Arrangement.spacedBy(if (compact) 3.dp else 5.dp, Alignment.CenterHorizontally)
         ) {
-            Icon(
-                imageVector = icon,
-                contentDescription = null,
-                modifier = Modifier.size(if (compact) 13.dp else 15.dp),
-                tint = iconColor
-            )
+            androidx.compose.animation.Crossfade(icon, animationSpec = tween(135), label = "recordControl") { glyph ->
+                Icon(glyph, null, Modifier.size(if (compact) 13.dp else 15.dp), tint = iconColor)
+            }
             Text(
                 text = text,
                 style = if (compact) MaterialTheme.typography.labelSmall else MaterialTheme.typography.labelMedium,
@@ -2005,35 +2783,42 @@ private fun CompactActionPill(
 @Composable
 private fun LiveFeedAndAnchorsCard(
     modifier: Modifier,
+    isActiveTab: Boolean,
     recState: RecordingUiState,
-    useRealtimeWs: Boolean,
-    chunkSeconds: Int,
     embedded: Boolean = false,
     onQuickAskQuestion: (String) -> Unit,
+    onQuoteToChat: (String) -> Unit,
     onUpdateText: (String, String) -> Unit,
     onRemove: (String) -> Unit
 ) {
-    var tabMode by rememberSaveable { mutableIntStateOf(0) }
-    val scope = rememberCoroutineScope()
+    var liveTabMode by rememberSaveable { mutableIntStateOf(0) } // 0 = 实时字幕, 1 = 本课手记
 
-    val anchorItems = remember(recState.liveFeed) {
-        recState.liveFeed
-            .filter { it.type != LiveFeedType.SPEECH }
-            .asReversed()
+    val scope = rememberCoroutineScope()
+    val feedback = LocalKeJiFeedback.current
+    val haptics = rememberKeJiHaptics()
+
+    val anchorItems = remember(recState.liveFeed, recState.attachments, recState.qaHistory, recState.archivedQaTurnIds) {
+        val manual = recState.liveFeed.filter { it.type == LiveFeedType.MANUAL }
+        val slides = recState.attachments.map {
+            LiveFeedItem("photo:"+it.id, it.timeSec, it.caption.ifBlank { "课堂照片" }, LiveFeedType.MANUAL)
+        }
+        val answers = recState.qaHistory.filter { it.id in recState.archivedQaTurnIds }.map {
+            LiveFeedItem("qa:"+it.id, it.timeSec, it.question+"\n"+it.answerMarkdown, LiveFeedType.MANUAL)
+        }
+        (manual + slides + answers).sortedBy { it.timeSec }
     }
     val transcriptParagraphs = remember(recState.liveFeed) {
+
         recState.liveFeed
             .filter { it.type == LiveFeedType.SPEECH }
             .asReversed()
-    }
-    val latestQuestion = remember(recState.liveFeed) {
-        recState.liveFeed.firstOrNull { it.type == LiveFeedType.QUESTION }
+
     }
 
     val anchorListState = rememberLazyListState()
     val transcriptListState = rememberLazyListState()
-    val activeListState = if (tabMode == 0) anchorListState else transcriptListState
-    val isNearBottom by remember(tabMode, activeListState) {
+    val activeListState = if (liveTabMode == 0) transcriptListState else anchorListState
+    val isNearBottom by remember(liveTabMode, activeListState) {
         derivedStateOf {
             val info = activeListState.layoutInfo
             val total = info.totalItemsCount
@@ -2042,7 +2827,14 @@ private fun LiveFeedAndAnchorsCard(
         }
     }
     val hasLivePartial = recState.livePartialText.isNotBlank()
-    val shownCount = if (tabMode == 0) anchorItems.size else (transcriptParagraphs.size + if (hasLivePartial) 1 else 0)
+    val motionAllowed = LocalKeJiMotionAllowed.current
+    var lastDraftHeight by remember(hasLivePartial) { mutableIntStateOf(0) }
+    var draftGrowthSignal by remember { mutableIntStateOf(0) }
+    val shownCount = if (liveTabMode == 0) {
+        transcriptParagraphs.size + if (hasLivePartial) 1 else 0
+    } else {
+        anchorItems.size
+    }
 
     var anchorFollowBottom by rememberSaveable { mutableStateOf(true) }
     var transcriptFollowBottom by rememberSaveable { mutableStateOf(true) }
@@ -2071,16 +2863,54 @@ private fun LiveFeedAndAnchorsCard(
     val latestAnchorId = anchorItems.lastOrNull()?.id
     val latestTranscriptId = transcriptParagraphs.lastOrNull()?.id
 
-    LaunchedEffect(tabMode, latestAnchorId, anchorItems.size) {
-        if (tabMode == 0 && anchorItems.isNotEmpty() && anchorFollowBottom) {
-            anchorListState.animateScrollToItem(anchorItems.lastIndex)
+    val isTranscriptVisible = isActiveTab && liveTabMode == 0
+    var wasTranscriptVisible by remember { mutableStateOf(false) }
+    var lastObservedCaption by remember { mutableStateOf(latestTranscriptId) }
+    var highlightedCaption by remember { mutableStateOf<String?>(null) }
+    val confirmedTint = remember { androidx.compose.animation.core.Animatable(0f) }
+    val confirmedColor = MaterialTheme.colorScheme.primary
+
+    LaunchedEffect(latestTranscriptId, isTranscriptVisible, motionAllowed) {
+        val highlight = shouldHighlightConfirmedCaption(
+            lastObservedCaption, latestTranscriptId, isTranscriptVisible, transcriptFollowBottom, motionAllowed
+        )
+        lastObservedCaption = latestTranscriptId
+        highlightedCaption = latestTranscriptId.takeIf { highlight }
+        confirmedTint.snapTo(if (highlight) 1f else 0f)
+        if (highlight) confirmedTint.animateTo(0f, tween(430))
+    }
+
+    LaunchedEffect(isActiveTab, liveTabMode, latestAnchorId, anchorItems.size, motionAllowed) {
+        if (isActiveTab && liveTabMode == 1 && anchorItems.isNotEmpty() && anchorFollowBottom) {
+            if (motionAllowed) anchorListState.animateScrollToItem(anchorItems.lastIndex)
+            else anchorListState.scrollToItem(anchorItems.lastIndex)
         }
     }
-    LaunchedEffect(tabMode, latestTranscriptId, transcriptParagraphs.size, recState.livePartialText) {
-        val total = transcriptParagraphs.size + if (hasLivePartial) 1 else 0
-        if (tabMode == 1 && total > 0 && transcriptFollowBottom) {
-            transcriptListState.animateScrollToItem(total - 1)
+    val transcriptItemCount = transcriptParagraphs.size + if (hasLivePartial) 1 else 0
+    LaunchedEffect(isTranscriptVisible, latestTranscriptId, transcriptItemCount, hasLivePartial, motionAllowed) {
+        val mode = captionFollowMotion(
+            following = isTranscriptVisible && transcriptFollowBottom,
+            itemCount = transcriptItemCount,
+            motionAllowed = motionAllowed && wasTranscriptVisible
+        )
+        wasTranscriptVisible = isTranscriptVisible
+        when (mode) {
+            CaptionFollowMotion.ANIMATE -> transcriptListState.animateScrollToItem(transcriptItemCount - 1)
+            CaptionFollowMotion.SNAP -> transcriptListState.scrollToItem(transcriptItemCount - 1)
+            CaptionFollowMotion.KEEP_POSITION -> Unit
         }
+    }
+    // Tokens that fit on the existing line change text only. Only a new line needs
+    // scroll correction, without starting another timed scroll for each fragment.
+    LaunchedEffect(draftGrowthSignal) {
+        val mode = captionFollowMotion(
+            following = draftGrowthSignal > 0 && isTranscriptVisible && hasLivePartial && transcriptFollowBottom &&
+                !transcriptListState.isScrollInProgress,
+            itemCount = transcriptItemCount,
+            motionAllowed = motionAllowed,
+            draftGrowth = true
+        )
+        if (mode == CaptionFollowMotion.SNAP) transcriptListState.scrollToItem(transcriptItemCount - 1)
     }
 
     val liveSpansSnapshot = remember(
@@ -2090,125 +2920,55 @@ private fun LiveFeedAndAnchorsCard(
         recState.elapsedSec,
         recState.wallNowMillis
     ) {
-        if (!recState.isPaused && recState.activeSpanWallStartMs > 0L) {
-            recState.recordedSpans + com.kejipad.app.model.RecordedSpan(
-                wallStartMs = recState.activeSpanWallStartMs,
-                wallEndMs = maxOf(recState.wallNowMillis, recState.activeSpanWallStartMs + 1000L),
-                audioStartSec = recState.activeSpanAudioStartSec,
-                audioEndSec = maxOf(recState.elapsedSec, recState.activeSpanAudioStartSec)
-            )
-        } else {
-            recState.recordedSpans
-        }
+        RecordingSessionManager.buildLiveSpansSnapshot(recState)
     }
-    val chunkLabel = if (chunkSeconds % 60 == 0) "${chunkSeconds / 60} 分钟" else "${chunkSeconds} 秒"
 
     val liveBodyContent: @Composable () -> Unit = {
-        Column(modifier = Modifier.fillMaxSize().padding(if (embedded) 10.dp else 16.dp)) {
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Column(modifier = Modifier.weight(1f).padding(end = 8.dp)) {
+        Column(modifier = Modifier.fillMaxSize().padding(if (embedded) 10.dp else 14.dp)) {
+            if (!embedded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    horizontalArrangement = Arrangement.SpaceBetween,
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
                     Text(
-                        text = "极速听讲 & 重点流",
+                        text = "课堂实录",
                         style = MaterialTheme.typography.titleSmall,
                         fontWeight = FontWeight.Bold,
                         maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
+                        overflow = TextOverflow.Ellipsis
                     )
-                    Text(
-                        text = if (useRealtimeWs) "流式秒级出字 · 纯速记与课后纠错分离" else "每约 $chunkLabel 句尾自然整理 · 字幕向上滚动",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant,
-                        maxLines = 1,
-                        overflow = androidx.compose.ui.text.style.TextOverflow.Ellipsis
-                    )
-                }
-                Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)) {
-                    Text(
-                        text = "${anchorItems.size} 重点 · ${transcriptParagraphs.size} 句",
-                        style = MaterialTheme.typography.labelSmall,
-                        color = MaterialTheme.colorScheme.primary,
-                        fontWeight = FontWeight.Bold,
-                        maxLines = 1,
-                        softWrap = false,
-                        modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
-                    )
-                }
-            }
-
-            latestQuestion?.let { q ->
-                Surface(
-                    modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
-                    shape = RoundedCornerShape(12.dp),
-                    color = Color(0xFF7C3AED).copy(alpha = 0.10f),
-                    border = BorderStroke(1.dp, Color(0xFF7C3AED).copy(alpha = 0.35f))
-                ) {
-                    Row(
-                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                        verticalAlignment = Alignment.Top,
-                        horizontalArrangement = Arrangement.spacedBy(6.dp)
-                    ) {
-                        Icon(
-                            Icons.AutoMirrored.Filled.HelpOutline,
-                            contentDescription = null,
-                            tint = Color(0xFF7C3AED),
-                            modifier = Modifier.size(15.dp).padding(top = 2.dp)
+                    Surface(shape = RoundedCornerShape(999.dp), color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f)) {
+                        Text(
+                            text = if (recState.isRecording) formatHhMmSs(recState.elapsedSec) else "待录音",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.primary,
+                            fontWeight = FontWeight.Bold,
+                            maxLines = 1,
+                            softWrap = false,
+                            modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp)
                         )
-                        Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text(
-                                    text = "最新老师提问 · ${formatHhMmSs(q.timeSec)}",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    fontWeight = FontWeight.Bold,
-                                    color = Color(0xFF7C3AED)
-                                )
-                                Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = MaterialTheme.colorScheme.primary,
-                                    modifier = Modifier.clickable { onQuickAskQuestion(q.text) }
-                                ) {
-                                    Text(
-                                        text = "问 DeepSeek",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = MaterialTheme.colorScheme.onPrimary,
-                                        modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
-                                    )
-                                }
-                            }
-                            Text(
-                                text = q.text,
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                color = MaterialTheme.colorScheme.onSurface,
-                                maxLines = 2
-                            )
-                        }
                     }
                 }
             }
 
             Surface(
-                modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
+                modifier = Modifier.fillMaxWidth().padding(top = if (embedded) 0.dp else 8.dp),
                 shape = RoundedCornerShape(KeJiRadius.Card),
                 color = MaterialTheme.colorScheme.background,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
                 Row(modifier = Modifier.fillMaxWidth().padding(3.dp), horizontalArrangement = Arrangement.spacedBy(4.dp)) {
                     listOf(
-                        0 to "★ 重点与提问 (${anchorItems.size})",
-                        1 to "实时字幕 (${transcriptParagraphs.size})"
+                        0 to "实时字幕",
+                        1 to "本课手记"
                     ).forEach { (idx, label) ->
-                        val active = tabMode == idx
+                        val active = liveTabMode == idx
                         Surface(
-                            modifier = Modifier.weight(1f).clickable { tabMode = idx },
+                            modifier = Modifier.weight(1f).clickable {
+                                haptics.tick()
+                                liveTabMode = idx
+                            },
                             shape = RoundedCornerShape(KeJiRadius.Control),
                             color = if (active) MaterialTheme.colorScheme.primary else Color.Transparent
                         ) {
@@ -2217,7 +2977,8 @@ private fun LiveFeedAndAnchorsCard(
                                     text = label,
                                     style = MaterialTheme.typography.labelMedium,
                                     fontWeight = if (active) FontWeight.Bold else FontWeight.Medium,
-                                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (active) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurfaceVariant,
+                                    maxLines = 1
                                 )
                             }
                         }
@@ -2225,7 +2986,7 @@ private fun LiveFeedAndAnchorsCard(
                 }
             }
 
-            HorizontalDivider(modifier = Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
+            HorizontalDivider(modifier = Modifier.padding(vertical = 8.dp), color = MaterialTheme.colorScheme.outlineVariant)
 
             if (shownCount == 0) {
                 Box(modifier = Modifier.fillMaxSize(), contentAlignment = Alignment.Center) {
@@ -2256,9 +3017,9 @@ private fun LiveFeedAndAnchorsCard(
                             }
                             Text(
                                 text = when {
-                                    recState.isRecording && tabMode == 0 -> "正在聆听重点与提问"
-                                    recState.isRecording -> if (useRealtimeWs) "流式字幕已连线" else "正在录制课堂语音"
-                                    else -> "开录后实时呈现重点与字幕"
+                                    recState.isRecording && liveTabMode == 0 -> "正在聆听课堂语音"
+                                    recState.isRecording -> "留下一条手记"
+                                    else -> "准备开始记录"
                                 },
                                 style = MaterialTheme.typography.titleSmall,
                                 fontWeight = FontWeight.SemiBold,
@@ -2266,14 +3027,13 @@ private fun LiveFeedAndAnchorsCard(
                             )
                             Text(
                                 text = if (recState.isRecording) {
-                                    if (tabMode == 0) {
-                                        "捕捉到老师提问、考点或手动「标重点」时，会按时间正序自动归档到这里。"
+                                    if (liveTabMode == 0) {
+                                        "实时字幕会逐段滚动出现；双击任意句可原地标重点，或点「❝ 引用」追问细节。"
                                     } else {
-                                        if (useRealtimeWs) "老师开口说话即会实时滚动出字，支持课后纠错与一键入库。"
-                                        else "每约 $chunkLabel 会在句尾停顿处整理为一段课堂实录。"
+                                        "标过的重点、拍下的课件和主动保存的回答会按时间排列。"
                                     }
                                 } else {
-                                    "点击左侧「开始记录」后，老师提问、手动重点标记与实时课堂字幕将在此按时间正序滚动。"
+                                    "开始录音后，可双击字幕标记重点，或引用一段话追问。"
                                 },
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -2284,87 +3044,196 @@ private fun LiveFeedAndAnchorsCard(
                 }
             } else {
                 Box(modifier = Modifier.weight(1f).fillMaxWidth()) {
-                    if (tabMode == 0) {
+                    if (liveTabMode == 1) {
                         LazyColumn(
                             state = anchorListState,
                             modifier = Modifier.fillMaxSize(),
                             verticalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             items(anchorItems, key = { it.id }) { item ->
+                                Box(Modifier.animateItem()) {
                                 val wallBadge = RecordedSpanMapper.audioOffsetToWallMillis(item.timeSec, liveSpansSnapshot)
                                     ?.let { RecordedSpanMapper.formatWallClockHHmm(it) }.orEmpty()
-                                LiveFeedCardItem(
+                                if (item.id.startsWith("photo:") || item.id.startsWith("qa:")) {
+                                    val photo = recState.attachments.find { "photo:"+it.id == item.id }
+                                    Surface(Modifier.fillMaxWidth().clickable { onQuoteToChat(item.text) },
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = .045f), shape = RoundedCornerShape(14.dp)) {
+                                        Column(Modifier.padding(14.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                                            Text((if (photo != null) "课件" else "已保存回答")+"   ·   "+formatHhMmSs(item.timeSec),
+                                                style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                                            if (photo != null) {
+                                                val thumbnail = androidx.compose.runtime.produceState<androidx.compose.ui.graphics.ImageBitmap?>(null, photo.imagePath) {
+                                                    value = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                                                        BitmapFactory.decodeFile(photo.imagePath, BitmapFactory.Options().apply { inSampleSize = 8 })?.asImageBitmap()
+                                                    }
+                                                }
+                                                thumbnail.value?.let { Image(it, "课件", Modifier.fillMaxWidth().height(128.dp)) }
+                                            }
+                                            Text(item.text, maxLines = 6, overflow = TextOverflow.Ellipsis)
+                                        }
+                                    }
+                                } else LiveFeedCardItem(
                                     item = item,
                                     wallClockBadge = wallBadge,
                                     onUpdate = onUpdateText,
                                     onDelete = onRemove
                                 )
+                                }
                             }
                         }
                     } else {
-                        LazyColumn(
-                            state = transcriptListState,
-                            modifier = Modifier.fillMaxSize(),
-                            verticalArrangement = Arrangement.spacedBy(12.dp)
-                        ) {
-                            itemsIndexed(transcriptParagraphs, key = { _, para -> para.id }) { idx, para ->
-                                Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
-                                    Row(
-                                        modifier = Modifier.fillMaxWidth(),
-                                        horizontalArrangement = Arrangement.SpaceBetween,
-                                        verticalAlignment = Alignment.CenterVertically
+                        val stampedIds = remember(recState.sessionNoteId) { mutableStateMapOf<String, Boolean>() }
+                        Column(modifier = Modifier.fillMaxSize()) {
+
+                            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                                Text("双击字幕标重点", Modifier.weight(1f), style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                TextButton(onClick = {
+                                    val recent = (transcriptParagraphs.filter { it.timeSec >= recState.elapsedSec-45 }
+                                        .map { it.text } + recState.livePartialText).joinToString(" ").trim()
+                                    if (recent.isBlank()) feedback?.show("最近还没有可用字幕", KeJiStatusTone.WARNING)
+                                    else onQuickAskQuestion("请用两句话讲清这段实录的核心结论与成立条件：\n"+recent.takeLast(1800))
+                                }) { Text("速览刚才") }
+                            }
+                            LazyColumn(
+                                state = transcriptListState,
+                                modifier = Modifier.weight(1f).fillMaxWidth(),
+                                verticalArrangement = Arrangement.spacedBy(12.dp)
+                            ) {
+                                itemsIndexed(transcriptParagraphs, key = { _, para -> para.id }) { idx, para ->
+                                    val stampLabel = "★ 重点：${para.text.take(28)}"
+                                    val isStamped = stampedIds[para.id] == true || recState.bookmarks.any {
+                                        kotlin.math.abs(it.timeSec - para.timeSec) <= 2 && it.label == stampLabel
+                                    }
+                                    Column(
+                                        verticalArrangement = Arrangement.spacedBy(4.dp),
+                                        modifier = (if (motionAllowed && isTranscriptVisible) Modifier.animateItem(fadeInSpec = null) else Modifier)
+                                            .fillMaxWidth()
+                                            .clip(RoundedCornerShape(KeJiRadius.Control))
+                                            .drawBehind {
+                                                if (!isStamped && para.id == highlightedCaption && confirmedTint.value > 0f) {
+                                                    drawRect(confirmedColor.copy(alpha = confirmedTint.value * 0.15f))
+                                                }
+                                            }
+                                            .then(
+                                                if (isStamped) {
+                                                    Modifier.background(keJiColors.warning.copy(alpha = 0.08f))
+                                                } else Modifier
+                                            )
+                                            .pointerInput(para.id, para.timeSec, para.text) {
+                                                detectTapGestures(
+                                                    onDoubleTap = {
+                                                        val added = RecordingSessionManager.addBookmarkAt(para.timeSec, stampLabel)
+                                                        stampedIds[para.id] = true
+                                                        haptics.confirm()
+                                                        if (added) {
+                                                            feedback?.show("已盖章标重点 · ${formatHhMmSs(para.timeSec)}", KeJiStatusTone.SUCCESS)
+                                                        }
+                                                    }
+                                                )
+                                            }
+                                            .padding(horizontal = if (isStamped) 8.dp else 0.dp, vertical = if (isStamped) 6.dp else 0.dp)
                                     ) {
+                                        Row(
+                                            modifier = Modifier.fillMaxWidth(),
+                                            horizontalArrangement = Arrangement.SpaceBetween,
+                                            verticalAlignment = Alignment.CenterVertically
+                                        ) {
+                                            Row(
+                                                verticalAlignment = Alignment.CenterVertically,
+                                                horizontalArrangement = Arrangement.spacedBy(6.dp)
+                                            ) {
+                                                Text(
+                                                    text = RecordedSpanMapper.formatDualTimestamp(para.timeSec, liveSpansSnapshot),
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    fontWeight = FontWeight.SemiBold,
+                                                    color = MaterialTheme.colorScheme.primary.copy(alpha = 0.78f)
+                                                )
+                                                if (isStamped) {
+                                                    Box(modifier = Modifier.keJiConfirmPop(isStamped)) {
+                                                        KeJiStatusTag("★ 已标重点", KeJiStatusTone.WARNING)
+                                                    }
+                                                }
+                                            }
+                                            Row(
+                                                horizontalArrangement = Arrangement.spacedBy(4.dp),
+                                                verticalAlignment = Alignment.CenterVertically
+                                            ) {
+                                                Row(
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(KeJiRadius.Badge))
+                                                        .clickable {
+                                                            haptics.tick()
+                                                            onQuoteToChat(transcriptParagraphs.subList(maxOf(0,idx-2),idx+1).joinToString(" ") { it.text })
+                                                        }
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp),
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Icon(
+                                                        imageVector = Icons.Default.FormatQuote,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(12.dp),
+                                                        tint = MaterialTheme.colorScheme.onSurfaceVariant
+                                                    )
+                                                    Text(
+                                                        text = "引用",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                        fontWeight = FontWeight.Medium
+                                                    )
+                                                }
+                                                Text(
+                                                    text = "问AI",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.primary,
+                                                    fontWeight = FontWeight.Medium,
+                                                    modifier = Modifier
+                                                        .clip(RoundedCornerShape(KeJiRadius.Badge))
+                                                        .clickable { onQuickAskQuestion("结合上下文解释最后一句："+transcriptParagraphs.subList(maxOf(0,idx-2),idx+1).joinToString(" ") { it.text }) }
+                                                        .padding(horizontal = 6.dp, vertical = 2.dp)
+                                                )
+                                            }
+                                        }
                                         Text(
-                                            text = RecordedSpanMapper.formatDualTimestamp(para.timeSec, liveSpansSnapshot),
-                                            style = MaterialTheme.typography.labelSmall,
-                                            fontFamily = FontFamily.Monospace,
-                                            fontWeight = FontWeight.SemiBold,
-                                            color = MaterialTheme.colorScheme.primary.copy(alpha = 0.78f)
-                                        )
-                                        Text(
-                                            text = "问AI",
-                                            style = MaterialTheme.typography.labelSmall,
-                                            color = MaterialTheme.colorScheme.primary,
-                                            fontWeight = FontWeight.Medium,
-                                            modifier = Modifier
-                                                .clip(RoundedCornerShape(6.dp))
-                                                .clickable { onQuickAskQuestion(para.text) }
-                                                .padding(horizontal = 6.dp, vertical = 2.dp)
+                                            text = para.text,
+                                            style = MaterialTheme.typography.bodySmall.copy(lineHeight = 21.sp),
+                                            color = MaterialTheme.colorScheme.onSurface
                                         )
                                     }
-                                    Text(
-                                        text = para.text,
-                                        style = MaterialTheme.typography.bodySmall.copy(lineHeight = 21.sp),
-                                        color = MaterialTheme.colorScheme.onSurface
-                                    )
+                                    if (idx < transcriptParagraphs.lastIndex || hasLivePartial) {
+                                        HorizontalDivider(
+                                            modifier = Modifier.padding(top = 12.dp),
+                                            color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
+                                        )
+                                    }
                                 }
-                                if (idx < transcriptParagraphs.lastIndex || hasLivePartial) {
-                                    HorizontalDivider(
-                                        modifier = Modifier.padding(top = 12.dp),
-                                        color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f)
-                                    )
-                                }
-                            }
-                            if (hasLivePartial) {
-                                item(key = "live_partial_draft") {
-                                    Surface(
-                                        shape = RoundedCornerShape(10.dp),
-                                        color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
-                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
-                                    ) {
-                                        Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
-                                            Text(
-                                                text = "正在听写 · ${formatHhMmSs(recState.livePartialSec)} ...",
-                                                style = MaterialTheme.typography.labelSmall,
-                                                fontFamily = FontFamily.Monospace,
-                                                color = MaterialTheme.colorScheme.primary
-                                            )
-                                            Text(
-                                                text = recState.livePartialText,
-                                                style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
-                                                fontStyle = FontStyle.Italic,
-                                                color = MaterialTheme.colorScheme.onSurface
-                                            )
+                                if (hasLivePartial) {
+                                    item(key = "live_partial_draft") {
+                                        Surface(
+                                            modifier = Modifier.onSizeChanged { size ->
+                                                if (lastDraftHeight > 0 && size.height > lastDraftHeight) draftGrowthSignal++
+                                                lastDraftHeight = size.height
+                                            },
+                                            shape = RoundedCornerShape(KeJiRadius.Control),
+                                            color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
+                                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
+                                        ) {
+                                            Column(modifier = Modifier.fillMaxWidth().padding(10.dp), verticalArrangement = Arrangement.spacedBy(3.dp)) {
+                                                Text(
+                                                    text = "正在听写 · ${formatHhMmSs(recState.livePartialSec)} ...",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    fontFamily = FontFamily.Monospace,
+                                                    color = MaterialTheme.colorScheme.primary
+                                                )
+                                                Text(
+                                                    text = recState.livePartialText,
+                                                    style = MaterialTheme.typography.bodySmall.copy(lineHeight = 20.sp),
+                                                    fontStyle = FontStyle.Italic,
+                                                    color = MaterialTheme.colorScheme.onSurface
+                                                )
+                                            }
                                         }
                                     }
                                 }
@@ -2375,17 +3244,23 @@ private fun LiveFeedAndAnchorsCard(
                         Surface(
                             onClick = {
                                 scope.launch {
-                                    if (tabMode == 0) {
+                                    if (liveTabMode == 1) {
                                         anchorFollowBottom = true
-                                        if (anchorItems.isNotEmpty()) anchorListState.animateScrollToItem(anchorItems.lastIndex)
+                                        if (anchorItems.isNotEmpty()) {
+                                            if (motionAllowed) anchorListState.animateScrollToItem(anchorItems.lastIndex)
+                                            else anchorListState.scrollToItem(anchorItems.lastIndex)
+                                        }
                                     } else {
                                         transcriptFollowBottom = true
                                         val total = transcriptParagraphs.size + if (hasLivePartial) 1 else 0
-                                        if (total > 0) transcriptListState.animateScrollToItem(total - 1)
+                                        if (total > 0) {
+                                            if (motionAllowed) transcriptListState.animateScrollToItem(total - 1)
+                                            else transcriptListState.scrollToItem(total - 1)
+                                        }
                                     }
                                 }
                             },
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = MaterialTheme.colorScheme.primary,
                             shadowElevation = 4.dp,
                             modifier = Modifier.align(Alignment.BottomEnd).padding(8.dp)
@@ -2427,14 +3302,14 @@ private fun LiveFeedCardItem(
     onDelete: (String) -> Unit
 ) {
     val (accent, tagText, bgAlpha) = when (item.type) {
-        LiveFeedType.QUESTION -> Triple(Color(0xFF7C3AED), "❓ 老师提问", 0.10f)
-        LiveFeedType.HIGHLIGHT -> Triple(WarningAmber, "★ 自动重点", 0.11f)
+        LiveFeedType.QUESTION -> Triple(keJiColors.accentPurple, "❓ 老师提问", 0.10f)
+        LiveFeedType.HIGHLIGHT -> Triple(keJiColors.warning, "★ 自动重点", 0.11f)
         LiveFeedType.MANUAL -> Triple(MaterialTheme.colorScheme.primary, "★ 手动标记", 0.09f)
-        LiveFeedType.SPEECH -> Triple(MaterialTheme.colorScheme.outline, "实时速记", 0.0f)
+        LiveFeedType.SPEECH -> Triple(MaterialTheme.colorScheme.onSurfaceVariant, "实时速记", 0.0f)
     }
 
     Surface(
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(KeJiRadius.Card),
         color = if (bgAlpha > 0f) accent.copy(alpha = bgAlpha) else MaterialTheme.colorScheme.background,
         border = BorderStroke(
             width = if (item.type == LiveFeedType.QUESTION) 1.5.dp else 1.dp,
@@ -2451,7 +3326,7 @@ private fun LiveFeedCardItem(
                     if (item.type == LiveFeedType.QUESTION) {
                         Icon(Icons.AutoMirrored.Filled.HelpOutline, contentDescription = null, modifier = Modifier.size(14.dp), tint = accent)
                     }
-                    Text(tagText, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = accent)
+                    Text(tagText, style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.Bold, color = accent.onTint(bgAlpha))
                     val timeDisplay = if (wallClockBadge.isNotBlank()) {
                         "${formatHhMmSs(item.timeSec)} | $wallClockBadge"
                     } else {
@@ -2468,7 +3343,8 @@ private fun LiveFeedCardItem(
                     value = item.text,
                     onValueChange = { onUpdate(item.id, it) },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(KeJiRadius.Card)
                 )
             } else {
                 Text(
@@ -2495,7 +3371,7 @@ private fun ManualCutQuestionModal(
             modifier = Modifier
                 .fillMaxWidth()
                 .widthIn(max = 560.dp),
-            shape = RoundedCornerShape(20.dp),
+            shape = RoundedCornerShape(KeJiRadius.Container),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
             shadowElevation = 12.dp
@@ -2518,13 +3394,13 @@ private fun ManualCutQuestionModal(
                             modifier = Modifier
                                 .size(30.dp)
                                 .clip(CircleShape)
-                                .background(Color(0xFF7C3AED).copy(alpha = 0.14f)),
+                                .background(keJiColors.accentPurple.copy(alpha = 0.14f)),
                             contentAlignment = Alignment.Center
                         ) {
                             Icon(
                                 imageVector = Icons.Default.ContentCut,
                                 contentDescription = null,
-                                tint = Color(0xFF7C3AED),
+                                tint = keJiColors.accentPurple,
                                 modifier = Modifier.size(16.dp)
                             )
                         }
@@ -2568,7 +3444,7 @@ private fun ManualCutQuestionModal(
                             CircularProgressIndicator(
                                 modifier = Modifier.size(22.dp),
                                 strokeWidth = 2.5.dp,
-                                color = Color(0xFF7C3AED)
+                                color = keJiColors.accentPurple
                             )
                             Text(
                                 text = dialogState.statusText.ifBlank { "正在处理…" },
@@ -2578,7 +3454,7 @@ private fun ManualCutQuestionModal(
                         }
                         if (dialogState.cutTranscriptText.isNotBlank()) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Card),
                                 color = MaterialTheme.colorScheme.background,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.fillMaxWidth()
@@ -2597,7 +3473,7 @@ private fun ManualCutQuestionModal(
                     ManualCutPhase.SELECTING -> {
                         if (dialogState.cutTranscriptText.isNotBlank()) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Card),
                                 color = MaterialTheme.colorScheme.background,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.fillMaxWidth()
@@ -2614,7 +3490,7 @@ private fun ManualCutQuestionModal(
 
                         if (dialogState.options.isEmpty()) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Card),
                                 color = MaterialTheme.colorScheme.background,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.fillMaxWidth()
@@ -2642,12 +3518,12 @@ private fun ManualCutQuestionModal(
                             ) {
                                 dialogState.options.forEachIndexed { idx, opt ->
                                 Surface(
-                                    shape = RoundedCornerShape(14.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Card),
                                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.28f),
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.38f)),
                                     modifier = Modifier
                                         .fillMaxWidth()
-                                        .clip(RoundedCornerShape(14.dp))
+                                        .clip(RoundedCornerShape(KeJiRadius.Card))
                                         .clickable { onSelectQuestion(opt.question) }
                                 ) {
                                     Row(
@@ -2678,12 +3554,12 @@ private fun ManualCutQuestionModal(
                                                 if (opt.hintTag.isNotBlank()) {
                                                     Surface(
                                                         shape = RoundedCornerShape(999.dp),
-                                                        color = Color(0xFF7C3AED).copy(alpha = 0.12f)
+                                                        color = keJiColors.accentPurple.copy(alpha = 0.12f)
                                                     ) {
                                                         Text(
                                                             text = opt.hintTag,
                                                             style = MaterialTheme.typography.labelSmall,
-                                                            color = Color(0xFF7C3AED),
+                                                            color = keJiColors.accentPurple,
                                                             modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
                                                         )
                                                     }
@@ -2717,7 +3593,7 @@ private fun ManualCutQuestionModal(
 
                     ManualCutPhase.ERROR -> {
                         Surface(
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Card),
                             color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.35f),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
                             modifier = Modifier.fillMaxWidth()
@@ -2731,7 +3607,7 @@ private fun ManualCutQuestionModal(
                         }
                         if (dialogState.cutTranscriptText.isNotBlank()) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Card),
                                 color = MaterialTheme.colorScheme.background,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.fillMaxWidth()
@@ -2762,7 +3638,8 @@ private fun ManualCutQuestionModal(
                     ) {
                         TextButton(
                             onClick = { onEditManually(draftFallback) },
-                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)
+                            contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control)
                         ) {
                             Text(
                                 text = "✏️ 改为手动微调重问",
@@ -2776,11 +3653,11 @@ private fun ManualCutQuestionModal(
 
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                         if (dialogState.phase == ManualCutPhase.ERROR) {
-                            OutlinedButton(onClick = onRetry, shape = RoundedCornerShape(10.dp)) {
+                            OutlinedButton(onClick = onRetry, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Text("重试")
                             }
                         }
-                        TextButton(onClick = onDismiss) {
+                        TextButton(onClick = onDismiss, shape = RoundedCornerShape(KeJiRadius.Control)) {
                             Text("取消")
                         }
                     }

@@ -1,5 +1,9 @@
 package com.kejipad.app.ai
 
+import kotlinx.coroutines.ensureActive
+import com.kejipad.app.model.isAutomatic
+import com.kejipad.app.model.splitAffairs
+
 import com.kejipad.app.ai.AiHttpSupport.formatSec
 import com.kejipad.app.ai.AiHttpSupport.isDeepRelayEndpoint
 import com.kejipad.app.ai.AiHttpSupport.optNonNullString
@@ -22,9 +26,11 @@ import okhttp3.Request
 import okhttp3.RequestBody.Companion.toRequestBody
 import org.json.JSONArray
 import org.json.JSONObject
+import java.io.File
 import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
+import kotlin.math.abs
 
 /**
  * 随堂问答流式请求、课后总结、课表解析及「截断识问」大模型客户端。
@@ -53,13 +59,7 @@ internal object ClassroomAskClient {
     ).second
 
     fun formatAnchorsBlock(bookmarks: List<BookmarkAnchor>): String {
-        val manualAnchors = bookmarks.filter { it.label.contains("手动") }
-        val rollCallNoise = listOf("来了吗", "没来吗", "签了", "没签", "签到", "814", "812", "叫什么名字", "下课了吗")
-        val autoAnchors = bookmarks
-            .filterNot { it.label.contains("手动") }
-            .filterNot { b -> rollCallNoise.any { k -> b.label.contains(k) } }
-            .take(15 - manualAnchors.size.coerceAtMost(10))
-        val selectedBookmarks = (manualAnchors + autoAnchors).sortedBy { it.timeSec }.take(15)
+        val selectedBookmarks = bookmarks.filterNot { it.isAutomatic() }.sortedBy { it.timeSec }.take(15)
         return if (selectedBookmarks.isEmpty()) {
             "无特别标记锚点"
         } else {
@@ -69,35 +69,91 @@ internal object ClassroomAskClient {
         }
     }
 
+    suspend fun ensureSlideAttachmentsAnalyzed(
+        attachments: List<SlideAttachment>,
+        courseName: String,
+        keywords: String,
+        transcriptSegments: List<TranscriptSegment>,
+        referenceDayMillis: Long?,
+        settings: AppSettings
+    ): List<SlideAttachment> {
+        if (attachments.isEmpty()) return attachments
+        if (settings.deepseekApiKey.isBlank() && settings.visionApiKey.isBlank()) return attachments
+        var changed = false
+        val enriched = attachments.map { att ->
+            if (att.visionAnalysis.isNotBlank()) return@map att
+            val imgFile = att.imagePath.trim().takeIf { it.isNotBlank() }?.let(::File)
+                ?.takeIf { it.exists() && it.length() > 0L } ?: return@map att
+            val nearby = transcriptSegments
+                .filter { abs(it.timeSec - att.timeSec) <= 60 }
+                .sortedBy { it.timeSec }
+                .joinToString("\n") { "[${formatSec(it.timeSec)}] ${it.text.trim()}" }
+            val vr = SlideVisionClient.analyzeSlideImageWithVision(
+                imageFile = imgFile,
+                courseName = courseName,
+                keywords = keywords,
+                surroundingTranscript = nearby,
+                referenceDayMillis = referenceDayMillis,
+                needWatermarkTime = att.wallTakenMillis <= 0L,
+                settings = settings
+            ).getOrNull() ?: return@map att
+            changed = true
+            val isGenericCaption = att.caption.isBlank() ||
+                att.caption.startsWith("课堂课件图") ||
+                att.caption.startsWith("课堂提问图") ||
+                att.caption.startsWith("课件/板书")
+            att.copy(
+                caption = if (isGenericCaption && vr.captionSuggestion.isNotBlank()) vr.captionSuggestion else att.caption,
+                visionAnalysis = vr.markdown,
+                wallTakenMillis = if (att.wallTakenMillis <= 0L && vr.watermarkWallMillis != null) vr.watermarkWallMillis else att.wallTakenMillis,
+                timeSourceTag = if (att.wallTakenMillis <= 0L && vr.watermarkWallMillis != null) "相机水印" else att.timeSourceTag
+            )
+        }
+        return if (changed) enriched else attachments
+    }
+
     fun formatSlidesOcrBlock(attachments: List<SlideAttachment>, maxChars: Int = 18_000): String {
-        val valid = attachments.filter { it.visionAnalysis.isNotBlank() }
+        val valid = attachments.filter { it.visionAnalysis.isNotBlank() || it.imagePath.isNotBlank() }
         if (valid.isEmpty()) return ""
         val sb = StringBuilder()
         valid.forEachIndexed { idx, att ->
             if (sb.length >= maxChars) return@forEachIndexed
             val title = att.caption.ifBlank { "课件板书 ${idx + 1}" }
-            val body = att.visionAnalysis.trim().take(2800)
-            sb.append("[${formatSec(att.timeSec)}] $title\n$body\n\n")
+            val sourceTag = att.timeSourceTag.ifBlank { "课堂图片" }
+            val body = att.visionAnalysis.trim()
+                .ifBlank { "（暂未生成视觉文本缓存，请结合相邻 [${formatSec(att.timeSec)}] 讲解内容判断图片落点）" }
+                .take(2800)
+            sb.append("[${formatSec(att.timeSec)}] $title（图片ID:${att.id} · 来源:$sourceTag）\n$body\n\n")
         }
         return sb.toString().trim().take(maxChars)
     }
 
-    private fun executeSingleTurnSummaryCall(
+    internal fun buildSummaryRequestPayload(
+        model: String,
         sysPrompt: String,
         userContent: String,
-        settings: AppSettings,
-        temperature: Double = 0.25
-    ): String {
-        val apiKey = settings.deepseekApiKey.trim()
-        if (apiKey.isBlank()) {
-            error("请先在设置页填写总结大模型 API Key")
-        }
-        val model = settings.deepseekModel.trim().ifBlank { "deepseek-flash" }
-        val payload = JSONObject().apply {
-            put("model", model)
+        baseUrl: String,
+        temperature: Double,
+        includeMaxTokens: Boolean = true,
+        includeQwenDisableThinking: Boolean = true
+    ): JSONObject {
+        val cleanModel = model.trim().ifBlank { "deepseek-flash" }
+        val lowerModel = cleanModel.lowercase(Locale.US)
+        val isDashScope = baseUrl.contains("dashscope.aliyuncs.com", ignoreCase = true)
+        val isLegacyQwenNoThinkParam = lowerModel.contains("qwen-long") ||
+            lowerModel.contains("qwen-turbo") ||
+            lowerModel == "qwen-plus" ||
+            lowerModel == "qwen-max"
+        return JSONObject().apply {
+            put("model", cleanModel)
             put("temperature", temperature)
-            if (isDeepRelayEndpoint(settings.deepseekBaseUrl)) {
-                put("reasoning_effort", resolveDeepRelayReasoningEffort(model, enableThinking = false))
+            if (includeMaxTokens) {
+                put("max_tokens", 8192)
+            }
+            if (isDeepRelayEndpoint(baseUrl)) {
+                put("reasoning_effort", resolveDeepRelayReasoningEffort(cleanModel, enableThinking = false))
+            } else if (includeQwenDisableThinking && isDashScope && !isLegacyQwenNoThinkParam) {
+                put("enable_thinking", false)
             }
             put("messages", JSONArray().apply {
                 put(JSONObject().apply {
@@ -110,26 +166,62 @@ internal object ClassroomAskClient {
                 })
             })
         }
-        val url = "${settings.deepseekBaseUrl.trimEnd('/')}/chat/completions"
-        val req = Request.Builder()
-            .url(url)
-            .addHeader("Authorization", "Bearer $apiKey")
-            .addHeader("Content-Type", "application/json")
-            .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
-            .build()
+    }
 
-        return AiHttpSupport.client.newCall(req).execute().use { resp ->
-            val raw = resp.body?.string().orEmpty()
-            if (!resp.isSuccessful) {
-                error("LLM HTTP ${resp.code}: ${raw.take(240)}")
-            }
-            val choices = JSONObject(raw).optJSONArray("choices")
-                ?: error("模型返回格式缺少 choices")
-            val rawText = choices.getJSONObject(0)
-                .getJSONObject("message")
-                .getString("content")
-            AiPromptCatalog.validateSummaryModelOutput(rawText).getOrThrow()
+    private fun executeSingleTurnSummaryCall(
+        sysPrompt: String,
+        userContent: String,
+        settings: AppSettings,
+        temperature: Double = 0.25
+    ): String {
+        val apiKey = settings.deepseekApiKey.trim()
+        if (apiKey.isBlank()) {
+            error("请先在设置页填写总结大模型 API Key")
         }
+        val url = "${settings.deepseekBaseUrl.trimEnd('/')}/chat/completions"
+
+        fun perform(includeMaxTokens: Boolean, includeQwenDisableThinking: Boolean): Pair<Int, String> {
+            val payload = buildSummaryRequestPayload(
+                model = settings.deepseekModel,
+                sysPrompt = sysPrompt,
+                userContent = userContent,
+                baseUrl = settings.deepseekBaseUrl,
+                temperature = temperature,
+                includeMaxTokens = includeMaxTokens,
+                includeQwenDisableThinking = includeQwenDisableThinking
+            )
+            val req = Request.Builder()
+                .url(url)
+                .addHeader("Authorization", "Bearer $apiKey")
+                .addHeader("Content-Type", "application/json")
+                .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
+                .build()
+            return AiHttpSupport.client.newCall(req).execute().use { resp ->
+                resp.code to resp.body?.string().orEmpty()
+            }
+        }
+
+        var (code, raw) = perform(includeMaxTokens = true, includeQwenDisableThinking = true)
+        if (code == 400 || code == 422) {
+            val noThinkFallback = perform(includeMaxTokens = true, includeQwenDisableThinking = false)
+            code = noThinkFallback.first
+            raw = noThinkFallback.second
+        }
+        if (code == 400 || code == 422) {
+            val minimalFallback = perform(includeMaxTokens = false, includeQwenDisableThinking = false)
+            code = minimalFallback.first
+            raw = minimalFallback.second
+        }
+        if (code !in 200..299) {
+            error("LLM HTTP $code: ${raw.take(240)}")
+        }
+        val choices = JSONObject(raw).optJSONArray("choices")
+            ?: error("模型返回格式缺少 choices")
+        check(choices.getJSONObject(0).optString("finish_reason") != "length") { "模型输出不完整" }
+        val rawText = choices.getJSONObject(0)
+            .getJSONObject("message")
+            .getString("content")
+        return AiPromptCatalog.validateSummaryModelOutput(rawText).getOrThrow()
     }
 
     suspend fun summarizeWithDeepSeek(
@@ -138,11 +230,12 @@ internal object ClassroomAskClient {
         transcriptText: String,
         bookmarks: List<BookmarkAnchor>,
         settings: AppSettings,
-        ocrNotesBlock: String = ""
+        ocrNotesBlock: String = "",
+        savedQaBlock: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             if (countEffectiveTranscriptChars(transcriptText) < 12) {
-                return@runCatchingCancellable "> 未检测到有效教学语音内容（有效转写文字过少，已跳过提纲生成）。"
+                error("有效转写过短，已保留原文")
             }
             val anchorsBlock = formatAnchorsBlock(bookmarks)
             val (sysPrompt, userContent) = AiPromptCatalog.buildLectureSummaryPrompts(
@@ -151,7 +244,8 @@ internal object ClassroomAskClient {
                 anchorsBlock = anchorsBlock,
                 transcriptText = transcriptText,
                 settings = settings,
-                ocrNotesBlock = ocrNotesBlock
+                ocrNotesBlock = ocrNotesBlock,
+                savedQaBlock = savedQaBlock
             )
             executeSingleTurnSummaryCall(sysPrompt, userContent, settings, temperature = 0.3)
         }
@@ -163,11 +257,12 @@ internal object ClassroomAskClient {
         transcriptText: String,
         bookmarks: List<BookmarkAnchor>,
         settings: AppSettings,
-        ocrNotesBlock: String = ""
+        ocrNotesBlock: String = "",
+        savedQaBlock: String = ""
     ): Result<String> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             if (countEffectiveTranscriptChars(transcriptText) < 12) {
-                return@runCatchingCancellable "> 未检测到有效教学语音内容（有效转写文字过少，已跳过课堂记录生成）。"
+                error("有效转写过短，已保留原文")
             }
             val anchorsBlock = formatAnchorsBlock(bookmarks)
             val (sysPrompt, userContent) = AiPromptCatalog.buildLectureRecordPrompts(
@@ -176,7 +271,8 @@ internal object ClassroomAskClient {
                 anchorsBlock = anchorsBlock,
                 transcriptText = transcriptText,
                 settings = settings,
-                ocrNotesBlock = ocrNotesBlock
+                ocrNotesBlock = ocrNotesBlock,
+                savedQaBlock = savedQaBlock
             )
             executeSingleTurnSummaryCall(sysPrompt, userContent, settings, temperature = 0.25)
         }
@@ -193,36 +289,45 @@ internal object ClassroomAskClient {
         bookmarks: List<BookmarkAnchor>,
         settings: AppSettings,
         ocrNotesBlock: String = "",
-        onRecordDone: (suspend (Result<String>) -> Unit)? = null
+        savedQaBlock: String = "",
+        onRecordDone: (suspend (Result<String>) -> Unit)? = null,
+        checkpoint: java.io.File? = null,
+        progress: suspend (String) -> Unit = {},
+        onlyRecord: Boolean = false, onlySummary: Boolean = false
     ): DeepSeekAndAsrClient.DualLectureOutput = withContext(Dispatchers.IO) {
         if (countEffectiveTranscriptChars(transcriptText) < 12) {
-            val skipSummary = Result.success("> 未检测到有效教学语音内容（有效转写文字过少，已跳过提纲生成）。")
-            val skipRecord = Result.success("> 未检测到有效教学语音内容（有效转写文字过少，已跳过课堂记录生成）。")
-            return@withContext DeepSeekAndAsrClient.DualLectureOutput(
-                summaryResult = skipSummary,
-                recordResult = skipRecord
-            )
+            val skipped = Result.failure<String>(IllegalArgumentException("有效转写过短，已保留原文"))
+            return@withContext DeepSeekAndAsrClient.DualLectureOutput(skipped, skipped)
         }
-        val anchorsBlock = formatAnchorsBlock(bookmarks)
-        val dual = AiPromptCatalog.buildSharedDualLecturePrompts(
-            courseName = courseName,
-            keywords = keywords,
-            anchorsBlock = anchorsBlock,
-            transcriptText = transcriptText,
-            settings = settings,
-            ocrNotesBlock = ocrNotesBlock
-        )
-        val recordRes = runCatchingCancellable {
-            executeSingleTurnSummaryCall(dual.sharedSystemPrompt, dual.recordUserPrompt, settings, temperature = 0.25)
+        val parts = lectureParts(transcriptText)
+        val cache = checkpoint?.let { LectureParts(it) }
+        val anchors = formatAnchorsBlock(bookmarks)
+        val records = mutableListOf<String>()
+        suspend fun generate(record: Boolean): Result<String> = runCatchingCancellable {
+            val output = mutableListOf<String>()
+            for ((i,part) in parts.withIndex()) {
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                val phase = if (record) "课堂记录" else "课程讲义"
+                progress("生成$phase · 第 ${i+1}/${parts.size} 段")
+                val dual = AiPromptCatalog.buildSharedDualLecturePrompts(
+                    courseName, keywords, anchors, part, settings,
+                    ocrNotesBlock = ocrNotesBlock, savedQaBlock = savedQaBlock)
+                val system = dual.sharedSystemPrompt + if (parts.size == 1) "" else
+                    "\n这是连续课堂的第 ${i+1}/${parts.size} 段。仅整理本段内容，课件与问答仅用于印证相关内容，保留原始时间，不重复全课导言。"
+                val user = if (record) dual.recordUserPrompt else records.getOrNull(i)?.let {
+                    AiPromptCatalog.attachRecordAnchorToSummaryUserPrompt(dual.summaryUserPrompt, splitAffairs(it).first)
+                } ?: dual.summaryUserPrompt
+                fun request() = executeSingleTurnSummaryCall(system,user,settings,if (record) 0.25 else 0.22)
+                val text = cache?.loadOrGenerate(system,user,settings.deepseekModel + settings.deepseekBaseUrl,generate = ::request) ?: request()
+                if (record) records.add(text)
+                output.add(text)
+            }
+            assembleLecture(output)
         }
-        onRecordDone?.invoke(recordRes)
-        val summaryRes = runCatchingCancellable {
-            executeSingleTurnSummaryCall(dual.sharedSystemPrompt, dual.summaryUserPrompt, settings, temperature = 0.3)
-        }
-        DeepSeekAndAsrClient.DualLectureOutput(
-            summaryResult = summaryRes,
-            recordResult = recordRes
-        )
+        val record = if (onlySummary) Result.success("") else generate(true)
+        onRecordDone?.invoke(record)
+        val summary = if (onlyRecord) Result.success("") else if (record.isFailure && parts.size > 1) Result.failure<String>(record.exceptionOrNull()!!) else generate(false)
+        DeepSeekAndAsrClient.DualLectureOutput(summary,record)
     }
 
     suspend fun parseScheduleWithDeepSeek(
@@ -378,7 +483,7 @@ internal object ClassroomAskClient {
         if (localOrConceptCues.any { clean.contains(it, ignoreCase = true) }) {
             return false
         }
-        return clean.length in 2..16
+        return clean.length >= 2
     }
 
     fun formatTranscriptCompactForLlm(
@@ -428,6 +533,8 @@ internal object ClassroomAskClient {
         allowQwenThinkingControl: Boolean = false,
         allowQwenSearchControl: Boolean = false,
         allowQwenSearchOptions: Boolean = allowQwenSearchControl,
+        allowQwenExtendedSearchOptions: Boolean = allowQwenSearchOptions,
+        allowQwenToolUsage: Boolean = allowQwenSearchControl,
         streamResponse: Boolean = true
     ): JSONObject {
         val messages = JSONArray().apply {
@@ -474,27 +581,33 @@ internal object ClassroomAskClient {
                 put("thinking", JSONObject().apply {
                     put("type", if (enableThinking) "enabled" else "disabled")
                 })
-                if (enableWebSearch && allowWebSearchExtension) {
-                    put("tools", JSONArray().apply {
-                        put(JSONObject().apply {
-                            put("type", "deepseek_web_search")
-                            put("name", "deepseek_web_search")
-                        })
-                    })
-                }
             } else if (allowQwenThinkingControl || allowQwenSearchControl) {
                 if (allowQwenThinkingControl) {
                     put("enable_thinking", enableThinking)
                 }
                 if (allowQwenSearchControl && enableWebSearch) {
                     put("enable_search", true)
+                    if (allowQwenToolUsage) {
+                        put("include_tool_usage", true)
+                    }
                     if (allowQwenSearchOptions) {
                         put("search_options", JSONObject().apply {
                             put("enable_source", true)
                             put("forced_search", true)
+                            if (allowQwenExtendedSearchOptions) {
+                                put("enable_citation", true)
+                                put("search_strategy", "turbo")
+                            }
                         })
                     }
                 }
+            }
+            if (!useReasoningEffort && !allowQwenSearchControl && enableWebSearch && allowWebSearchExtension) {
+                put("tools", JSONArray().apply {
+                    put(JSONObject().apply {
+                        put("type", "deepseek_web_search")
+                    })
+                })
             }
             put("messages", messages)
         }
@@ -548,6 +661,8 @@ internal object ClassroomAskClient {
             delta?.optJSONArray("annotations"),
             choice?.optJSONObject("message")?.optJSONArray("annotations"),
             root.optJSONObject("search_info")?.optJSONArray("search_results"),
+            root.optJSONObject("output")?.optJSONObject("search_info")?.optJSONArray("search_results"),
+            delta?.optJSONObject("search_info")?.optJSONArray("search_results"),
             choice?.optJSONObject("search_info")?.optJSONArray("search_results"),
             choice?.optJSONObject("message")?.optJSONObject("search_info")?.optJSONArray("search_results")
         ).forEach { arr ->
@@ -582,7 +697,27 @@ internal object ClassroomAskClient {
             }
         }
 
+        val isSearching = toolEvent?.optNonNullString("type")?.equals("call_started", ignoreCase = true) == true
+        val hasToolEventSignal = toolEvent != null
+        val usageObj = root.optJSONObject("usage")
+            ?: root.optJSONObject("output")?.optJSONObject("usage")
+        val usageWebSearchCount = extractUsageWebSearchCount(usageObj)
+        val deltaToolCalls = delta?.optJSONArray("tool_calls") ?: choice?.optJSONObject("message")?.optJSONArray("tool_calls")
+        val hasWebToolCall = if (deltaToolCalls != null) {
+            (0 until deltaToolCalls.length()).any { idx ->
+                val tc = deltaToolCalls.optJSONObject(idx) ?: return@any false
+                val t = tc.optNonNullString("type").lowercase(Locale.US)
+                val fn = tc.optJSONObject("function")?.optNonNullString("name")?.lowercase(Locale.US).orEmpty()
+                t.contains("search") || t.contains("web") || fn.contains("search") || fn.contains("web")
+            }
+        } else false
+
         val usage = parseUsageFromJson(root)
+        val hasNativeSignal = hasToolEventSignal ||
+            citations.isNotEmpty() ||
+            (serverToolCallsArr != null && serverToolCallsArr.length() > 0) ||
+            usageWebSearchCount > 0 ||
+            hasWebToolCall
         return DeepSeekAndAsrClient.ClassroomSseChunk(
             contentDelta = contentDelta,
             reasoningDelta = reasoningDelta,
@@ -590,31 +725,114 @@ internal object ClassroomAskClient {
             citations = citations,
             serverToolCallsJson = serverToolCallsArr?.toString(),
             usage = usage,
-            isDone = false
+            isDone = false,
+            hasNativeSearchSignal = hasNativeSignal,
+            isSearchingSignal = isSearching,
+            answerModelId = root.responseAnswerModelId()
         )
+    }
+
+    private fun extractNormalizedHost(baseUrl: String): String {
+        val raw = baseUrl.trim()
+        if (raw.isBlank()) return ""
+        return runCatching {
+            val normalized = if (raw.contains("://")) raw else "https://$raw"
+            java.net.URI(normalized).host.orEmpty().lowercase(Locale.US)
+        }.getOrDefault("")
+    }
+
+    internal fun isOfficialDeepSeekEndpoint(baseUrl: String): Boolean {
+        val host = extractNormalizedHost(baseUrl)
+        return host == "deepseek.com" || host.endsWith(".deepseek.com")
+    }
+
+    internal fun extractUsageWebSearchCount(usageObj: JSONObject?): Int {
+        if (usageObj == null) return 0
+        val pluginCount = usageObj.optJSONObject("plugins")
+            ?.optJSONObject("search")
+            ?.optInt("search_count", 0) ?: 0
+        if (pluginCount > 0) return pluginCount
+
+        val directCount = usageObj.optInt("web_search_requests", 0)
+        if (directCount > 0) return directCount
+
+        val xToolsObj = usageObj.optJSONObject("x_tools")
+        if (xToolsObj != null) {
+            var total = 0
+            val keys = xToolsObj.keys()
+            while (keys.hasNext()) {
+                val key = keys.next()
+                if (!key.contains("search", ignoreCase = true)) continue
+                val entry = xToolsObj.optJSONObject(key)
+                if (entry != null) {
+                    val c = maxOf(
+                        entry.optInt("count", 0),
+                        entry.optInt("search_count", 0),
+                        entry.optInt("calls", 0)
+                    )
+                    if (c > 0) total += c
+                } else {
+                    val scalar = xToolsObj.optInt(key, 0)
+                    if (scalar > 0) total += scalar
+                }
+            }
+            if (total > 0) return total
+        }
+
+        val xToolsArr = usageObj.optJSONArray("x_tools")
+        if (xToolsArr != null) {
+            var total = 0
+            for (i in 0 until xToolsArr.length()) {
+                val item = xToolsArr.optJSONObject(i) ?: continue
+                val name = (item.optNonNullString("type") + " " +
+                    item.optNonNullString("name") + " " +
+                    item.optNonNullString("tool")).lowercase(Locale.US)
+                if (!name.contains("search")) continue
+                val c = maxOf(
+                    item.optInt("count", 0),
+                    item.optInt("search_count", 0),
+                    item.optInt("calls", 0)
+                )
+                if (c > 0) total += c
+            }
+            if (total > 0) return total
+        }
+        return 0
+    }
+
+    internal fun isDashScopeEndpoint(baseUrl: String): Boolean {
+        val host = extractNormalizedHost(baseUrl)
+        return host == "dashscope.aliyuncs.com" ||
+            host == "dashscope-intl.aliyuncs.com" ||
+            host == "maas.aliyuncs.com" ||
+            host.endsWith(".dashscope.aliyuncs.com") ||
+            host.endsWith(".dashscope-intl.aliyuncs.com") ||
+            host.endsWith(".maas.aliyuncs.com") ||
+            (host.contains("dashscope") && host.endsWith(".aliyuncs.com"))
     }
 
     fun resolveClassroomWebSearchMode(
         baseUrl: String,
         model: String,
         tavilyApiKey: String,
-        enableWebSearch: Boolean
+        enableWebSearch: Boolean,
+        preferTavilyWhenConfigured: Boolean = false
     ): DeepSeekAndAsrClient.ClassroomWebSearchMode {
         if (!enableWebSearch) return DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE
-        val base = baseUrl.trim()
-        val isOfficialDeepSeek = base.contains("deepseek.com", ignoreCase = true)
-        if (isOfficialDeepSeek) return DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_DEEPSEEK
-        val isDashScopeQwen = base.contains("dashscope", ignoreCase = true) &&
-            model.trim().contains("qwen", ignoreCase = true)
-        if (isDashScopeQwen) return DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_QWEN
-        if (tavilyApiKey.trim().isNotBlank()) return DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY
-        val isDeepRelay = isDeepRelayEndpoint(base)
-        val isDeepSeekModel = model.trim().contains("deepseek", ignoreCase = true)
-        return if (!isDeepRelay && isDeepSeekModel) {
-            DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_DEEPSEEK
-        } else {
-            DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE
+        if (preferTavilyWhenConfigured && tavilyApiKey.trim().isNotBlank()) {
+            return DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY
         }
+        val base = baseUrl.trim()
+        if (isOfficialDeepSeekEndpoint(base)) {
+            return DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_DEEPSEEK
+        }
+        if (isDashScopeEndpoint(base) && model.trim().contains("qwen", ignoreCase = true)) {
+            return DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_QWEN
+        }
+        if (tavilyApiKey.trim().isNotBlank()) {
+            return DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY
+        }
+        return DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE
     }
 
     suspend fun streamClassroomAskWithDeepSeek(
@@ -628,9 +846,16 @@ internal object ClassroomAskClient {
         enableThinking: Boolean = false,
         compactFloatingMode: Boolean = false,
         onStatusUpdate: (String) -> Unit = {},
+        onWebSearchState: (DeepSeekAndAsrClient.ClassroomWebSearchState) -> Unit = {},
+        onResetStream: () -> Unit = {},
         onReasoningDelta: (String) -> Unit = {},
         onContentDelta: (String) -> Unit = {},
-        webSearchQuery: String = ""
+        webSearchQuery: String = "",
+        httpClientFactory: (Boolean) -> okhttp3.OkHttpClient = { thinking -> AiHttpSupport.streamingClient(thinking) },
+        tavilyFetcher: suspend (String, String, Int) -> Result<List<DeepSeekAndAsrClient.TavilySearchHit>> = { q, k, n ->
+            TavilySearchClient.fetchTavilySearchHits(q, k, n)
+        },
+        onAnswerModel: (String) -> Unit = {}
     ): Result<DeepSeekAndAsrClient.ClassroomStreamResult> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             val apiKey = settings.deepseekApiKey.trim()
@@ -648,66 +873,120 @@ internal object ClassroomAskClient {
             var tavilyCitations = emptyList<InClassWebCitation>()
 
             val url = "$base/chat/completions"
-            val isOfficialDeepSeek = base.contains("deepseek.com", ignoreCase = true)
+            val isOfficialDeepSeek = isOfficialDeepSeekEndpoint(base)
             val isDeepRelay = isDeepRelayEndpoint(base)
-            val isDashScopeOrQwen = base.contains("dashscope", ignoreCase = true) ||
-                model.contains("qwen", ignoreCase = true)
+            val isDashScopeOrQwen = isDashScopeEndpoint(base)
             val rawSearchMode = resolveClassroomWebSearchMode(
                 baseUrl = base,
                 model = model,
                 tavilyApiKey = tavilyKey,
-                enableWebSearch = enableWebSearch
+                enableWebSearch = enableWebSearch,
+                preferTavilyWhenConfigured = settings.preferTavilyWhenConfigured
             )
-            val needWebSearchNow = enableWebSearch && (
-                rawSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_QWEN ||
-                    shouldTriggerWebSearch(
-                        question = webSearchQuery.trim().ifBlank { baseUserPrompt },
-                        hasImage = false
-                    )
-                )
-            val webSearchMode = resolveClassroomWebSearchMode(
+            // 统一联网开关语义：所有服务商在允许联网时均走一致的搜索意图判断
+            val needWebSearchNow = enableWebSearch && shouldTriggerWebSearch(
+                question = webSearchQuery.trim().ifBlank { baseUserPrompt },
+                hasImage = false
+            )
+            var webSearchMode = resolveClassroomWebSearchMode(
                 baseUrl = base,
                 model = model,
                 tavilyApiKey = tavilyKey,
-                enableWebSearch = needWebSearchNow
+                enableWebSearch = needWebSearchNow,
+                preferTavilyWhenConfigured = settings.preferTavilyWhenConfigured
             )
 
-            if (enableWebSearch && !needWebSearchNow) {
-                onStatusUpdate("本题无需联网，已直连模型快速作答…")
-            } else if (webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY) {
+            var webSearchNotice: String? = null
+            var tavilyAttempted = false
+            var tavilyFailedReason: String? = null
+
+            if (!enableWebSearch) {
+                onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.DISABLED)
+            }
+
+            suspend fun runTavilyFallback(reasonPrefix: String = ""): Boolean {
+                if (tavilyKey.isBlank() || tavilyAttempted) return false
+                tavilyAttempted = true
                 val rawSearchCandidate = webSearchQuery.trim().ifBlank {
                     if (compactFloatingMode) "" else baseUserPrompt
                 }
                 val searchQuery = TavilySearchClient.buildTavilySearchQuery(rawSearchCandidate, courseName)
-                if (searchQuery.isNotBlank()) {
-                    onStatusUpdate("正在通过 Tavily 联网检索最新资料…")
-                    TavilySearchClient.fetchTavilySearchHits(searchQuery, tavilyKey, maxResults = 5).fold(
-                        onSuccess = { hits ->
-                            if (hits.isNotEmpty()) {
-                                tavilyCitations = hits.map {
-                                    InClassWebCitation(title = it.title.ifBlank { it.url }.take(64), url = it.url)
-                                }
-                                effectiveUserPrompt = TavilySearchClient.appendTavilyContextToUserPrompt(baseUserPrompt, hits)
-                                onStatusUpdate("已获取 ${hits.size} 条 Tavily 网页参考，正在整理作答…")
-                            } else {
-                                onStatusUpdate("Tavily 未检出相关网页，已切换纯模型作答…")
+                if (searchQuery.isBlank()) {
+                    tavilyFailedReason = "未提取到有效联网检索词"
+                    onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED)
+                    return false
+                }
+                onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.SEARCHING)
+                onStatusUpdate("${reasonPrefix}正在通过 Tavily 联网检索最新资料…")
+                var success = false
+                tavilyFetcher(searchQuery, tavilyKey, 5).fold(
+                    onSuccess = { hits ->
+                        if (hits.isNotEmpty()) {
+                            tavilyCitations = hits.map {
+                                InClassWebCitation(title = it.title.ifBlank { it.url }.take(64), url = it.url)
                             }
-                        },
-                        onFailure = { err ->
-                            onStatusUpdate("Tavily 检索暂不可用（${err.message?.take(28).orEmpty()}），已切换纯模型作答…")
+                            effectiveUserPrompt = TavilySearchClient.appendTavilyContextToUserPrompt(baseUserPrompt, hits)
+                            onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY)
+                            onStatusUpdate("已获取 ${hits.size} 条 Tavily 网页参考，正在整理作答…")
+                            success = true
+                        } else {
+                            tavilyFailedReason = "Tavily 未检出相关网页"
+                            webSearchNotice = tavilyFailedReason
+                            onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED)
+                            onStatusUpdate("Tavily 未检出相关网页，按纯模型作答…")
                         }
+                    },
+                    onFailure = { err ->
+                        val msg = err.message?.take(28).orEmpty()
+                        tavilyFailedReason = "Tavily 检索失败（$msg）"
+                        webSearchNotice = tavilyFailedReason
+                        onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED)
+                        onStatusUpdate("Tavily 检索暂不可用（$msg），按纯模型作答…")
+                    }
+                )
+                return success
+            }
+
+            if (enableWebSearch && !needWebSearchNow) {
+                webSearchNotice = "本题无需联网"
+                onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED)
+                onStatusUpdate("本题无需联网，已直连模型快速作答…")
+            } else if (webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY) {
+                val tavilyOk = runTavilyFallback()
+                if (!tavilyOk && !settings.preferTavilyWhenConfigured) {
+                    // 当非原生端点 Tavily 不可用时，保留错误状态，不误报联网成功
+                    webSearchMode = DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE
+                } else if (!tavilyOk && settings.preferTavilyWhenConfigured) {
+                    val nativeFallback = resolveClassroomWebSearchMode(
+                        baseUrl = base,
+                        model = model,
+                        tavilyApiKey = "",
+                        enableWebSearch = true,
+                        preferTavilyWhenConfigured = false
                     )
+                    if (nativeFallback != DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE) {
+                        webSearchMode = nativeFallback
+                        webSearchNotice = null
+                        onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.ALLOWED)
+                        onStatusUpdate("Tavily 暂不可用，已切换模型原生联网…")
+                    } else {
+                        webSearchMode = DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE
+                    }
                 }
             } else if (enableWebSearch && webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE && isDeepRelay) {
+                webSearchNotice = "DeepRelay 无原生联网且未配 Tavily Key"
+                onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED)
                 onStatusUpdate("未配置 Tavily 搜索 Key（DeepRelay 当前未接服务端联网），按纯模型作答…")
             } else if (enableWebSearch && needWebSearchNow && webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE) {
+                webSearchNotice = "当前接口无原生联网且未配 Tavily Key"
+                onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED)
                 onStatusUpdate("当前接口未识别为官方联网端点且未配置 Tavily Key，按纯模型作答…")
             }
 
             val allowNativeDeepSeekSearch = webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_DEEPSEEK
             val allowNativeQwenSearch = webSearchMode == DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_QWEN
             val useExtensionsFirst = isOfficialDeepSeek ||
-                (!isDeepRelay && (allowNativeDeepSeekSearch || (model.contains("deepseek", ignoreCase = true) && enableThinking)))
+                (!isDeepRelay && allowNativeDeepSeekSearch)
 
             suspend fun executeAttempt(
                 allowExt: Boolean,
@@ -717,15 +996,22 @@ internal object ClassroomAskClient {
                 allowQwenThinking: Boolean = isDashScopeOrQwen && !allowReasoningEffort && !allowExt,
                 allowQwenSearch: Boolean = allowNativeQwenSearch && !allowReasoningEffort && !allowExt,
                 allowQwenSearchOptions: Boolean = allowQwenSearch,
+                allowQwenExtendedSearchOptions: Boolean = allowQwenSearchOptions,
+                allowQwenToolUsage: Boolean = allowQwenSearch && includeUsage,
                 forceFreshConnection: Boolean = false,
                 streamMode: Boolean = true
             ): Pair<Int, DeepSeekAndAsrClient.ClassroomStreamResult?> {
+                val usedNativeSearchThisAttempt = allowWebExt || allowQwenSearch
+                if (usedNativeSearchThisAttempt && tavilyCitations.isEmpty()) {
+                    onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.ALLOWED)
+                    onStatusUpdate("已允许原生联网，正在连接模型…")
+                }
                 val payload = buildClassroomChatPayload(
                     model = model,
                     systemPrompt = effectiveSystemPrompt,
                     history = history,
                     currentUserPrompt = effectiveUserPrompt,
-                    enableWebSearch = allowNativeDeepSeekSearch || allowQwenSearch,
+                    enableWebSearch = allowWebExt || allowQwenSearch,
                     enableThinking = enableThinking,
                     allowDeepSeekExtensions = allowExt,
                     allowWebSearchExtension = allowWebExt,
@@ -734,6 +1020,8 @@ internal object ClassroomAskClient {
                     allowQwenThinkingControl = allowQwenThinking,
                     allowQwenSearchControl = allowQwenSearch,
                     allowQwenSearchOptions = allowQwenSearchOptions,
+                    allowQwenExtendedSearchOptions = allowQwenExtendedSearchOptions,
+                    allowQwenToolUsage = allowQwenToolUsage,
                     streamResponse = streamMode
                 )
                 val reqBuilder = Request.Builder()
@@ -750,13 +1038,21 @@ internal object ClassroomAskClient {
                     .post(payload.toString().toRequestBody("application/json; charset=utf-8".toMediaType()))
                     .build()
 
-                val streamClient = AiHttpSupport.streamingClient(enableThinking)
+                val streamClient = httpClientFactory(enableThinking)
                 val call = streamClient.newCall(req)
+                var answerModelId = model
+                onAnswerModel(answerModelId)
+                fun acceptModel(reported: String?) {
+                    if (reported != null && reported != answerModelId) {
+                        answerModelId = reported
+                        onAnswerModel(reported)
+                    }
+                }
                 val reqStartMs = System.nanoTime() / 1_000_000L
                 runCatching {
                     android.util.Log.i(
                         "ClassroomAsk",
-                        "START model=$model stream=$streamMode usage=$includeUsage effort=$allowReasoningEffort fresh=$forceFreshConnection"
+                        "START model=$model webMode=$webSearchMode enableWeb=$enableWebSearch tavilyHits=${tavilyCitations.size} stream=$streamMode usage=$includeUsage"
                     )
                 }
                 val cancelHandle = coroutineContext[Job]?.invokeOnCompletion { cause ->
@@ -782,7 +1078,7 @@ internal object ClassroomAskClient {
                         runCatching { android.util.Log.i("ClassroomAsk", "RESP model=$model code=${r.code} headersMs=$headerMs stream=$streamMode") }
                         if (!r.isSuccessful) {
                             val errBody = r.body?.string().orEmpty()
-                            if ((allowExt || allowReasoningEffort || includeUsage || allowQwenThinking || allowQwenSearch || allowQwenSearchOptions) && (r.code == 400 || r.code == 422)) {
+                            if ((allowExt || allowReasoningEffort || includeUsage || allowQwenThinking || allowQwenSearch || allowQwenSearchOptions || allowQwenToolUsage) && (r.code == 400 || r.code == 422)) {
                                 return r.code to null
                             }
                             error("HTTP ${r.code}: ${errBody.take(220)}")
@@ -793,18 +1089,71 @@ internal object ClassroomAskClient {
                         if (!streamMode || !contentType.contains("event-stream")) {
                             val raw = body.string()
                             val rootObj = JSONObject(raw)
-                            val msgObj = rootObj.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
-                            val reasoning = msgObj.optNonNullString("reasoning_content").trim()
-                            val msg = msgObj.optNonNullString("content").trim()
+                            acceptModel(rootObj.responseAnswerModelId())
+                            val choiceObj = rootObj.optJSONArray("choices")?.optJSONObject(0)
+                            val msgObj = choiceObj?.optJSONObject("message")
+                            val reasoning = msgObj?.optNonNullString("reasoning_content")?.trim().orEmpty()
+                            val msg = msgObj?.optNonNullString("content")?.trim().orEmpty()
                             val usageStats = parseUsageFromJson(rootObj) ?: DeepSeekAndAsrClient.ClassroomUsageStats()
+                            val nonStreamCitations = tavilyCitations.toMutableList()
+                            fun collectNonStream(obj: JSONObject?) {
+                                if (obj == null) return
+                                val cUrl = obj.optNonNullString("url").ifBlank { obj.optNonNullString("link") }.trim()
+                                val cTitle = obj.optNonNullString("title").ifBlank { obj.optNonNullString("name") }.ifBlank { cUrl }.trim()
+                                if (cUrl.startsWith("http", ignoreCase = true) && nonStreamCitations.none { it.url == cUrl }) {
+                                    nonStreamCitations.add(InClassWebCitation(title = cTitle.take(64), url = cUrl))
+                                }
+                                obj.optJSONObject("url_citation")?.let { collectNonStream(it) }
+                            }
+                            listOf(
+                                rootObj.optJSONArray("citations"),
+                                choiceObj?.optJSONArray("annotations"),
+                                msgObj?.optJSONArray("annotations"),
+                                rootObj.optJSONObject("search_info")?.optJSONArray("search_results"),
+                                rootObj.optJSONObject("output")?.optJSONObject("search_info")?.optJSONArray("search_results"),
+                                choiceObj?.optJSONObject("search_info")?.optJSONArray("search_results"),
+                                msgObj?.optJSONObject("search_info")?.optJSONArray("search_results")
+                            ).forEach { arr ->
+                                if (arr != null) {
+                                    for (i in 0 until arr.length()) collectNonStream(arr.optJSONObject(i))
+                                }
+                            }
+                            val nonStreamToolCalls = choiceObj?.optJSONArray("server_tool_calls")
+                                ?: msgObj?.optJSONArray("server_tool_calls")
+                                ?: rootObj.optJSONArray("server_tool_calls")
+                            val nonStreamUsageSearchCount = extractUsageWebSearchCount(
+                                rootObj.optJSONObject("usage") ?: rootObj.optJSONObject("output")?.optJSONObject("usage")
+                            )
+                            val nativeConfirmed = usedNativeSearchThisAttempt && (
+                                (nonStreamCitations.size > tavilyCitations.size) ||
+                                    (nonStreamToolCalls != null && nonStreamToolCalls.length() > 0) ||
+                                    nonStreamUsageSearchCount > 0
+                                )
+                            val finalState = when {
+                                tavilyCitations.isNotEmpty() -> DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY
+                                nativeConfirmed -> DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE
+                                !enableWebSearch -> DeepSeekAndAsrClient.ClassroomWebSearchState.DISABLED
+                                !needWebSearchNow -> DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED
+                                usedNativeSearchThisAttempt -> DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED
+                                tavilyFailedReason != null -> DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED
+                                else -> DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED
+                            }
+                            val finalActive = finalState == DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE ||
+                                finalState == DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY
+                            val finalNotice = if (finalActive) null else (webSearchNotice ?: "原生联网未实际触发")
+                            onWebSearchState(finalState)
                             if (reasoning.isNotEmpty()) onReasoningDelta(reasoning)
                             if (msg.isNotEmpty()) onContentDelta(msg)
                             return r.code to DeepSeekAndAsrClient.ClassroomStreamResult(
                                 fullAnswer = msg,
-                                citations = tavilyCitations,
-                                serverToolCallsJson = null,
+                                citations = nonStreamCitations,
+                                serverToolCallsJson = nonStreamToolCalls?.toString(),
                                 fullReasoning = reasoning,
-                                usage = usageStats
+                                usage = usageStats,
+                                webSearchActive = finalActive,
+                                webSearchState = finalState,
+                                webSearchNotice = finalNotice,
+                                answerModelId = answerModelId
                             )
                         }
 
@@ -835,12 +1184,23 @@ internal object ClassroomAskClient {
                         val allCitations = tavilyCitations.toMutableList()
                         var lastToolCallsJson: String? = null
                         var lastUsage = DeepSeekAndAsrClient.ClassroomUsageStats()
+                        var nativeSearchConfirmed = false
                         val source = body.source()
                         while (!source.exhausted()) {
                             coroutineContext.ensureActive()
                             val line = source.readUtf8Line() ?: break
                             val chunk = parseClassroomSseLine(line) ?: continue
                             if (chunk.isDone) break
+                            acceptModel(chunk.answerModelId)
+                            if (usedNativeSearchThisAttempt && chunk.isSearchingSignal && !nativeSearchConfirmed) {
+                                onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.SEARCHING)
+                            }
+                            if (usedNativeSearchThisAttempt && chunk.hasNativeSearchSignal) {
+                                if (!nativeSearchConfirmed) {
+                                    nativeSearchConfirmed = true
+                                    onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE)
+                                }
+                            }
                             chunk.statusHint?.let { onStatusUpdate(it) }
                             if (chunk.citations.isNotEmpty()) {
                                 chunk.citations.forEach { c ->
@@ -862,12 +1222,35 @@ internal object ClassroomAskClient {
                             flushDeltas(force = false)
                         }
                         flushDeltas(force = true)
+                        val finalState = when {
+                            tavilyCitations.isNotEmpty() -> DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY
+                            nativeSearchConfirmed -> DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE
+                            !enableWebSearch -> DeepSeekAndAsrClient.ClassroomWebSearchState.DISABLED
+                            !needWebSearchNow -> DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED
+                            usedNativeSearchThisAttempt -> DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED
+                            tavilyFailedReason != null -> DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED
+                            else -> DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED
+                        }
+                        val finalActive = finalState == DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE ||
+                            finalState == DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY
+                        val finalNotice = if (finalActive) null else (webSearchNotice ?: if (usedNativeSearchThisAttempt) "原生联网未实际触发" else null)
+                        onWebSearchState(finalState)
+                        runCatching {
+                            android.util.Log.i(
+                                "ClassroomAsk",
+                                "DONE model=$model webMode=$webSearchMode state=$finalState cites=${allCitations.size} webActive=$finalActive"
+                            )
+                        }
                         return r.code to DeepSeekAndAsrClient.ClassroomStreamResult(
                             fullAnswer = fullSb.toString().trim(),
                             citations = allCitations,
                             serverToolCallsJson = lastToolCallsJson,
                             fullReasoning = reasoningSb.toString().trim(),
-                            usage = lastUsage
+                            usage = lastUsage,
+                            webSearchActive = finalActive,
+                            webSearchState = finalState,
+                            webSearchNotice = finalNotice,
+                            answerModelId = answerModelId
                         )
                     }
                 } finally {
@@ -875,10 +1258,56 @@ internal object ClassroomAskClient {
                 }
             }
 
+            /**
+             * 当原生联网返回 HTTP 200 但未实际触发任何搜索事件或有效结果（静默未触发）时，
+             * 按规则启动 Tavily 兜底；若原生搜索已成功，禁止再次调用 Tavily。
+             */
+            suspend fun resolveSilentNativeFailureIfNeeded(
+                res: DeepSeekAndAsrClient.ClassroomStreamResult
+            ): DeepSeekAndAsrClient.ClassroomStreamResult {
+                if (!needWebSearchNow) return res
+                if (res.webSearchActive || res.webSearchState == DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE) {
+                    return res
+                }
+                if (tavilyKey.isBlank()) {
+                    val notice = res.webSearchNotice ?: "原生联网未实际触发（未配置 Tavily 备用 Key）"
+                    return res.copy(
+                        webSearchActive = false,
+                        webSearchState = DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED,
+                        webSearchNotice = notice
+                    )
+                }
+                if (tavilyAttempted) return res
+                val tavilyOk = runTavilyFallback("原生联网未触发，")
+                if (!tavilyOk) {
+                    val notice = tavilyFailedReason ?: "原生联网未触发且 Tavily 不可用"
+                    return res.copy(
+                        webSearchActive = false,
+                        webSearchState = DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED,
+                        webSearchNotice = notice
+                    )
+                }
+                onResetStream()
+                val (_, tavilyRes) = executeAttempt(
+                    allowExt = useExtensionsFirst,
+                    allowWebExt = false,
+                    includeUsage = !isDeepRelay,
+                    allowQwenThinking = isDashScopeOrQwen && !isDeepRelay && enableThinking,
+                    allowQwenSearch = false,
+                    allowQwenSearchOptions = false,
+                    allowQwenExtendedSearchOptions = false
+                )
+                return tavilyRes ?: res.copy(
+                    webSearchActive = false,
+                    webSearchState = DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED,
+                    webSearchNotice = "Tavily 补充检索后请求模型失败"
+                )
+            }
+
             val (_, firstRes) = try {
                 executeAttempt(
                     allowExt = useExtensionsFirst,
-                    allowWebExt = useExtensionsFirst && allowNativeDeepSeekSearch,
+                    allowWebExt = allowNativeDeepSeekSearch,
                     includeUsage = !isDeepRelay
                 )
             } catch (timeout: java.net.SocketTimeoutException) {
@@ -888,31 +1317,56 @@ internal object ClassroomAskClient {
                 )
                 executeAttempt(
                     allowExt = useExtensionsFirst,
-                    allowWebExt = useExtensionsFirst && allowNativeDeepSeekSearch,
+                    allowWebExt = allowNativeDeepSeekSearch,
                     includeUsage = false,
                     forceFreshConnection = true,
                     streamMode = !isDeepRelay
                 )
             }
-            if (firstRes != null) return@runCatchingCancellable firstRes
+            if (firstRes != null) return@runCatchingCancellable resolveSilentNativeFailureIfNeeded(firstRes)
+
+            if (allowNativeDeepSeekSearch && useExtensionsFirst) {
+                // 优先去掉 thinking 扩展，保留 deepseek_web_search 工具
+                val (_, webOnlyRes) = executeAttempt(allowExt = false, allowWebExt = true, includeUsage = true)
+                if (webOnlyRes != null) return@runCatchingCancellable resolveSilentNativeFailureIfNeeded(webOnlyRes)
+            }
 
             if (useExtensionsFirst && enableThinking && allowNativeDeepSeekSearch) {
+                if (runTavilyFallback("当前模型未开启原生联网，")) {
+                    val (_, tavilyThinkRes) = executeAttempt(allowExt = true, allowWebExt = false, includeUsage = true)
+                    if (tavilyThinkRes != null) return@runCatchingCancellable tavilyThinkRes
+                }
                 onStatusUpdate("接口未开启联网搜索工具，已切换「保留深度思考」模式…")
+                webSearchNotice = tavilyFailedReason ?: "当前模型不支持原生联网工具（且未配 Tavily Key）"
+                onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED)
                 val (_, thinkingOnlyRes) = executeAttempt(allowExt = true, allowWebExt = false, includeUsage = true)
                 if (thinkingOnlyRes != null) return@runCatchingCancellable thinkingOnlyRes
             }
 
             if (allowNativeQwenSearch) {
-                // 优先保留联网参数，先去掉可能不被部分千问型号（如 qwen-long/qwen-max）支持的 enable_thinking
+                // 优先去掉可能不被部分千问型号支持的 search_strategy/enable_citation 扩展字段
+                val (_, qwenCoreOptsRes) = executeAttempt(
+                    allowExt = false,
+                    allowWebExt = false,
+                    includeUsage = true,
+                    allowQwenThinking = isDashScopeOrQwen && !isDeepRelay && enableThinking,
+                    allowQwenSearch = true,
+                    allowQwenSearchOptions = true,
+                    allowQwenExtendedSearchOptions = false
+                )
+                if (qwenCoreOptsRes != null) return@runCatchingCancellable resolveSilentNativeFailureIfNeeded(qwenCoreOptsRes)
+
+                // 再去掉可能不被部分千问型号（如 qwen-long/qwen-max）支持的 enable_thinking
                 val (_, qwenSearchNoThinkRes) = executeAttempt(
                     allowExt = false,
                     allowWebExt = false,
                     includeUsage = true,
                     allowQwenThinking = false,
                     allowQwenSearch = true,
-                    allowQwenSearchOptions = true
+                    allowQwenSearchOptions = true,
+                    allowQwenExtendedSearchOptions = false
                 )
-                if (qwenSearchNoThinkRes != null) return@runCatchingCancellable qwenSearchNoThinkRes
+                if (qwenSearchNoThinkRes != null) return@runCatchingCancellable resolveSilentNativeFailureIfNeeded(qwenSearchNoThinkRes)
 
                 // 兼容仅支持 enable_search=true、不支持 search_options（forced_search/enable_source）的千问型号
                 val (_, qwenBasicSearchRes) = executeAttempt(
@@ -921,9 +1375,10 @@ internal object ClassroomAskClient {
                     includeUsage = true,
                     allowQwenThinking = isDashScopeOrQwen && !isDeepRelay && enableThinking,
                     allowQwenSearch = true,
-                    allowQwenSearchOptions = false
+                    allowQwenSearchOptions = false,
+                    allowQwenExtendedSearchOptions = false
                 )
-                if (qwenBasicSearchRes != null) return@runCatchingCancellable qwenBasicSearchRes
+                if (qwenBasicSearchRes != null) return@runCatchingCancellable resolveSilentNativeFailureIfNeeded(qwenBasicSearchRes)
 
                 if (enableThinking) {
                     val (_, qwenBasicSearchNoThinkRes) = executeAttempt(
@@ -934,10 +1389,27 @@ internal object ClassroomAskClient {
                         allowQwenSearch = true,
                         allowQwenSearchOptions = false
                     )
-                    if (qwenBasicSearchNoThinkRes != null) return@runCatchingCancellable qwenBasicSearchNoThinkRes
+                    if (qwenBasicSearchNoThinkRes != null) return@runCatchingCancellable resolveSilentNativeFailureIfNeeded(qwenBasicSearchNoThinkRes)
                 }
 
-                onStatusUpdate("当前千问模型未开启原生联网参数，已切换直答…")
+                // 若个别兼容接口拒绝 include_tool_usage，则降级仅保留 enable_search=true
+                val (_, qwenBasicNoToolUsageRes) = executeAttempt(
+                    allowExt = false,
+                    allowWebExt = false,
+                    includeUsage = true,
+                    allowQwenThinking = false,
+                    allowQwenSearch = true,
+                    allowQwenSearchOptions = false,
+                    allowQwenToolUsage = false
+                )
+                if (qwenBasicNoToolUsageRes != null) return@runCatchingCancellable resolveSilentNativeFailureIfNeeded(qwenBasicNoToolUsageRes)
+
+                runTavilyFallback("千问原生联网不可用，")
+                if (tavilyCitations.isEmpty()) {
+                    webSearchNotice = tavilyFailedReason ?: "当前千问型号不支持原生联网（且未配 Tavily Key）"
+                    onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED)
+                    onStatusUpdate("当前千问模型未开启原生联网参数，已切换直答…")
+                }
                 val (_, qwenNoSearchRes) = executeAttempt(
                     allowExt = false,
                     allowWebExt = false,
@@ -950,6 +1422,13 @@ internal object ClassroomAskClient {
             }
 
             if (useExtensionsFirst) {
+                if (allowNativeDeepSeekSearch) {
+                    runTavilyFallback("当前模型原生联网不可用，")
+                    if (tavilyCitations.isEmpty()) {
+                        webSearchNotice = tavilyFailedReason ?: "当前模型不支持原生联网工具（且未配 Tavily Key）"
+                        onWebSearchState(DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED)
+                    }
+                }
                 onStatusUpdate("当前接口未开启思考/联网扩展参数，已切换标准直答…")
                 val (_, stdRes) = executeAttempt(allowExt = false, allowWebExt = false, includeUsage = true)
                 if (stdRes != null) return@runCatchingCancellable stdRes

@@ -24,7 +24,7 @@
     </queries>
 
     <application
-        android:allowBackup="true"
+        android:allowBackup="false"
         android:usesCleartextTraffic="true"
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
@@ -50,6 +50,7 @@
             android:taskAffinity="com.kejipad.companion.shot"
             android:excludeFromRecents="true"
             android:launchMode="standard"
+            android:configChanges="orientation|screenSize|screenLayout|keyboardHidden"
             android:showWhenLocked="true"
             android:turnScreenOn="true"
             android:theme="@style/Theme.KeJiCompanion.Shot" />

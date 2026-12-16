@@ -96,14 +96,11 @@ class AiPromptCatalogTest {
     }
 
     @Test
-    fun sixBuiltInPresetsHaveDistinctFloatingPromptsAndStableIds() {
-        assertEquals(6, PromptDefaults.BUILT_IN_PRESETS.size)
-        val ids = PromptDefaults.BUILT_IN_PRESETS.map { it.id }
-        assertEquals(listOf("default", "stem_derivation", "lab_procedure", "humanities_essay", "law_case", "exam_cram"), ids)
-        val distinctFloating = PromptDefaults.BUILT_IN_PRESETS.map { it.floatingPrompt }.distinct()
-        assertTrue(distinctFloating.size >= 5)
-        val distinctCompanion = PromptDefaults.BUILT_IN_PRESETS.map { it.companionPrompt }.distinct()
-        assertEquals(6, distinctCompanion.size)
+    fun textbookIsOnlyBuiltInAndIncludesStudyQuestions() {
+        val preset = PromptDefaults.BUILT_IN_PRESETS.single()
+        assertEquals("default", preset.id)
+        assertTrue(preset.studyQuestionPrompt.contains("大学教材课后习题"))
+        assertTrue(preset.recordPrompt.contains("本讲知识架构"))
     }
 
     @Test
@@ -144,7 +141,7 @@ class AiPromptCatalogTest {
         val defaultSettings = AppSettings(
             summaryPrompt = PromptDefaults.DEFAULT_SUMMARY_PROMPT
         )
-        val cramPreset = PromptDefaults.BUILT_IN_PRESETS.first { it.id == "exam_cram" }
+        val cramPreset = PromptDefaults.BUILT_IN_PRESETS.single().copy(summaryPrompt = "考前冲刺偏好")
         val cramSettings = AppSettings(
             activePromptPresetId = cramPreset.id,
             summaryPrompt = cramPreset.summaryPrompt
@@ -165,14 +162,14 @@ class AiPromptCatalogTest {
             settings = cramSettings
         )
 
-        assertTrue(defSys.contains("考前冲刺偏好"))
+        assertTrue(defSys.contains("不设置固定字数上限"))
         assertTrue(defSys.contains("<LECTURE_ANCHORS>"))
         assertTrue(defSys.contains("不是独立事实来源"))
         assertTrue(defSys.contains("未检测到有效教学知识点"))
         assertTrue(defUser.contains("<LECTURE_ANCHORS>"))
         assertTrue(defUser.contains("<CURRENT_LECTURE_TRANSCRIPT>"))
         assertTrue(cramSys.contains("考前冲刺偏好"))
-        val stemPreset = PromptDefaults.BUILT_IN_PRESETS.first { it.id == "stem_derivation" }
+        val stemPreset = PromptDefaults.BUILT_IN_PRESETS.single().copy(summaryPrompt = "推导细节")
         val (stemSys, _) = AiPromptCatalog.buildLectureSummaryPrompts(
             courseName = "生态学",
             keywords = "生态位",
@@ -337,43 +334,18 @@ class AiPromptCatalogTest {
 
     @Test
     fun v1PromptSettingsMigrateSafelyWhilePreservingUserCustomizationsAndIdempotency() {
-        val legacyStem = PromptDefaults.LEGACY_V1_PRESETS.first { it.id == "stem_derivation" }
-        val v1BuiltInSettings = AppSettings(
-            activePromptPresetId = "stem_derivation",
-            summaryPrompt = legacyStem.summaryPrompt,
-            companionPrompt = legacyStem.companionPrompt,
-            floatingPrompt = legacyStem.floatingPrompt,
-            promptCatalogVersion = 1,
-            customPromptPresets = listOf(
-                PromptPreset("cp_1", "我的自定义", "自定义总结", "自定义陪学", "自定义浮窗", builtIn = false)
-            )
-        )
-        val migrated = PromptDefaults.migratePromptSettingsToV2(v1BuiltInSettings)
-        val v2Stem = PromptDefaults.BUILT_IN_PRESETS.first { it.id == "stem_derivation" }
-        assertEquals(2, migrated.promptCatalogVersion)
-        assertEquals(v2Stem.summaryPrompt, migrated.summaryPrompt)
-        assertEquals(v2Stem.companionPrompt, migrated.companionPrompt)
-        assertEquals(v2Stem.floatingPrompt, migrated.floatingPrompt)
-        assertEquals(1, migrated.customPromptPresets.size)
-        assertEquals("自定义总结", migrated.customPromptPresets[0].summaryPrompt)
-
-        // 用户修改过其中两项时，绝不能被新默认覆盖
-        val userEdited = AppSettings(
-            activePromptPresetId = "default",
-            summaryPrompt = "我手写的专用总结模板",
-            companionPrompt = "我手写的陪学模板",
-            floatingPrompt = PromptDefaults.LEGACY_V1_DEFAULT_FLOATING_PROMPT,
-            promptCatalogVersion = 1
-        )
-        val migratedPartial = PromptDefaults.migratePromptSettingsToV2(userEdited)
-        assertEquals("我手写的专用总结模板", migratedPartial.summaryPrompt)
-        assertEquals("我手写的陪学模板", migratedPartial.companionPrompt)
-        assertEquals(PromptDefaults.DEFAULT_FLOATING_PROMPT, migratedPartial.floatingPrompt)
-        assertEquals(2, migratedPartial.promptCatalogVersion)
-
-        // 幂等性：重复迁移不再改动已处于 v2 的配置
-        val secondPass = PromptDefaults.migratePromptSettingsToV2(migratedPartial.copy(floatingPrompt = "后续修改"))
-        assertEquals("后续修改", secondPass.floatingPrompt)
+        val saved = PromptDefaults.BUILT_IN_PRESETS.single().copy(id = "mine", builtIn = false, studyQuestionPrompt = "自定义命题")
+        for (version in 1..3) {
+            val old = AppSettings(promptCatalogVersion = version, summaryPrompt = "手写总结",
+                activePromptPresetId = "exam_cram", customPromptPresets = listOf(saved))
+            val migrated = PromptDefaults.migratePromptSettings(old)
+            assertEquals("default", migrated.activePromptPresetId)
+            assertEquals(PromptDefaults.DEFAULT_SUMMARY_PROMPT, migrated.summaryPrompt)
+            assertEquals(saved, migrated.customPromptPresets.first())
+            assertEquals("手写总结", migrated.customPromptPresets.last().summaryPrompt)
+            val changed = migrated.copy(floatingPrompt = "后续修改")
+            assertEquals(changed, PromptDefaults.migratePromptSettings(changed))
+        }
     }
 
     // ==================== 双文档前缀共享 + 闲聊过滤 + 联合学习 + 划词引用 ====================
@@ -437,5 +409,134 @@ class AiPromptCatalogTest {
         assertTrue(jointCtx.contains("<COURSE_JOINT_STUDY_NOTES>"))
         assertTrue(jointCtx.indexOf("第一讲") < jointCtx.indexOf("第二讲"))
         assertTrue(jointCtx.contains("四叉树提纲"))
+    }
+
+    @Test
+    fun slideOcrBlockAndDualPromptsEnforceRecordTimelineImagesAndLowWeightSummaryReference() {
+        val slides = listOf(
+            com.kejipad.app.model.SlideAttachment(
+                id = "att_test1",
+                timeSec = 125,
+                imagePath = "/tmp/slide1.jpg",
+                caption = "土壤剖面图",
+                timeSourceTag = "拍照",
+                visionAnalysis = "标注了耕作层与犁底层厚度"
+            ),
+            com.kejipad.app.model.SlideAttachment(
+                id = "att_no_ocr",
+                timeSec = 310,
+                imagePath = "/tmp/slide2.jpg",
+                caption = "板书例题",
+                timeSourceTag = "相册",
+                visionAnalysis = ""
+            )
+        )
+        val block = com.kejipad.app.ai.ClassroomAskClient.formatSlidesOcrBlock(slides)
+        assertTrue(block.contains("图片ID:att_test1"))
+        assertTrue(block.contains("图片ID:att_no_ocr"))
+        assertTrue(block.contains("耕作层与犁底层厚度"))
+        assertTrue(block.contains("暂未生成视觉文本缓存"))
+
+        val dual = AiPromptCatalog.buildSharedDualLecturePrompts(
+            courseName = "土壤学",
+            keywords = "犁底层",
+            anchorsBlock = "无",
+            transcriptText = "[02:05] 下面看这个土壤剖面图。",
+            settings = AppSettings(),
+            ocrNotesBlock = block
+        )
+        assertTrue(dual.sharedSystemPrompt.contains("图片缓存内容"))
+        assertTrue(dual.recordUserPrompt.contains("slide://图片ID"))
+        assertTrue(dual.recordUserPrompt.contains("权重与分配的笔墨"))
+        assertTrue(dual.summaryUserPrompt.contains("低权重辅助参考资料"))
+        assertTrue(dual.summaryUserPrompt.contains("严禁在背诵提纲正文插入"))
+    }
+
+    @Test
+    fun buildConciseNoteTitleReplacesGenericAndMergedSuffixesWithTopicPhrase() {
+        val mergedTitle = AiPromptCatalog.buildConciseNoteTitle(
+            week = 15,
+            courseName = "区域分析与规划",
+            summaryMarkdown = "# 一、城镇化空间格局\n\n**核心结论：** 极化与扩散并存。",
+            existingTitle = "第 15 周 · 区域分析与规划 课堂笔记（含2段合并）"
+        )
+        assertEquals("第 15 周 · 区域分析与规划「城镇化空间格局」", mergedTitle)
+
+        // 用户手动改过且非默认模板的标题不被覆盖
+        val customTitle = AiPromptCatalog.buildConciseNoteTitle(
+            week = 15,
+            courseName = "区域分析与规划",
+            summaryMarkdown = "# 一、城镇化空间格局",
+            existingTitle = "期末重点精讲专题"
+        )
+        assertEquals("期末重点精讲专题", customTitle)
+    }
+
+    @Test
+    fun attachRecordAnchorAndSummaryPayloadPreserveCacheAndCompatibility() {
+        val baseUser = "请执行子任务 `LECTURE_SUMMARY`：提炼本节课的【背诵提纲】。"
+        val validRecord = "## 一、区域竞争力\n- **[03:10-12:00] 指标体系**：对比区域经济实力。"
+        val anchored = AiPromptCatalog.attachRecordAnchorToSummaryUserPrompt(baseUser, validRecord)
+        assertTrue(anchored.contains("<CURRENT_LECTURE_RECORD>"))
+        assertTrue(anchored.contains("区域竞争力"))
+
+        val skippedNoise = AiPromptCatalog.attachRecordAnchorToSummaryUserPrompt(
+            baseUser,
+            "> 未检测到有效教学知识点（仅试音）"
+        )
+        assertEquals(baseUser, skippedNoise)
+
+        val qwen4Payload = com.kejipad.app.ai.ClassroomAskClient.buildSummaryRequestPayload(
+            model = "qwen4-max",
+            sysPrompt = "sys",
+            userContent = "usr",
+            baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            temperature = 0.22
+        )
+        assertEquals(8192, qwen4Payload.getInt("max_tokens"))
+        assertFalse(qwen4Payload.getBoolean("enable_thinking"))
+
+        val qwenLongPayload = com.kejipad.app.ai.ClassroomAskClient.buildSummaryRequestPayload(
+            model = "qwen-long",
+            sysPrompt = "sys",
+            userContent = "usr",
+            baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            temperature = 0.25
+        )
+        assertEquals(8192, qwenLongPayload.getInt("max_tokens"))
+        assertFalse(qwenLongPayload.has("enable_thinking"))
+
+        val deepRelayPayload = com.kejipad.app.ai.ClassroomAskClient.buildSummaryRequestPayload(
+            model = "deeprelay/deepseek-v4.1-flash",
+            sysPrompt = "sys",
+            userContent = "usr",
+            baseUrl = "https://api.deeprelay.ai/v1",
+            temperature = 0.25
+        )
+        assertEquals("none", deepRelayPayload.getString("reasoning_effort"))
+
+
+        val defaultDual = AiPromptCatalog.buildSharedDualLecturePrompts(
+            courseName = "土地资源学",
+            keywords = "地类认定",
+            anchorsBlock = "无",
+            transcriptText = "[00:10] 地类认定规则。",
+            settings = AppSettings()
+        )
+        assertTrue(defaultDual.sharedSystemPrompt.contains("严禁当成“催交闲聊/课堂杂务”删掉"))
+        assertTrue(defaultDual.recordUserPrompt.contains("分模块详细精讲"))
+        assertFalse(defaultDual.recordUserPrompt.contains("高密课堂记录偏好"))
+        assertFalse(defaultDual.summaryUserPrompt.contains("高密双文档偏好"))
+
+        assertTrue(defaultDual.summaryUserPrompt.contains("不设置固定字数上限"))
+
+        val (singleRecSys, _) = AiPromptCatalog.buildLectureRecordPrompts(
+            courseName = "土地资源学",
+            keywords = "地类认定",
+            anchorsBlock = "无",
+            transcriptText = "[00:10] 下周交3000字调研报告。",
+            settings = AppSettings(recordPrompt = "自定义记录规则：务必单独列出实验数据命名格式")
+        )
+        assertTrue(singleRecSys.contains("自定义记录规则：务必单独列出实验数据命名格式"))
     }
 }

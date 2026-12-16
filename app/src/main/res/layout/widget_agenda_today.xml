@@ -1,0 +1,87 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:gravity="center_vertical"
+    android:orientation="vertical"
+    android:paddingHorizontal="15dp"
+    android:paddingVertical="8dp"
+    android:background="@drawable/widget_bg">
+    <TextView android:id="@+id/agenda_label"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+        android:importantForAccessibility="no"
+        android:text="@string/widget_today_label" android:textColor="@color/widget_muted"
+        android:fontFamily="sans-serif-medium" android:textSize="12sp"/>
+    <LinearLayout android:id="@+id/agenda_row_one"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="5dp" android:gravity="center_vertical" android:visibility="gone">
+        <TextView android:id="@+id/agenda_time_one"
+            android:layout_width="wrap_content" android:minWidth="43dp" android:layout_height="wrap_content"
+            android:maxLines="1" android:includeFontPadding="false"
+            android:importantForAccessibility="no"
+            android:textColor="@color/widget_accent" android:fontFamily="sans-serif-medium"
+            android:fontFeatureSettings="tnum" android:textSize="14sp"/>
+        <TextView android:id="@+id/agenda_title_one"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:layout_marginStart="9dp" android:maxLines="1" android:ellipsize="end"
+            android:includeFontPadding="false" android:importantForAccessibility="no"
+            android:textColor="@color/widget_ink" android:textSize="15sp"/>
+        <TextView android:id="@+id/agenda_position_one"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginStart="6dp" android:maxLines="1" android:includeFontPadding="false"
+            android:importantForAccessibility="no"
+            android:textColor="@color/widget_accent" android:textSize="11sp"/>
+    </LinearLayout>
+    <LinearLayout android:id="@+id/agenda_row_two"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="5dp" android:gravity="center_vertical" android:visibility="gone">
+        <TextView android:id="@+id/agenda_time_two"
+            android:layout_width="wrap_content" android:minWidth="43dp" android:layout_height="wrap_content"
+            android:maxLines="1" android:includeFontPadding="false"
+            android:importantForAccessibility="no"
+            android:textColor="@color/widget_muted" android:fontFamily="sans-serif-medium"
+            android:fontFeatureSettings="tnum" android:textSize="14sp"/>
+        <TextView android:id="@+id/agenda_title_two"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:layout_marginStart="9dp" android:maxLines="1" android:ellipsize="end"
+            android:includeFontPadding="false" android:importantForAccessibility="no"
+            android:textColor="@color/widget_ink" android:textSize="15sp"/>
+        <TextView android:id="@+id/agenda_position_two"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginStart="6dp" android:maxLines="1" android:includeFontPadding="false"
+            android:importantForAccessibility="no"
+            android:textColor="@color/widget_accent" android:textSize="11sp"/>
+    </LinearLayout>
+    <LinearLayout android:id="@+id/agenda_row_three"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="5dp" android:gravity="center_vertical" android:visibility="gone">
+        <TextView android:id="@+id/agenda_time_three"
+            android:layout_width="wrap_content" android:minWidth="43dp" android:layout_height="wrap_content"
+            android:maxLines="1" android:includeFontPadding="false"
+            android:importantForAccessibility="no"
+            android:textColor="@color/widget_muted" android:fontFamily="sans-serif-medium"
+            android:fontFeatureSettings="tnum" android:textSize="14sp"/>
+        <TextView android:id="@+id/agenda_title_three"
+            android:layout_width="0dp" android:layout_weight="1" android:layout_height="wrap_content"
+            android:layout_marginStart="9dp" android:maxLines="1" android:ellipsize="end"
+            android:includeFontPadding="false" android:importantForAccessibility="no"
+            android:textColor="@color/widget_ink" android:textSize="15sp"/>
+        <TextView android:id="@+id/agenda_position_three"
+            android:layout_width="wrap_content" android:layout_height="wrap_content"
+            android:layout_marginStart="6dp" android:maxLines="1" android:includeFontPadding="false"
+            android:importantForAccessibility="no"
+            android:textColor="@color/widget_accent" android:textSize="11sp"/>
+    </LinearLayout>
+    <TextView android:id="@+id/agenda_empty"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="6dp" android:maxLines="1" android:ellipsize="end"
+        android:includeFontPadding="false" android:visibility="gone" android:importantForAccessibility="no"
+        android:textColor="@color/widget_ink" android:fontFamily="sans-serif-medium" android:textSize="18sp"/>
+    <TextView android:id="@+id/agenda_footer"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="4dp" android:maxLines="1" android:ellipsize="end"
+        android:includeFontPadding="false" android:visibility="gone" android:importantForAccessibility="no"
+        android:textColor="@color/widget_muted" android:textSize="12sp"/>
+</LinearLayout>

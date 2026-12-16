@@ -88,8 +88,9 @@ object RemoteCameraCoordinator {
             onIncomingRequest = { session ->
                 vibrateNotice(app)
                 cleanupStaleCaptureCache(app)
-                if (CompanionPrefs.isAutoOpenCamera(app)) {
-                    approveRequest(session.requestId)
+                if (locked(app)) {
+                    postCaptureRequestNotification(app, session)
+                } else if (CompanionPrefs.isAutoOpenCamera(app)) {
                     FloatingCapturePrompt.dismiss(app)
                     if (isMainActivityForeground) {
                         _autoCameraRequests.tryEmit(session.requestId)
@@ -131,6 +132,8 @@ object RemoteCameraCoordinator {
                 }
             }
         )
+        created.phoneLocked = { locked(app) }
+        created.notificationsAvailable = { androidx.core.app.NotificationManagerCompat.from(app).areNotificationsEnabled() }
         store = created
         refreshPrefs(app)
         return created
@@ -164,15 +167,24 @@ object RemoteCameraCoordinator {
         }
     }
 
-    fun approveRequest(requestId: String): RemoteCaptureSession? =
-        store?.approveRequest(requestId)
+    private fun locked(context: Context) =
+        (context.getSystemService(Context.KEYGUARD_SERVICE) as? android.app.KeyguardManager)?.isKeyguardLocked == true
+
+    fun isScreenLocked(context: Context): Boolean = locked(context)
+
+    @Synchronized fun approveRequest(requestId: String): RemoteCaptureSession? {
+        if (appContext?.let { locked(it) } == true) return null
+        val current = store?.currentActiveSession() ?: return null
+        if (current.requestId != requestId || current.state != RemoteCaptureState.PENDING_CONFIRM) return null
+        return store?.approveRequest(requestId)
+    }
 
     fun rejectRequest(requestId: String) {
         store?.rejectRequest(requestId)
     }
 
-    fun submitCapturedPhoto(requestId: String, file: File, takenWallMillis: Long) {
-        store?.completeWithImageFile(requestId, file, takenWallMillis)
+    fun submitCapturedPhoto(requestId: String, file: File, takenWallMillis: Long): Boolean {
+        return store?.completeWithImageFile(requestId, file, takenWallMillis)?.state == RemoteCaptureState.READY
     }
 
     fun failRequest(requestId: String, message: String) {
@@ -284,8 +296,7 @@ object RemoteCameraCoordinator {
             .setCategory(NotificationCompat.CATEGORY_CALL)
             .setAutoCancel(false)
             .setOngoing(true)
-            .setContentIntent(openPi)
-            .setFullScreenIntent(openPi, true)
+            .setContentIntent(if (CompanionPrefs.isAutoOpenCamera(context)) approvePi else openPi)
             .addAction(android.R.drawable.ic_menu_camera, "允许并拍照", approvePi)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "拒绝", rejectPi)
             .build()
@@ -345,7 +356,7 @@ object RemoteCameraCoordinator {
             if (!isMainActivityForeground &&
                 !isShotActivityActive &&
                 active != null &&
-                active.state == RemoteCaptureState.CAPTURING &&
+                active.state == RemoteCaptureState.PENDING_CONFIRM &&
                 Settings.canDrawOverlays(context)
             ) {
                 FloatingCapturePrompt.showDirectCameraChip(context, active)
@@ -465,7 +476,7 @@ class RemoteCameraService : Service() {
         val ipText = snap.localIps.firstOrNull()?.let { "$it:${snap.httpPort}" } ?: "蓝牙通道待命"
         return NotificationCompat.Builder(this, RemoteCameraCoordinator.CHANNEL_SERVICE)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("课记拍照助手运行中 · PIN ${CompanionPrefs.getPin(this)}")
+            .setContentTitle("课记随拍运行中 · PIN ${CompanionPrefs.getPin(this)}")
             .setContentText("待命地址：$ipText（需允许后才拍照）")
             .setOngoing(true)
             .setContentIntent(pi)

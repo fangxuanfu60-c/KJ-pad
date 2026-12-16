@@ -1,5 +1,8 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.KeJiRadius
 import android.Manifest
 import android.net.Uri
 import android.os.Build
@@ -27,7 +30,6 @@ import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.Icon
@@ -60,7 +62,6 @@ import com.kejipad.app.remotecam.RemoteCameraClient
 import com.kejipad.app.remotecam.RemoteCapturePhase
 import com.kejipad.app.remotecam.RemoteCaptureProgress
 import com.kejipad.app.remotecam.RemoteCaptureSuccess
-import com.kejipad.app.ui.theme.SuccessGreen
 import com.kejipad.remotecam.protocol.DiscoveredRemoteCamera
 import com.kejipad.remotecam.protocol.RemoteCameraProtocol
 import kotlinx.coroutines.CancellationException
@@ -141,7 +142,7 @@ fun RemoteCameraConfigPanel(
 
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(16.dp),
+        shape = RoundedCornerShape(KeJiRadius.Container),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
@@ -149,66 +150,24 @@ fun RemoteCameraConfigPanel(
             modifier = Modifier.fillMaxWidth().padding(16.dp),
             verticalArrangement = Arrangement.spacedBy(14.dp)
         ) {
-            // Header
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    Icon(Icons.Default.PhoneAndroid, contentDescription = null, tint = MaterialTheme.colorScheme.primary)
-                    Column {
-                        Text("手机联动拍照", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
-                        Text(
-                            "点一下选择连接方式，填好手机上的 4 位数字码即可",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    }
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
+                Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                    Text("课记随拍", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
+                    Text(if (mode == "wifi") "连接同一网络，传输原图" else "在系统蓝牙中配对后直接连接",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                OutlinedButton(
-                    onClick = { refreshDiscovery(mode) },
-                    enabled = !scanning,
-                    shape = RoundedCornerShape(999.dp)
-                ) {
-                    if (scanning) {
-                        CircularProgressIndicator(modifier = Modifier.size(14.dp), strokeWidth = 2.dp)
-                    } else {
-                        Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(15.dp))
-                    }
-                    Spacer(Modifier.size(4.dp))
-                    Text(if (scanning) "刷新中" else "刷新设备", style = MaterialTheme.typography.labelSmall)
+                androidx.compose.material3.TextButton(onClick = { refreshDiscovery(mode) }, enabled = !scanning) {
+                    Text(if (scanning) "正在查找…" else "查找设备")
                 }
             }
-
-            // Step 1: Direct Mode Selector (Zero fallback wait)
-            Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                Text("1. 选择连接方式", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
-                Row(horizontalArrangement = Arrangement.spacedBy(10.dp), modifier = Modifier.fillMaxWidth()) {
-                    ModeChoiceCard(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.Wifi,
-                        title = "热点 / Wi-Fi",
-                        subtitle = "0.5 秒原图，不压画质",
-                        selected = mode == "wifi",
-                        accent = MaterialTheme.colorScheme.primary,
-                        onClick = { mode = "wifi" }
-                    )
-                    ModeChoiceCard(
-                        modifier = Modifier.weight(1f),
-                        icon = Icons.Default.Bluetooth,
-                        title = "蓝牙直连",
-                        subtitle = "教学楼校园网可用 · 免探测直连",
-                        selected = mode == "bluetooth",
-                        accent = SuccessGreen,
-                        onClick = { mode = "bluetooth" }
-                    )
-                }
+            com.kejipad.app.ui.ServicePicker(listOf("热点 / Wi-Fi", "蓝牙直连"), if (mode == "wifi") 0 else 1) {
+                mode = if (it == 0) "wifi" else "bluetooth"
+                statusMessage = null
             }
 
             // Step 2: Select Device + Enter 4-digit PIN (strictly tailored to selected mode)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("2. 选择手机并输入配对码", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)
+                Text("可用设备", style = MaterialTheme.typography.titleSmall)
 
                 if (mode == "wifi") {
                     if (lanFound.isEmpty()) {
@@ -216,7 +175,7 @@ fun RemoteCameraConfigPanel(
                             text = if (scanning) {
                                 "正在查找热点/局域网内的手机…"
                             } else {
-                                "暂未搜到局域网手机（可让平板连手机热点后点「刷新设备」，或展开下方手动填 IP/粘贴配对串）。"
+                                "暂未发现设备。打开手机上的课记随拍，或手动连接。"
                             },
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
@@ -226,7 +185,7 @@ fun RemoteCameraConfigPanel(
                             lanFound.forEach { cam ->
                                 val selected = host.trim() == cam.host && portText.trim() == cam.port.toString()
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control),
                                     color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.background,
                                     border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
                                     modifier = Modifier.clickable {
@@ -247,9 +206,9 @@ fun RemoteCameraConfigPanel(
                         }
                     }
 
-                    TextButton(onClick = { showAdvancedWifi = !showAdvancedWifi }) {
+                    TextButton(onClick = { showAdvancedWifi = !showAdvancedWifi }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                         Text(
-                            text = if (showAdvancedWifi) "收起手动 IP / 配对码粘贴 ▴" else "手动填 IP 或粘贴手机配对串 ▾",
+                            text = if (showAdvancedWifi) "收起手动连接  ▴" else "手动连接  ▾",
                             style = MaterialTheme.typography.labelSmall
                         )
                     }
@@ -266,9 +225,10 @@ fun RemoteCameraConfigPanel(
                                         statusMessage = true to "已识别地址 ${parsed.host}:${parsed.port}"
                                     }
                                 },
-                                label = { Text("粘贴手机端复制的字符串（kejipad-cam://...）") },
+                                label = { Text("粘贴随拍连接信息") },
                                 singleLine = true,
-                                modifier = Modifier.fillMaxWidth()
+                                modifier = Modifier.fillMaxWidth(),
+                                shape = RoundedCornerShape(KeJiRadius.Card)
                             )
                             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                 OutlinedTextField(
@@ -276,14 +236,16 @@ fun RemoteCameraConfigPanel(
                                     onValueChange = { host = it },
                                     label = { Text("手机 IP（默认热点网关可留空）") },
                                     singleLine = true,
-                                    modifier = Modifier.weight(1.5f)
+                                    modifier = Modifier.weight(1.5f),
+                                    shape = RoundedCornerShape(KeJiRadius.Card)
                                 )
                                 OutlinedTextField(
                                     value = portText,
                                     onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
                                     label = { Text("端口") },
                                     singleLine = true,
-                                    modifier = Modifier.weight(0.65f)
+                                    modifier = Modifier.weight(0.65f),
+                                    shape = RoundedCornerShape(KeJiRadius.Card)
                                 )
                             }
                         }
@@ -292,11 +254,11 @@ fun RemoteCameraConfigPanel(
                     if (missingBtPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         OutlinedButton(
                             onClick = { btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT) },
-                            shape = RoundedCornerShape(10.dp)
+                            shape = RoundedCornerShape(KeJiRadius.Control)
                         ) { Text("授权平板蓝牙权限以列出已配对手机") }
                     } else if (btPhones.isEmpty()) {
                         Text(
-                            "暂无已配对蓝牙设备：请先在平板和手机的系统「设置 → 蓝牙」完成一次蓝牙配对，然后点右上角「刷新设备」。",
+                            "未发现已配对手机，请在系统蓝牙中完成配对。",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.onSurfaceVariant
                         )
@@ -305,9 +267,9 @@ fun RemoteCameraConfigPanel(
                             btPhones.forEach { dev ->
                                 val selected = btAddress.equals(dev.address, ignoreCase = true)
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
-                                    color = if (selected) SuccessGreen.copy(alpha = 0.14f) else MaterialTheme.colorScheme.background,
-                                    border = BorderStroke(1.dp, if (selected) SuccessGreen else MaterialTheme.colorScheme.outlineVariant),
+                                    shape = RoundedCornerShape(KeJiRadius.Control),
+                                    color = if (selected) keJiColors.success.copy(alpha = 0.14f) else MaterialTheme.colorScheme.background,
+                                    border = BorderStroke(1.dp, if (selected) keJiColors.success else MaterialTheme.colorScheme.outlineVariant),
                                     modifier = Modifier.clickable {
                                         btAddress = dev.address
                                         btName = dev.name
@@ -318,7 +280,7 @@ fun RemoteCameraConfigPanel(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
                                         style = MaterialTheme.typography.labelMedium,
                                         fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) SuccessGreen else MaterialTheme.colorScheme.onSurface
+                                        color = if (selected) keJiColors.success.onTint(0.14f) else MaterialTheme.colorScheme.onSurface
                                     )
                                 }
                             }
@@ -330,10 +292,12 @@ fun RemoteCameraConfigPanel(
                 OutlinedTextField(
                     value = pin,
                     onValueChange = { pin = it.trim().take(8) },
-                    label = { Text("手机端显示的 4 位配对码（PIN）") },
-                    placeholder = { Text("例如 4829") },
+                    label = { Text("随拍配对码") },
+                    textStyle = MaterialTheme.typography.titleLarge.copy(letterSpacing = androidx.compose.ui.unit.TextUnit.Unspecified),
+                    placeholder = { Text("输入手机显示的 4 至 8 位配对码") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(KeJiRadius.Card)
                 )
             }
 
@@ -342,7 +306,7 @@ fun RemoteCameraConfigPanel(
                 Text(
                     text = msg,
                     style = MaterialTheme.typography.labelMedium,
-                    color = if (ok) SuccessGreen else MaterialTheme.colorScheme.error
+                    color = if (ok) keJiColors.success.onTint(0.08f) else MaterialTheme.colorScheme.error
                 )
             }
 
@@ -353,7 +317,7 @@ fun RemoteCameraConfigPanel(
                         onSaveSettings(updated)
                         Toast.makeText(context, "已保存配置", Toast.LENGTH_SHORT).show()
                     },
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(KeJiRadius.Control)
                 ) { Text("保存") }
 
                 Button(
@@ -374,7 +338,7 @@ fun RemoteCameraConfigPanel(
                         }
                     },
                     enabled = !testing,
-                    shape = RoundedCornerShape(10.dp)
+                    shape = RoundedCornerShape(KeJiRadius.Control)
                 ) {
                     if (testing) {
                         CircularProgressIndicator(modifier = Modifier.size(15.dp), strokeWidth = 2.dp, color = MaterialTheme.colorScheme.onPrimary)
@@ -399,7 +363,7 @@ private fun ModeChoiceCard(
 ) {
     Surface(
         modifier = modifier.clickable(onClick = onClick),
-        shape = RoundedCornerShape(14.dp),
+        shape = RoundedCornerShape(KeJiRadius.Card),
         color = if (selected) accent.copy(alpha = 0.10f) else MaterialTheme.colorScheme.background,
         border = BorderStroke(if (selected) 1.5.dp else 1.dp, if (selected) accent else MaterialTheme.colorScheme.outlineVariant)
     ) {
@@ -494,7 +458,7 @@ fun RemoteCameraCaptureDialog(
             ((settings.remoteCameraMode == "bluetooth" && settings.remoteCameraBtAddress.isNotBlank()) ||
                 (settings.remoteCameraMode != "bluetooth" &&
                     (settings.remoteCameraHost.isNotBlank() || RemoteCameraClient.resolveGatewayIpv4(context) != null)))
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = {
                 captureJob?.cancel()
                 onDismiss()
@@ -516,7 +480,8 @@ fun RemoteCameraCaptureDialog(
             confirmButton = {
                 Button(
                     onClick = { startCapture(settings) },
-                    enabled = editedReady
+                    enabled = editedReady,
+                    shape = RoundedCornerShape(KeJiRadius.Control)
                 ) {
                     Text("直接发起拍照")
                 }
@@ -525,11 +490,11 @@ fun RemoteCameraCaptureDialog(
                 TextButton(onClick = {
                     captureJob?.cancel()
                     onDismiss()
-                }) { Text("取消") }
+                }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
             }
         )
     } else {
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = {
                 captureJob?.cancel()
                 onDismiss()
@@ -571,7 +536,7 @@ fun RemoteCameraCaptureDialog(
             },
             confirmButton = {
                 if (errorMsg != null) {
-                    Button(onClick = { startCapture(settings) }) { Text("重试") }
+                    Button(onClick = { startCapture(settings) }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("重试") }
                 }
             },
             dismissButton = {
@@ -579,13 +544,13 @@ fun RemoteCameraCaptureDialog(
                     TextButton(onClick = {
                         captureJob?.cancel()
                         showPairingEditor = true
-                    }) {
+                    }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                         Text("切换方式 / 配对")
                     }
                     TextButton(onClick = {
                         captureJob?.cancel()
                         onDismiss()
-                    }) {
+                    }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                         Text("取消")
                     }
                 }

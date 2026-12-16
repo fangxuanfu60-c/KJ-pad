@@ -1,5 +1,8 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.KeJiRadius
 import android.annotation.SuppressLint
 import android.app.Activity
 import android.content.Context
@@ -182,12 +185,12 @@ class GeoGebraLabActivity : ComponentActivity() {
                                 )
                                 Surface(
                                     shape = RoundedCornerShape(999.dp),
-                                    color = if (useOffline) Color(0x2216A34A) else MaterialTheme.colorScheme.surfaceVariant
+                                    color = if (useOffline) keJiColors.success.copy(alpha = 0.12f) else MaterialTheme.colorScheme.surfaceVariant
                                 ) {
                                     Text(
                                         text = if (useOffline) "内置离线内核" else "在线内核",
                                         style = MaterialTheme.typography.labelSmall,
-                                        color = if (useOffline) Color(0xFF15803D) else MaterialTheme.colorScheme.onSurfaceVariant,
+                                        color = if (useOffline) keJiColors.success.onTint(0.12f) else MaterialTheme.colorScheme.onSurfaceVariant,
                                         modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
                                     )
                                 }
@@ -197,7 +200,7 @@ class GeoGebraLabActivity : ComponentActivity() {
                                 listOf("graphing" to "2D函数/极坐标", "3d" to "3D空间曲面", "classic" to "经典全能").forEach { (id, lbl) ->
                                     val active = appMode == id
                                     Surface(
-                                        shape = RoundedCornerShape(999.dp),
+                                        shape = RoundedCornerShape(KeJiRadius.Control),
                                         color = if (active) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.surfaceVariant,
                                         modifier = Modifier.clickable {
                                             if (appMode != id) {
@@ -236,7 +239,7 @@ class GeoGebraLabActivity : ComponentActivity() {
                                             }
                                         },
                                         enabled = !downloadingOffline,
-                                        shape = RoundedCornerShape(999.dp)
+                                        shape = RoundedCornerShape(KeJiRadius.Control)
                                     ) {
                                         Icon(Icons.Default.CloudDownload, contentDescription = null, modifier = Modifier.size(14.dp))
                                         Spacer(Modifier.width(4.dp))
@@ -290,9 +293,9 @@ class GeoGebraLabActivity : ComponentActivity() {
                     Box(modifier = Modifier.fillMaxSize()) {
                         if (!engineReady && loadError == null) {
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Card),
                                 color = MaterialTheme.colorScheme.surface.copy(alpha = 0.94f),
-                                tonalElevation = 2.dp,
+                                tonalElevation = 0.dp,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.align(Alignment.Center)
                             ) {
@@ -308,7 +311,7 @@ class GeoGebraLabActivity : ComponentActivity() {
                         }
                         loadError?.let { err ->
                             Surface(
-                                shape = RoundedCornerShape(12.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Card),
                                 color = MaterialTheme.colorScheme.errorContainer,
                                 modifier = Modifier.align(Alignment.Center).padding(20.dp)
                             ) {
@@ -358,7 +361,7 @@ class GeoGebraLabActivity : ComponentActivity() {
                                     "3D马鞍面" to listOf("z = x^2 - y^2")
                                 ).forEach { (lbl, presetCmds) ->
                                     Surface(
-                                        shape = RoundedCornerShape(999.dp),
+                                        shape = RoundedCornerShape(KeJiRadius.Control),
                                         color = MaterialTheme.colorScheme.surfaceVariant,
                                         modifier = Modifier.clickable {
                                             commandDraft = presetCmds.last()
@@ -409,11 +412,12 @@ class GeoGebraLabActivity : ComponentActivity() {
                                     textStyle = MaterialTheme.typography.bodySmall.copy(fontFamily = FontFamily.Monospace),
                                     keyboardOptions = KeyboardOptions(imeAction = ImeAction.Send),
                                     keyboardActions = KeyboardActions(onSend = { submitCommand() }),
-                                    modifier = Modifier.weight(1f)
+                                    modifier = Modifier.weight(1f),
+                                    shape = RoundedCornerShape(KeJiRadius.Card)
                                 )
                                 Button(
                                     onClick = submitCommand,
-                                    shape = RoundedCornerShape(10.dp)
+                                    shape = RoundedCornerShape(KeJiRadius.Control)
                                 ) {
                                     Icon(Icons.Default.PlayArrow, contentDescription = null, modifier = Modifier.size(16.dp))
                                     Spacer(Modifier.width(4.dp))

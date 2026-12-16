@@ -18,6 +18,8 @@ import com.kejipad.app.ui.buildFocusedSegmentQuestionPrompt
 import com.kejipad.app.ui.buildNoteStudyContext
 import com.kejipad.app.ui.resolveSavedStudySessions
 import com.kejipad.app.ui.sanitizeHistoryQuestionForKnowledgeBase
+import okhttp3.MediaType.Companion.toMediaType
+import okhttp3.ResponseBody.Companion.toResponseBody
 import org.junit.Assert.assertEquals
 import org.junit.Assert.assertFalse
 import org.junit.Assert.assertNotNull
@@ -58,6 +60,20 @@ class DeepSeekClassroomStreamTest {
         val tools = payload.getJSONArray("tools")
         assertEquals(1, tools.length())
         assertEquals("deepseek_web_search", tools.getJSONObject(0).getString("type"))
+        assertFalse(tools.getJSONObject(0).has("name"))
+
+        val webOnlyPayload = DeepSeekAndAsrClient.buildClassroomChatPayload(
+            model = "deepseek-flash",
+            systemPrompt = "系统提示",
+            history = emptyList(),
+            currentUserPrompt = "查一下最新标准",
+            enableWebSearch = true,
+            enableThinking = false,
+            allowDeepSeekExtensions = false,
+            allowWebSearchExtension = true
+        )
+        assertFalse(webOnlyPayload.has("thinking"))
+        assertEquals(1, webOnlyPayload.getJSONArray("tools").length())
 
         val msgs = payload.getJSONArray("messages")
         assertEquals(4, msgs.length())
@@ -525,7 +541,7 @@ class DeepSeekClassroomStreamTest {
         )
         assertTrue(renderedFloating.startsWith("当前课程：《土地资源学》"))
         assertTrue(renderedFloating.contains("极简回答，不带占位符测试"))
-        assertTrue(PromptDefaults.BUILT_IN_PRESETS.size >= 4)
+        assertEquals(1, PromptDefaults.BUILT_IN_PRESETS.size)
     }
 
     @Test
@@ -735,6 +751,16 @@ class DeepSeekClassroomStreamTest {
                 enableWebSearch = true
             )
         )
+        assertEquals(
+            DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY,
+            com.kejipad.app.ai.ClassroomAskClient.resolveClassroomWebSearchMode(
+                baseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+                model = "qwen4-max",
+                tavilyApiKey = "tvly-test-key",
+                enableWebSearch = true,
+                preferTavilyWhenConfigured = true
+            )
+        )
         // 3) DeepRelay 等无服务端原生联网的中转站，启用联网且填了 Tavily Key -> 走 Tavily
         assertEquals(
             DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY,
@@ -917,6 +943,12 @@ class DeepSeekClassroomStreamTest {
         assertNotNull(parsedQwen)
         assertEquals(1, parsedQwen!!.citations.size)
         assertEquals("https://help.aliyun.com/qwen", parsedQwen.citations[0].url)
+
+        val qwenOutputSse = """data: {"choices":[{"delta":{"content":"答案"}}],"output":{"search_info":{"search_results":[{"title":"自然资源部标准","url":"https://www.mnr.gov.cn/std"}]}}}"""
+        val parsedOutputQwen = com.kejipad.app.ai.ClassroomAskClient.parseClassroomSseLine(qwenOutputSse)
+        assertNotNull(parsedOutputQwen)
+        assertEquals(1, parsedOutputQwen!!.citations.size)
+        assertEquals("https://www.mnr.gov.cn/std", parsedOutputQwen.citations[0].url)
         val qwenBasicSearchPayload = com.kejipad.app.ai.ClassroomAskClient.buildClassroomChatPayload(
             model = "qwen-long",
             systemPrompt = "sys",
@@ -951,5 +983,333 @@ class DeepSeekClassroomStreamTest {
         assertFalse(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("请总结一下刚才的公式推导", hasImage = false))
         assertTrue(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("2026年自然资源部最新不动产登记政策规定是什么？", hasImage = false))
         assertTrue(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("地籍调查规程", hasImage = false))
+        assertTrue(com.kejipad.app.ai.ClassroomAskClient.shouldTriggerWebSearch("土地利用现状图制图时最小上图面积和比例尺怎么确定", hasImage = false))
+    }
+
+    @Test
+    fun endpointCapabilityDetectionDoesNotMisclassifyThirdPartyEndpointsByModelName() {
+        // 第三方兼容端点即使模型名包含 deepseek 或 qwen，也不能误判为支持官方原生联网
+        assertEquals(
+            DeepSeekAndAsrClient.ClassroomWebSearchMode.TAVILY,
+            com.kejipad.app.ai.ClassroomAskClient.resolveClassroomWebSearchMode(
+                baseUrl = "https://openrouter.ai/api/v1",
+                model = "deepseek/deepseek-chat",
+                tavilyApiKey = "tvly-key",
+                enableWebSearch = true
+            )
+        )
+        assertEquals(
+            DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE,
+            com.kejipad.app.ai.ClassroomAskClient.resolveClassroomWebSearchMode(
+                baseUrl = "https://ark.cn-beijing.volces.com/api/v3",
+                model = "deepseek-v3",
+                tavilyApiKey = "",
+                enableWebSearch = true
+            )
+        )
+        assertEquals(
+            DeepSeekAndAsrClient.ClassroomWebSearchMode.NONE,
+            com.kejipad.app.ai.ClassroomAskClient.resolveClassroomWebSearchMode(
+                baseUrl = "https://api-inference.modelscope.cn/v1",
+                model = "qwen3-max",
+                tavilyApiKey = "",
+                enableWebSearch = true
+            )
+        )
+        assertFalse(AppSettings().preferTavilyWhenConfigured)
+    }
+
+    private fun buildMockSseClient(
+        handler: (index: Int, bodyJson: org.json.JSONObject) -> Pair<Int, String>
+    ): Pair<(Boolean) -> okhttp3.OkHttpClient, MutableList<org.json.JSONObject>> {
+        val capturedPayloads = mutableListOf<org.json.JSONObject>()
+        val client = okhttp3.OkHttpClient.Builder()
+            .addInterceptor { chain ->
+                val req = chain.request()
+                val buf = okio.Buffer()
+                req.body?.writeTo(buf)
+                val bodyJson = org.json.JSONObject(buf.readUtf8())
+                val idx = capturedPayloads.size
+                capturedPayloads.add(bodyJson)
+                val (code, rawBody) = handler(idx, bodyJson)
+                val mediaType = if (code == 200) "text/event-stream; charset=utf-8" else "application/json; charset=utf-8"
+                okhttp3.Response.Builder()
+                    .request(req)
+                    .protocol(okhttp3.Protocol.HTTP_1_1)
+                    .code(code)
+                    .message(if (code == 200) "OK" else "Error")
+                    .header("Content-Type", mediaType)
+                    .body(rawBody.toResponseBody(mediaType.toMediaType()))
+                    .build()
+            }
+            .build()
+        return ({ _: Boolean -> client }) to capturedPayloads
+    }
+
+    @Test
+    fun nativeSearchSuccessNeverCallsTavilyAndTracksRealExecutionStates() = kotlinx.coroutines.runBlocking {
+        var tavilyCalls = 0
+        val states = mutableListOf<DeepSeekAndAsrClient.ClassroomWebSearchState>()
+        val sseOk = listOf(
+            """data: {"choices":[{"delta":{},"server_tool_event":{"type":"call_started"}}]}""",
+            """data: {"choices":[{"delta":{"content":"最新标准是 TD/T 1055-2019。"},"server_tool_event":{"type":"call_completed"}}],"search_info":{"search_results":[{"title":"自然资源部","url":"https://www.mnr.gov.cn/1"}]}}""",
+            "data: [DONE]"
+        ).joinToString("\n") + "\n"
+
+        val (clientFactory, payloads) = buildMockSseClient { _, _ -> 200 to sseOk }
+        val settings = AppSettings(
+            deepseekBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            deepseekApiKey = "sk-test",
+            deepseekModel = "qwen4-max",
+            tavilyApiKey = "tvly-backup-key"
+        )
+        val res = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
+            question = "2026年最新地籍调查标准是什么？",
+            courseName = "土地资源学",
+            keywords = "",
+            lectureContext = "",
+            history = emptyList(),
+            settings = settings,
+            enableWebSearch = true,
+            onWebSearchState = { states.add(it) },
+            httpClientFactory = clientFactory,
+            tavilyFetcher = { _, _, _ ->
+                tavilyCalls++
+                Result.success(emptyList())
+            }
+        ).getOrThrow()
+
+        assertEquals(0, tavilyCalls)
+        assertEquals(1, payloads.size)
+        assertTrue(payloads[0].getBoolean("enable_search"))
+        assertTrue(res.webSearchActive)
+        assertEquals(DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE, res.webSearchState)
+        assertEquals(1, res.citations.size)
+        assertTrue(states.contains(DeepSeekAndAsrClient.ClassroomWebSearchState.ALLOWED))
+        assertTrue(states.contains(DeepSeekAndAsrClient.ClassroomWebSearchState.SEARCHING))
+        assertTrue(states.contains(DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE))
+    }
+
+    @Test
+    fun nativeHttp200WithoutSearchExecutionTriggersTavilyFallbackAndResetsStream() = kotlinx.coroutines.runBlocking {
+        var tavilyCalls = 0
+        var resetCount = 0
+        val modelUpdates = mutableListOf<String>()
+        val sseSilentNoSearch = listOf(
+            """data: {"model":"initial-route","choices":[{"delta":{"content":"我没有联网工具。"}}]}""",
+            "data: [DONE]"
+        ).joinToString("\n") + "\n"
+        val sseAfterTavily = listOf(
+            """data: {"model":"fallback-route","choices":[{"delta":{"content":"依据 Tavily 检索，现行规程为 TD/T 1055-2019。"}}]}""",
+            "data: [DONE]"
+        ).joinToString("\n") + "\n"
+
+        val (clientFactory, payloads) = buildMockSseClient { idx, _ ->
+            if (idx == 0) 200 to sseSilentNoSearch else 200 to sseAfterTavily
+        }
+        val settings = AppSettings(
+            deepseekBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            deepseekApiKey = "sk-test",
+            deepseekModel = "qwen4-max",
+            tavilyApiKey = "tvly-backup-key"
+        )
+        val res = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
+            question = "2026年最新制图标准是什么？",
+            courseName = "土地资源学",
+            keywords = "",
+            lectureContext = "",
+            history = emptyList(),
+            settings = settings,
+            enableWebSearch = true,
+            onResetStream = { resetCount++ },
+            onAnswerModel = { modelUpdates.add(it) },
+            httpClientFactory = clientFactory,
+            tavilyFetcher = { _, _, _ ->
+                tavilyCalls++
+                Result.success(
+                    listOf(
+                        DeepSeekAndAsrClient.TavilySearchHit("自然资源部规程", "https://www.mnr.gov.cn/rule", "TD/T 1055-2019 条文")
+                    )
+                )
+            }
+        ).getOrThrow()
+
+        assertEquals(1, tavilyCalls)
+        assertEquals(1, resetCount)
+        assertEquals(listOf("qwen4-max", "initial-route", "qwen4-max", "fallback-route"), modelUpdates)
+        assertEquals("fallback-route", res.answerModelId)
+        assertEquals(2, payloads.size)
+        assertTrue(payloads[0].getBoolean("enable_search"))
+        assertFalse(payloads[1].has("enable_search"))
+        assertTrue(res.webSearchActive)
+        assertEquals(DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY, res.webSearchState)
+        assertEquals(1, res.citations.size)
+        assertEquals("https://www.mnr.gov.cn/rule", res.citations[0].url)
+        assertTrue(res.fullAnswer.contains("TD/T 1055-2019"))
+    }
+
+    @Test
+    fun nativeRejectedWith400FallsBackToTavilyAndReportsFailureHonestyWhenTavilyFails() = kotlinx.coroutines.runBlocking {
+        // 1) 原生 400 被拒后成功走 Tavily 兜底
+        var tavilyCalls = 0
+        val sseTavilyOk = """data: {"choices":[{"delta":{"content":"Tavily 兜底回答"}}]}""" + "\ndata: [DONE]\n"
+        val (clientFactoryOk, _) = buildMockSseClient { _, body ->
+            if (body.has("tools") || body.has("thinking")) 400 to """{"error":"unsupported"}"""
+            else 200 to sseTavilyOk
+        }
+        val dsSettings = AppSettings(
+            deepseekBaseUrl = "https://api.deepseek.com/v1",
+            deepseekApiKey = "sk-test",
+            deepseekModel = "deepseek-chat",
+            tavilyApiKey = "tvly-backup"
+        )
+        val okRes = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
+            question = "2026年最新土地法条",
+            courseName = "法学",
+            keywords = "",
+            lectureContext = "",
+            history = emptyList(),
+            settings = dsSettings,
+            enableWebSearch = true,
+            httpClientFactory = clientFactoryOk,
+            tavilyFetcher = { _, _, _ ->
+                tavilyCalls++
+                Result.success(listOf(DeepSeekAndAsrClient.TavilySearchHit("法条", "https://www.npc.gov.cn/law", "正文")))
+            }
+        ).getOrThrow()
+        assertEquals(1, tavilyCalls)
+        assertTrue(okRes.webSearchActive)
+        assertEquals(DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY, okRes.webSearchState)
+
+        // 2) DeepRelay 走 Tavily 失败后，绝不谎报联网成功
+        val (clientFactoryFail, _) = buildMockSseClient { _, _ ->
+            200 to """data: {"choices":[{"delta":{"content":"纯模型回答"}}]}""" + "\ndata: [DONE]\n"
+        }
+        val relaySettings = AppSettings(
+            deepseekBaseUrl = "https://api.deeprelay.ai/v1",
+            deepseekApiKey = "sk-relay",
+            deepseekModel = "deeprelay/deepseek-v4.1-flash",
+            tavilyApiKey = "tvly-bad"
+        )
+        val failRes = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
+            question = "2026年最新政策是什么",
+            courseName = "经济学",
+            keywords = "",
+            lectureContext = "",
+            history = emptyList(),
+            settings = relaySettings,
+            enableWebSearch = true,
+            httpClientFactory = clientFactoryFail,
+            tavilyFetcher = { _, _, _ -> Result.failure(RuntimeException("Tavily 额度已耗尽")) }
+        ).getOrThrow()
+        assertFalse(failRes.webSearchActive)
+        assertEquals(DeepSeekAndAsrClient.ClassroomWebSearchState.FAILED, failRes.webSearchState)
+        assertTrue(failRes.citations.isEmpty())
+    }
+
+    @Test
+    fun ordinaryLocalQuestionDoesNotTriggerNativeOrTavilyEvenWhenWebSwitchIsOn() = kotlinx.coroutines.runBlocking {
+        var tavilyCalls = 0
+        val (clientFactory, payloads) = buildMockSseClient { _, _ ->
+            200 to """data: {"choices":[{"delta":{"content":"老师刚才讲了生态位概念。"}}]}""" + "\ndata: [DONE]\n"
+        }
+        val settings = AppSettings(
+            deepseekBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            deepseekApiKey = "sk-test",
+            deepseekModel = "qwen4-max",
+            tavilyApiKey = "tvly-backup"
+        )
+        val res = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
+            question = "刚才老师这段话什么意思？",
+            courseName = "生态学",
+            keywords = "",
+            lectureContext = "",
+            history = emptyList(),
+            settings = settings,
+            enableWebSearch = true,
+            httpClientFactory = clientFactory,
+            tavilyFetcher = { _, _, _ ->
+                tavilyCalls++
+                Result.success(emptyList())
+            }
+        ).getOrThrow()
+
+        assertEquals(0, tavilyCalls)
+        assertEquals(1, payloads.size)
+        assertFalse(payloads[0].has("enable_search"))
+        assertFalse(payloads[0].has("tools"))
+        assertFalse(res.webSearchActive)
+        assertEquals(DeepSeekAndAsrClient.ClassroomWebSearchState.NOT_TRIGGERED, res.webSearchState)
+    }
+
+    @Test
+    fun dashScopeCompatibleModeSendsIncludeToolUsageAndDetectsXToolsSearchCount() = kotlinx.coroutines.runBlocking {
+        // 还原真实百炼 compatible-mode：响应体不返回 search_info，仅当请求传 include_tool_usage=true 时在末包返回 usage.x_tools
+        var tavilyCalls = 0
+        val sseDashScopeXTools = listOf(
+            """data: {"choices":[{"delta":{"content":"根据最新检索，现行规范如下。"}}]}""",
+            """data: {"choices":[],"usage":{"prompt_tokens":1200,"completion_tokens":80,"total_tokens":1280,"x_tools":{"web_search":{"count":1}}}}""",
+            "data: [DONE]"
+        ).joinToString("\n") + "\n"
+
+        val (clientFactory, payloads) = buildMockSseClient { _, _ -> 200 to sseDashScopeXTools }
+        val settings = AppSettings(
+            deepseekBaseUrl = "https://dashscope.aliyuncs.com/compatible-mode/v1",
+            deepseekApiKey = "sk-test",
+            deepseekModel = "qwen4-max",
+            tavilyApiKey = ""
+        )
+        val res = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
+            question = "2026年最新地籍调查规范是什么？",
+            courseName = "土地资源学",
+            keywords = "",
+            lectureContext = "",
+            history = emptyList(),
+            settings = settings,
+            enableWebSearch = true,
+            httpClientFactory = clientFactory,
+            tavilyFetcher = { _, _, _ ->
+                tavilyCalls++
+                Result.success(emptyList())
+            }
+        ).getOrThrow()
+
+        assertEquals(0, tavilyCalls)
+        assertEquals(1, payloads.size)
+        assertTrue(payloads[0].getBoolean("enable_search"))
+        assertTrue(payloads[0].getBoolean("include_tool_usage"))
+        assertTrue(res.webSearchActive)
+        assertEquals(DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE, res.webSearchState)
+        assertEquals(1200, res.usage.promptTokens)
+        assertEquals(80, res.usage.completionTokens)
+
+        // 同时验证 x_tools.search.count 格式、数组格式及 maas 区域域名识别
+        assertEquals(
+            1,
+            com.kejipad.app.ai.ClassroomAskClient.extractUsageWebSearchCount(
+                org.json.JSONObject("""{"x_tools":{"search":{"count":1}}}""")
+            )
+        )
+        assertEquals(
+            2,
+            com.kejipad.app.ai.ClassroomAskClient.extractUsageWebSearchCount(
+                org.json.JSONObject("""{"x_tools":[{"type":"web_search","count":2}]}""")
+            )
+        )
+        assertEquals(
+            0,
+            com.kejipad.app.ai.ClassroomAskClient.extractUsageWebSearchCount(
+                org.json.JSONObject("""{"x_tools":{"web_search":{"count":0}}}""")
+            )
+        )
+        assertEquals(
+            DeepSeekAndAsrClient.ClassroomWebSearchMode.NATIVE_QWEN,
+            com.kejipad.app.ai.ClassroomAskClient.resolveClassroomWebSearchMode(
+                baseUrl = "https://ws123.cn-beijing.maas.aliyuncs.com/compatible-mode/v1",
+                model = "qwen4-max",
+                tavilyApiKey = "tvly-key",
+                enableWebSearch = true
+            )
+        )
     }
 }

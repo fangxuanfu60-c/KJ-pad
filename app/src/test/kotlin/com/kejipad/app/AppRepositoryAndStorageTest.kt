@@ -485,6 +485,7 @@ class AppRepositoryAndStorageTest {
             createdAtText = "2026-11-30 19:20",
             room = "3-B203",
             durationSec = 2400,
+            lectureRecordMarkdown = "首段原文",
             summaryMarkdown = "上半节重点：行政许可法基础。",
             anchors = listOf(BookmarkAnchor(300, "重点一")),
             transcript = listOf(TranscriptSegment(120, "第一段开头"), TranscriptSegment(1800, "第一段尾声")),
@@ -498,6 +499,7 @@ class AppRepositoryAndStorageTest {
             createdAtText = "2026-11-30 20:20",
             room = "3-B203",
             durationSec = 2700,
+            lectureRecordMarkdown = "次段原文",
             summaryMarkdown = "下半节重点：两规合一制度。",
             anchors = listOf(BookmarkAnchor(450, "重点二")),
             transcript = listOf(TranscriptSegment(60, "第二段开头")),
@@ -512,8 +514,11 @@ class AppRepositoryAndStorageTest {
         )
 
         assertEquals("n_merged", merged.id)
+        assertTrue(merged.lectureRecordMarkdown.contains("首段原文"))
+        assertTrue(merged.lectureRecordMarkdown.contains("次段原文"))
         assertEquals(5100, merged.durationSec)
-        assertTrue(merged.title.contains("含2段合并"))
+        assertFalse(merged.title.contains("含2段合并"))
+        assertTrue(merged.metricsText.contains("2 段同课记录合并"))
         assertEquals(2, merged.anchors.size)
         assertEquals(300, merged.anchors[0].timeSec)
         assertEquals(2400 + 450, merged.anchors[1].timeSec)
@@ -732,29 +737,64 @@ class AppRepositoryAndStorageTest {
     fun uiThemeModePersistsAcrossSnapshotReloadAndSanitizesUnknownValues() {
         val dir = Files.createTempDirectory("kejipad_theme_mode_").toFile()
         try {
+            // 旧版 uiThemeMode = "warm" 无损迁移为洁净浅色外壳 + 羊皮暖纸面
             AppRepository.persistDirectorySnapshotForTest(
                 dir,
                 AppSettings(uiThemeMode = "warm"),
                 emptyList()
             )
+            val legacyJsonFile = File(dir, "kejipad_data.json")
+            val legacyRoot = org.json.JSONObject(legacyJsonFile.readText())
+            legacyRoot.optJSONObject("settings")?.remove("readingPaperTone")
+            legacyJsonFile.writeText(legacyRoot.toString())
             AppRepository.resetForTest()
             assertFalse(AppRepository.initializeFromDirectory(dir))
-            assertEquals("warm", AppRepository.settings.value.uiThemeMode)
+            assertEquals("light", AppRepository.settings.value.uiThemeMode)
+            assertEquals("warm", AppRepository.settings.value.readingPaperTone)
 
             AppRepository.persistDirectorySnapshotForTest(
                 dir,
-                AppSettings(uiThemeMode = "dark"),
+                AppSettings(
+                    uiThemeMode = "dark",
+                    uiOledDark = true,
+                    readingPaperTone = "sage",
+                    readingFontScale = 1.10f,
+                    readingFontFamily = "serif",
+                    readingLineHeightMode = "relaxed",
+                    readingPageWidthMode = "wide",
+                    readingHighlightStyle = "marker"
+                ),
                 emptyList()
             )
             AppRepository.resetForTest()
             assertFalse(AppRepository.initializeFromDirectory(dir))
             assertEquals("dark", AppRepository.settings.value.uiThemeMode)
+            assertTrue(AppRepository.settings.value.uiOledDark)
+            assertEquals("sage", AppRepository.settings.value.readingPaperTone)
+            assertEquals(1.10f, AppRepository.settings.value.readingFontScale, 0.001f)
+            assertEquals("serif", AppRepository.settings.value.readingFontFamily)
+            assertEquals("relaxed", AppRepository.settings.value.readingLineHeightMode)
+            assertEquals("wide", AppRepository.settings.value.readingPageWidthMode)
+            assertEquals("marker", AppRepository.settings.value.readingHighlightStyle)
 
             val jsonFile = File(dir, "kejipad_data.json")
-            jsonFile.writeText(jsonFile.readText().replace("\"dark\"", "\"invalid_mode\""))
+            jsonFile.writeText(
+                jsonFile.readText()
+                    .replace("\"dark\"", "\"invalid_mode\"")
+                    .replace("\"sage\"", "\"invalid_paper\"")
+                    .replace("\"serif\"", "\"invalid_font\"")
+                    .replace("\"relaxed\"", "\"invalid_line\"")
+                    .replace("\"wide\"", "\"invalid_width\"")
+                    .replace("\"marker\"", "\"invalid_style\"")
+            )
             AppRepository.resetForTest()
             assertFalse(AppRepository.initializeFromDirectory(dir))
             assertEquals("system", AppRepository.settings.value.uiThemeMode)
+            assertEquals("system", AppRepository.settings.value.readingPaperTone)
+            assertEquals("sans", AppRepository.settings.value.readingFontFamily)
+            assertEquals("balanced", AppRepository.settings.value.readingLineHeightMode)
+            assertEquals("standard", AppRepository.settings.value.readingPageWidthMode)
+            assertEquals("accent", AppRepository.settings.value.readingHighlightStyle)
 
             // 验证自定义 Prompt 场景预设与多角色提示词完整持久化回环
             AppRepository.persistDirectorySnapshotForTest(
@@ -770,7 +810,8 @@ class AppRepositoryAndStorageTest {
                             name = "环境经济学专项",
                             summaryPrompt = "自定义总结{{course}}",
                             companionPrompt = "自定义陪学{{course}}",
-                            floatingPrompt = "自定义浮窗{{course}}"
+                            floatingPrompt = "自定义浮窗{{course}}",
+                            studyQuestionPrompt = "环境案例命题"
                         )
                     )
                 ),
@@ -780,8 +821,32 @@ class AppRepositoryAndStorageTest {
             assertFalse(AppRepository.initializeFromDirectory(dir))
             assertEquals("pp_eco", AppRepository.settings.value.activePromptPresetId)
             assertEquals(1, AppRepository.settings.value.customPromptPresets.size)
+            assertEquals("环境案例命题", AppRepository.settings.value.customPromptPresets.single().studyQuestionPrompt)
             assertEquals("环境经济学专项", AppRepository.settings.value.customPromptPresets.first().name)
             assertEquals("自定义陪学{{course}}", AppRepository.settings.value.companionPrompt)
+
+            // 验证旧配置 v1 中遗留的 preferTavilyWhenConfigured=true 经加载后安全迁回原生联网优先（false）
+            val dataFile = File(dir, "kejipad_data.json")
+            val rawRoot = org.json.JSONObject(dataFile.readText())
+            rawRoot.getJSONObject("settings").apply {
+                remove("webSearchPolicyVersion")
+                put("preferTavilyWhenConfigured", true)
+            }
+            dataFile.writeText(rawRoot.toString())
+            AppRepository.resetForTest()
+            assertFalse(AppRepository.initializeFromDirectory(dir))
+            assertFalse(AppRepository.settings.value.preferTavilyWhenConfigured)
+            assertEquals(2, AppRepository.settings.value.webSearchPolicyVersion)
+
+            // v2 下用户显式主动开启的例外配置应被持久化保留
+            AppRepository.persistDirectorySnapshotForTest(
+                dir,
+                AppRepository.settings.value.copy(preferTavilyWhenConfigured = true, webSearchPolicyVersion = 2),
+                emptyList()
+            )
+            AppRepository.resetForTest()
+            assertFalse(AppRepository.initializeFromDirectory(dir))
+            assertTrue(AppRepository.settings.value.preferTavilyWhenConfigured)
         } finally {
             dir.deleteRecursively()
         }
@@ -824,5 +889,22 @@ class AppRepositoryAndStorageTest {
             sourceLabel = "分享"
         )
         assertEquals("请先开始录音再导入课堂图片", errMsg)
+    }
+
+    @Test
+    fun resolveEffectiveWeekStrictlyFollowsWeekOneMondayOverDriftedCurrentWeek() {
+        // 假设第 1 周周一为 2026-08-31，第 15 周周五为 2026-12-11；即便 currentWeek 曾被翻课表漂移为 16，仍必须回到第 15 周
+        val driftedSem = SemesterData(
+            id = "sem_w15",
+            name = "2026秋",
+            startDate = "2026-08-31",
+            currentWeek = 16
+        )
+        val fridayWeek15 = java.time.LocalDate.of(2026, 12, 11)
+        assertEquals(15, AppRepository.resolveEffectiveWeek(driftedSem, fridayWeek15))
+
+        // 若 startDate 无效，则安全回退到 currentWeek
+        val invalidStartSem = driftedSem.copy(startDate = "invalid-date", currentWeek = 14)
+        assertEquals(14, AppRepository.resolveEffectiveWeek(invalidStartSem, fridayWeek15))
     }
 }

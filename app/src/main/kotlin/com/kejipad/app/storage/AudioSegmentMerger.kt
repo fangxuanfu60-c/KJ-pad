@@ -79,13 +79,14 @@ object AudioSegmentMerger {
         val baseTitle = first.title
             .replace(Regex("""\s*阶段笔记.*$"""), "")
             .replace(Regex("""（含\d+段合并）$"""), "")
+            .replace(Regex("""\s*课堂笔记$"""), "")
             .trim()
-            .ifBlank { "${first.courseName} 课堂笔记" }
+            .ifBlank { first.courseName }
 
         return ClassNote(
             id = newId,
             courseName = first.courseName,
-            title = "$baseTitle（含${orderedNotes.size}段合并）",
+            title = baseTitle,
             createdAtText = first.createdAtText,
             room = first.room.ifBlank { orderedNotes.firstNotNullOfOrNull { it.room.takeIf(String::isNotBlank) }.orEmpty() },
             audioPath = mergedAudioPath,
@@ -94,6 +95,13 @@ object AudioSegmentMerger {
             status = if (mergedSummaryOverride != null) "已合并并重构提纲" else "已合并 ${orderedNotes.size} 段记录",
             metricsText = "由 ${orderedNotes.size} 段同课记录合并 · 总时长 ${formatDurationLabel(totalSec)} · $mergedSizeMb",
             summaryMarkdown = combinedSummary,
+            classAffairsMarkdown = orderedNotes.map { it.classAffairsMarkdown.trim() }.filter { it.isNotBlank() }
+                .distinct().joinToString("\n\n"),
+            scheduleCourseId = first.scheduleCourseId,
+            lessonDate = first.lessonDate,
+            lectureRecordMarkdown = orderedNotes.mapIndexedNotNull { i, part ->
+                part.lectureRecordMarkdown.trim().takeIf { it.isNotEmpty() }?.let { "## 第 ${i+1} 段\n\n$it" }
+            }.joinToString("\n\n"),
             anchors = mergedAnchors.sortedBy { it.timeSec },
             transcript = mergedTranscript.sortedBy { it.timeSec },
             aiQaRecords = mergedQaRecords,

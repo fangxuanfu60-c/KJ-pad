@@ -1,0 +1,9 @@
+<manifest xmlns:android="http://schemas.android.com/apk/res/android" xmlns:tools="http://schemas.android.com/tools">
+ <uses-permission android:name="android.permission.INTERNET" tools:node="remove"/>
+ <uses-permission android:name="android.permission.RECORD_AUDIO" tools:node="remove"/>
+ <uses-permission android:name="android.permission.POST_NOTIFICATIONS" tools:node="remove"/>
+ <uses-permission android:name="android.permission.RECEIVE_BOOT_COMPLETED" tools:node="remove"/>
+ <application android:theme="@style/Theme.KeJiPad" android:label="课记Pad UI 验收" android:allowBackup="false" tools:node="replace">
+   <activity android:name="com.kejipad.app.ui.TutorFixtureActivity" android:exported="true" android:windowSoftInputMode="adjustResize" />
+ </application>
+</manifest>

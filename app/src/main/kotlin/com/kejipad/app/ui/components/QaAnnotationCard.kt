@@ -1,11 +1,18 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.KeJiRadius
 import android.content.ClipData
 import android.content.ClipboardManager
 import android.content.Context
 import android.widget.Toast
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
+import androidx.compose.material3.TextButton
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -13,14 +20,16 @@ import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.ExperimentalLayoutApi
 import androidx.compose.foundation.layout.FlowRow
 import androidx.compose.foundation.layout.IntrinsicSize
-import androidx.compose.foundation.layout.Row
+import androidx.compose.foundation.layout.*
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.height
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
+import androidx.compose.foundation.shape.CutCornerShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.BookmarkAdd
@@ -48,13 +57,12 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.platform.LocalUriHandler
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import com.kejipad.app.model.InClassQaEntry
 import com.kejipad.app.model.RecordedSpan
 import com.kejipad.app.storage.RecordedSpanMapper
-import com.kejipad.app.ui.theme.SuccessGreen
-import com.kejipad.app.ui.theme.WarningAmber
 
 @Composable
 fun QaTogglePill(
@@ -63,7 +71,7 @@ fun QaTogglePill(
     onClick: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(999.dp),
+        shape = RoundedCornerShape(KeJiRadius.Control),
         color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.12f) else MaterialTheme.colorScheme.background,
         border = BorderStroke(
             1.dp,
@@ -90,10 +98,16 @@ fun QaAnnotationCard(
     onDelete: (() -> Unit)? = null,
     onRetry: (() -> Unit)? = null,
     onSaveSingle: (() -> Unit)? = null,
-    onQuoteText: ((String) -> Unit)? = null
+    onQuoteText: ((String) -> Unit)? = null,
+    preferAnswer: Boolean = false,
+    allowedTimestampSeconds: Set<Int>? = null,
+    tutorScopeLabel: String? = null,
+    tutorAvatar: (@Composable () -> Unit)? = null,
+    tutorFooter: (@Composable (showThinking: (() -> Unit)?, openGraph: (() -> Unit)?) -> Unit)? = null
 ) {
     val context = LocalContext.current
     val uriHandler = LocalUriHandler.current
+    var copyMenu by remember(entry.id) { mutableStateOf(false) }
     var showSources by remember(entry.id) { mutableStateOf(false) }
     var showThinking by remember(entry.id) { mutableStateOf(false) }
     var showGgbLab by remember(entry.id) { mutableStateOf(false) }
@@ -104,68 +118,35 @@ fun QaAnnotationCard(
     val showThinkingPanel = entry.reasoningMarkdown.isNotBlank() &&
         ((entry.usedThinking && entry.isStreaming && entry.answerMarkdown.isBlank()) || showThinking)
 
-    Surface(
-        shape = RoundedCornerShape(16.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-    ) {
+    val tutorTurn = preferAnswer && tutorFooter != null
+    Surface(color = androidx.compose.ui.graphics.Color.Transparent) {
         Column(modifier = Modifier.fillMaxWidth()) {
-            // 顶部浅色提问头带：与下方正文形成清晰的“批注卡片”层级，而非聊天气泡
+            BoxWithConstraints(Modifier.fillMaxWidth()) {
             Surface(
-                color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-                modifier = Modifier.fillMaxWidth()
+                shape = if (tutorTurn) RoundedCornerShape(16.dp, 16.dp, 4.dp, 16.dp) else RoundedCornerShape(18.dp,18.dp,4.dp,18.dp),
+                color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = if (tutorTurn) .93f else .68f),
+                modifier = Modifier.align(Alignment.CenterEnd).then(
+                    if (tutorTurn) Modifier.widthIn(max = maxWidth * .78f) else Modifier.fillMaxWidth(.83f)
+                )
             ) {
-                Row(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .padding(horizontal = 14.dp, vertical = 11.dp),
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.Top
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .padding(top = 2.dp)
-                            .width(3.5.dp)
-                            .height(20.dp)
-                            .clip(RoundedCornerShape(999.dp))
-                            .background(if (entry.isQuickTeacherQuestion) WarningAmber else MaterialTheme.colorScheme.primary)
-                    )
-                    Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(5.dp)) {
-                        FlowRow(
-                            horizontalArrangement = Arrangement.spacedBy(6.dp),
-                            verticalArrangement = Arrangement.spacedBy(4.dp)
-                        ) {
-                            QaMetaTag(
-                                text = if (entry.isQuickTeacherQuestion) "点名速答" else "批注检索",
-                                accent = if (entry.isQuickTeacherQuestion) WarningAmber else MaterialTheme.colorScheme.primary,
-                                bold = true
-                            )
-                            Text(
-                                text = RecordedSpanMapper.formatDualTimestamp(entry.timeSec, recordedSpans),
-                                style = MaterialTheme.typography.labelSmall,
-                                fontFamily = FontFamily.Monospace,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(top = 2.dp)
-                            )
-                            if (entry.usedContext) QaMetaTag("已带实录", accent = MaterialTheme.colorScheme.primary)
-                            if (entry.usedWebSearch) QaMetaTag("已联网", accent = MaterialTheme.colorScheme.secondary)
-                            if (entry.usedThinking) QaMetaTag("深度思考", accent = WarningAmber)
-                            if (!entry.isStreaming && entry.promptTokens > 0 && entry.cacheHitTokens > 0) {
-                                val pct = ((entry.cacheHitTokens.toLong() * 100L) / entry.promptTokens).toInt().coerceIn(0, 100)
-                                QaMetaTag(text = "缓存命中 $pct%", accent = SuccessGreen, bold = true)
-                            }
-                        }
+                Row(Modifier.padding(horizontal = if (tutorTurn) 14.dp else 16.dp, vertical = if (tutorTurn) 9.dp else 12.dp),
+                    verticalAlignment = Alignment.CenterVertically) {
+                    Column(Modifier.weight(1f, fill = !tutorTurn), verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                        if (entry.timeSec > 0 && (allowedTimestampSeconds == null ||
+                            entry.timeSec in allowedTimestampSeconds)) Text(RecordedSpanMapper.formatDualTimestamp(entry.timeSec, recordedSpans),
+                            style=MaterialTheme.typography.labelSmall,color=MaterialTheme.colorScheme.primary,
+                            modifier=Modifier.clickable {onTimestampClick(entry.timeSec)})
                         Text(
                             text = entry.question,
-                            style = MaterialTheme.typography.titleSmall,
-                            fontWeight = FontWeight.Bold,
+                            style = MaterialTheme.typography.bodyLarge,
+                            fontWeight = FontWeight.Normal,
                             color = MaterialTheme.colorScheme.onSurface,
                             lineHeight = 21.sp
                         )
                     }
                     if (onSaveSingle != null && !entry.isStreaming && entry.answerMarkdown.isNotBlank() && entry.errorMsg == null) {
                         Surface(
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = MaterialTheme.colorScheme.surface,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier.clickable(onClick = onSaveSingle)
@@ -202,15 +183,22 @@ fun QaAnnotationCard(
                 }
             }
 
-            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.7f))
 
+
+            }
+
+            // AI 伴学 stays on the shared sheet; the recorder and joint-study cards keep their old presentation.
+            val showTutorHeader = tutorTurn &&
+                (entry.isStreaming || entry.answerMarkdown.isNotBlank() || entry.errorMsg != null)
             Column(
-                modifier = Modifier
-                    .fillMaxWidth()
-                    .padding(horizontal = 14.dp, vertical = 12.dp),
-                verticalArrangement = Arrangement.spacedBy(10.dp)
+                modifier = Modifier.fillMaxWidth().then(
+                    if (tutorTurn) Modifier.padding(start = 1.dp, end = 1.dp, top = 14.dp, bottom = 3.dp)
+                    else Modifier.padding(horizontal = 14.dp, vertical = 12.dp)
+                ),
+                verticalArrangement = Arrangement.spacedBy(if (tutorTurn) 8.dp else 10.dp)
             ) {
-                if (entry.isStreaming || entry.errorMsg != null) {
+                if (showTutorHeader) TutorAnswerHeader(entry, tutorScopeLabel, tutorAvatar)
+                if ((!preferAnswer && entry.isStreaming) || entry.errorMsg != null) {
                     Row(
                         modifier = Modifier.fillMaxWidth(),
                         horizontalArrangement = Arrangement.SpaceBetween,
@@ -225,7 +213,7 @@ fun QaAnnotationCard(
                         if (entry.errorMsg != null && !entry.isStreaming && onRetry != null) {
                             Spacer(Modifier.width(8.dp))
                             Surface(
-                                shape = RoundedCornerShape(999.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control),
                                 color = MaterialTheme.colorScheme.errorContainer.copy(alpha = 0.65f),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.error.copy(alpha = 0.45f)),
                                 modifier = Modifier.clickable(onClick = onRetry)
@@ -253,9 +241,9 @@ fun QaAnnotationCard(
                     }
                 }
 
-                if (entry.reasoningMarkdown.isNotBlank()) {
+                if (!preferAnswer && entry.reasoningMarkdown.isNotBlank()) {
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.42f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.8f))
                     ) {
@@ -268,7 +256,7 @@ fun QaAnnotationCard(
                                 modifier = Modifier
                                     .width(3.dp)
                                     .fillMaxHeight()
-                                    .background(WarningAmber.copy(alpha = 0.8f))
+                                    .background(keJiColors.warning.copy(alpha = 0.8f))
                             )
                             Column(
                                 modifier = Modifier
@@ -284,7 +272,7 @@ fun QaAnnotationCard(
                                     },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontWeight = FontWeight.SemiBold,
-                                    color = WarningAmber,
+                                    color = keJiColors.warning,
                                     modifier = Modifier.fillMaxWidth().clickable { showThinking = !showThinking }
                                 )
                                 if (showThinkingPanel) {
@@ -301,26 +289,18 @@ fun QaAnnotationCard(
                 }
 
                 if (entry.answerMarkdown.isNotBlank()) {
-                    if (entry.isStreaming) {
-                        // 流式输出期间使用轻量 Text，避免每个 token 在主线程全量重解析 Markdown/LaTeX 造成卡顿
-                        Text(
-                            text = entry.answerMarkdown,
-                            style = MaterialTheme.typography.bodyMedium,
-                            lineHeight = 22.sp,
-                            color = MaterialTheme.colorScheme.onSurface,
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    } else {
-                        RichNoteContent(
-                            markdown = entry.answerMarkdown,
-                            onTimestampClick = onTimestampClick,
-                            readingConfig = StudyReadingConfig(
-                                selectable = true,
-                                onAskSnippet = onQuoteText
-                            ),
-                            modifier = Modifier.fillMaxWidth()
-                        )
-                    }
+                    if (preferAnswer && !tutorTurn) Text("AI 回答", style = MaterialTheme.typography.labelMedium,
+                        color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    RichNoteContent(
+                        markdown = liveMarkdown(entry.answerMarkdown, entry.isStreaming),
+                        onTimestampClick = onTimestampClick,
+                        readingConfig = StudyReadingConfig(
+                            selectable = !entry.isStreaming, onAskSnippet = onQuoteText, allowedTimestampSeconds = allowedTimestampSeconds,
+                            fontScale = if (tutorTurn) 1.045f else 1f,
+                            lineHeightMode = if (tutorTurn) "relaxed" else "balanced"
+                        ),
+                        modifier = Modifier.fillMaxWidth()
+                    )
                 } else if (entry.isStreaming) {
                     Row(
                         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -331,7 +311,33 @@ fun QaAnnotationCard(
                     }
                 }
 
-                if (!entry.isStreaming && entry.answerMarkdown.isNotBlank()) {
+                if (preferAnswer && !entry.isStreaming && entry.reasoningMarkdown.isNotBlank()) {
+                    if (tutorFooter == null) {
+                        TextButton(onClick = { showThinking = true }) { Text("思考过程") }
+                    }
+                    if (showThinking) {
+                        androidx.compose.material3.AlertDialog(
+                            onDismissRequest = { showThinking = false },
+                            title = { Text("思考过程") },
+                            text = {
+                                Text(entry.reasoningMarkdown, modifier = Modifier.heightIn(max = 420.dp)
+                                    .verticalScroll(rememberScrollState()), style = MaterialTheme.typography.bodyMedium)
+                            },
+                            confirmButton = { TextButton(onClick = { showThinking = false }) { Text("关闭") } }
+                        )
+                    }
+                }
+                if (!entry.isStreaming && entry.answerMarkdown.isNotBlank() && tutorFooter != null) {
+                    tutorFooter(
+                        if (entry.reasoningMarkdown.isNotBlank()) ({ showThinking = true }) else null,
+                        if (ggbSeed != null) ({ showGgbLab = true }) else null
+                    )
+                    if (showGgbLab && ggbSeed != null) {
+                        GeoGebraLabDialog(initialCommands = ggbSeed.second, initialMode = ggbSeed.first,
+                            onDismiss = { showGgbLab = false })
+                    }
+                }
+                if (!entry.isStreaming && entry.answerMarkdown.isNotBlank() && tutorFooter == null) {
                     HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
                     Row(
                         modifier = Modifier.fillMaxWidth(),
@@ -348,7 +354,7 @@ fun QaAnnotationCard(
                             )
                         } else {
                             Text(
-                                text = entry.statusLine,
+                                text = if(entry.usedWebSearch) "已联网" else if(entry.usedThinking) "深度思考" else "AI 回答",
                                 style = MaterialTheme.typography.labelSmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
@@ -356,7 +362,7 @@ fun QaAnnotationCard(
                         Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                             if (ggbSeed != null) {
                                 Surface(
-                                    shape = RoundedCornerShape(8.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control),
                                     color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
                                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                                     modifier = Modifier.clickable { showGgbLab = true }
@@ -372,15 +378,24 @@ fun QaAnnotationCard(
                                 }
                             }
                             Surface(
-                                shape = RoundedCornerShape(8.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control),
                                 color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.55f),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                                modifier = Modifier.clickable {
-                                    val cm = context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
-                                    cm.setPrimaryClip(ClipData.newPlainText("课记速查", entry.answerMarkdown))
-                                    Toast.makeText(context, "已复制该条速查结果", Toast.LENGTH_SHORT).show()
-                                }
+                                modifier = Modifier.clickable { copyMenu=true }
                             ) {
+                                androidx.compose.material3.DropdownMenu(copyMenu,{copyMenu=false}){
+                                    listOf("复制纯文本","复制 Markdown").forEachIndexed { i,label ->
+                                        androidx.compose.material3.DropdownMenuItem({Text(label)},{
+                                            val body=if(i==1) entry.answerMarkdown else entry.answerMarkdown
+                                                .replace(Regex("""(?m)^#{1,6}\s+"""),"")
+                                                .replace(Regex("""\[([^\]]+)]\([^)]+\)"""),"$1")
+                                                .replace("**","").replace("`","")
+                                            val cm=context.getSystemService(Context.CLIPBOARD_SERVICE) as ClipboardManager
+                                            cm.setPrimaryClip(ClipData.newPlainText("课记",body))
+                                            copyMenu=false
+                                        })
+                                    }
+                                }
                                 Row(
                                     modifier = Modifier.padding(horizontal = 9.dp, vertical = 4.dp),
                                     verticalAlignment = Alignment.CenterVertically,
@@ -403,7 +418,7 @@ fun QaAnnotationCard(
 
                     if (showSources && entry.citations.isNotEmpty()) {
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.38f),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                         ) {
@@ -425,6 +440,36 @@ fun QaAnnotationCard(
     }
 }
 
+@OptIn(ExperimentalLayoutApi::class)
+@Composable
+private fun TutorAnswerHeader(
+    entry: InClassQaEntry,
+    scopeLabel: String?,
+    avatar: (@Composable () -> Unit)?
+) {
+    val colors = MaterialTheme.colorScheme
+    Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.Top) {
+        if (avatar != null) avatar() else TutorModelAvatar(SchemeBadgeKind.CUSTOM)
+        FlowRow(
+            modifier = Modifier.weight(1f).padding(top = 2.dp),
+            horizontalArrangement = Arrangement.spacedBy(8.dp),
+            verticalArrangement = Arrangement.spacedBy(2.dp)
+        ) {
+            Text(
+                text = entry.answerModelLabel ?: if (entry.isStreaming) "连接模型…" else "AI 陪学",
+                style = MaterialTheme.typography.labelLarge,
+                color = colors.onSurface,
+                fontWeight = FontWeight.SemiBold,
+                maxLines = 2,
+                overflow = TextOverflow.Ellipsis
+            )
+            scopeLabel?.let {
+                Text(it, style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+            }
+        }
+    }
+}
+
 @Composable
 private fun QaMetaTag(
     text: String,
@@ -433,9 +478,9 @@ private fun QaMetaTag(
 ) {
     val bgColor = accent?.copy(alpha = 0.11f) ?: MaterialTheme.colorScheme.background
     val borderColor = accent?.copy(alpha = 0.35f) ?: MaterialTheme.colorScheme.outlineVariant
-    val textColor = accent ?: MaterialTheme.colorScheme.onSurfaceVariant
+    val textColor = accent?.onTint(0.13f) ?: MaterialTheme.colorScheme.onSurfaceVariant
     Surface(
-        shape = RoundedCornerShape(6.dp),
+        shape = RoundedCornerShape(KeJiRadius.Badge),
         color = bgColor,
         border = BorderStroke(1.dp, borderColor)
     ) {
@@ -446,5 +491,31 @@ private fun QaMetaTag(
             color = textColor,
             modifier = Modifier.padding(horizontal = 6.dp, vertical = 1.5.dp)
         )
+    }
+}
+
+@Composable
+internal fun liveMarkdown(raw: String, streaming: Boolean): String {
+    if (!streaming) return raw
+    val latest = androidx.compose.runtime.rememberUpdatedState(raw)
+    val frame = androidx.compose.runtime.remember { androidx.compose.runtime.mutableStateOf(raw) }
+    androidx.compose.runtime.LaunchedEffect(Unit) {
+        androidx.compose.runtime.snapshotFlow { latest.value }.collect {
+            frame.value = latest.value
+            kotlinx.coroutines.delay(90)
+        }
+    }
+    return androidx.compose.runtime.remember(frame.value) {
+        var text = frame.value
+        val ticks = "```"
+        if (text.lineSequence().count { it.trimStart().startsWith(ticks) } % 2 == 1) text + "\n" + ticks
+        else {
+            val tail = text.substringAfterLast('\n')
+            if (tail.endsWith('*') && !tail.endsWith("**")) text = text.dropLast(1)
+            if (tail.count { it == '`' } % 2 != 0) text += "`"
+            if (tail.windowed(2).count { it == "**" } % 2 != 0)
+                text = if (text.endsWith("**")) text.dropLast(2) else text + "**"
+            text
+        }
     }
 }

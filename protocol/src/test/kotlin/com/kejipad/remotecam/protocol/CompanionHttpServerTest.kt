@@ -22,6 +22,32 @@ class CompanionHttpServerTest {
     @get:Rule
     val tempFolder = TemporaryFolder()
 
+    @Test
+    fun lateCameraResultsCannotReviveOrOverwriteRequests() {
+        var now = 100L
+        val store = RemoteCaptureSessionStore(pinProvider = { "5678" }, clockMillis = { now }, ttlMillis = 1000)
+        fun request() = store.createRequest("5678", "pad", "math", "").getOrThrow().requestId
+        fun photo() = tempFolder.newFile().apply { writeText("image") }
+        val first = request()
+        assertNull(store.completeWithImageFile(first, photo(), now))
+        store.approveRequest(first)
+        now += 1001
+        assertNull(store.completeWithImageFile(first, photo(), now))
+        assertEquals(RemoteCaptureState.EXPIRED, store.getSession(first)?.state)
+        val second = request()
+        store.approveRequest(second)
+        store.cancelFromClient(second, "5678")
+        assertNull(store.completeWithImageFile(second, photo(), now))
+        assertEquals(RemoteCaptureState.CANCELLED, store.failRequest(second, "late")?.state)
+        val third = request()
+        store.approveRequest(third)
+        val file = photo()
+        assertEquals(RemoteCaptureState.READY, store.completeWithImageFile(third, file, now)?.state)
+        assertNull(store.completeWithImageFile(third, file, now))
+        assertTrue(file.exists())
+        assertEquals(RemoteCaptureState.READY, store.failRequest(third, "late")?.state)
+    }
+
     private val client = OkHttpClient.Builder()
         .connectTimeout(3, TimeUnit.SECONDS)
         .readTimeout(5, TimeUnit.SECONDS)
@@ -92,6 +118,7 @@ class CompanionHttpServerTest {
             }
 
             // 4. Create capture request -> starts strictly in pending_confirm
+            store.phoneLocked = { true }
             val reqBody = JSONObject()
                 .put("pin", "7391")
                 .put("requesterName", "联想平板 TB371FC")
@@ -107,6 +134,7 @@ class CompanionHttpServerTest {
             ).execute().use { resp ->
                 assertEquals(200, resp.code)
                 val obj = JSONObject(resp.body!!.string())
+                assertTrue(obj.getBoolean("phoneLocked"))
                 assertEquals("pending_confirm", obj.getString("state"))
                 requestId = obj.getString("requestId")
             }
@@ -122,6 +150,7 @@ class CompanionHttpServerTest {
             }
 
             // 6. Phone user approves -> capturing, then system camera writes raw JPEG file
+            store.phoneLocked = { false }
             store.approveRequest(requestId)
             client.newCall(
                 Request.Builder()
@@ -129,7 +158,9 @@ class CompanionHttpServerTest {
                     .build()
             ).execute().use { resp ->
                 assertEquals(200, resp.code)
-                assertEquals("capturing", JSONObject(resp.body!!.string()).getString("state"))
+                val state = JSONObject(resp.body!!.string())
+                assertFalse(state.getBoolean("phoneLocked"))
+                assertEquals("capturing", state.getString("state"))
             }
 
             val rawJpegBytes = byteArrayOf(0xFF.toByte(), 0xD8.toByte(), 0xFF.toByte(), 0xE0.toByte()) +
@@ -240,5 +271,28 @@ class CompanionHttpServerTest {
         )
         assertTrue(ack.getBoolean("ok"))
         assertFalse(srcFile.exists())
+    }
+
+    @Test
+    fun pinRateLimitLocksAfterFiveFailuresAndRecoversAfterCooldown() {
+        var now = 1_000_000L
+        val store = RemoteCaptureSessionStore(
+            pinProvider = { "A7K9M2" },
+            clockMillis = { now }
+        )
+        repeat(4) {
+            assertFalse(store.verifyPin("WRONG1"))
+            assertEquals(0L, store.remainingPinLockSeconds())
+        }
+        assertFalse(store.verifyPin("WRONG1"))
+        assertTrue(store.remainingPinLockSeconds() > 0L)
+
+        // Even the correct PIN is rejected during lockout
+        assertFalse(store.verifyPin("A7K9M2"))
+
+        // Advance clock past 60s lockout
+        now += RemoteCaptureSessionStore.PIN_LOCK_DURATION_MS + 1L
+        assertEquals(0L, store.remainingPinLockSeconds())
+        assertTrue(store.verifyPin("A7K9M2"))
     }
 }

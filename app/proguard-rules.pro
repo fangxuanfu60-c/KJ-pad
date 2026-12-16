@@ -7,6 +7,8 @@
 -keep class com.kejipad.app.export.InlineSpan { *; }
 -keep class com.kejipad.app.export.MdBlock { *; }
 -keep class com.kejipad.app.export.MdBlock$* { *; }
+-keep class com.kejipad.app.export.LogicChainItem { *; }
+-keep class com.kejipad.app.export.LogicChainStep { *; }
 
 # 保留四大组件与桌面小组件
 -keep public class * extends android.app.Activity
@@ -55,13 +57,29 @@
 -keep class org.jsoup.** { *; }
 -dontwarn org.jsoup.**
 
-# WorkManager & Workers
--keep class * extends androidx.work.Worker
--keep class * extends androidx.work.CoroutineWorker
--keep class * extends androidx.work.ListenableWorker
+# WorkManager & Workers & Room/Startup reflection
+-keep class * extends androidx.work.Worker { <init>(...); }
+-keep class * extends androidx.work.CoroutineWorker { <init>(...); }
+-keep class * extends androidx.work.ListenableWorker { <init>(...); }
+-keep class * extends androidx.room.RoomDatabase { <init>(); }
+-keep class * extends androidx.room.RoomDatabase
+-keep class androidx.work.impl.** { *; }
+-keep class * implements androidx.startup.Initializer { <init>(); }
 -keep class com.kejipad.app.work.** { *; }
 -dontwarn androidx.work.**
 
 # Data repository & AppWidget
 -keep class com.kejipad.app.data.** { *; }
 -keep class com.kejipad.app.widget.** { *; }
+
+# Shared protocol & kotlinx.serialization
+-keep class com.kejipad.protocol.** { *; }
+-keepattributes *Annotation*, InnerClasses, Signature
+-keep,includedescriptorclasses class com.kejipad.**$$serializer { *; }
+-keepclassmembers class com.kejipad.** {
+    *** Companion;
+}
+-keepclasseswithmembers class com.kejipad.** {
+    kotlinx.serialization.KSerializer serializer(...);
+}
+-dontwarn kotlinx.serialization.**

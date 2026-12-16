@@ -1,5 +1,8 @@
 package com.kejipad.app.export
 
+import com.kejipad.app.model.isAutomatic
+
+import android.graphics.Bitmap
 import android.graphics.BitmapFactory
 import android.graphics.Color
 import android.graphics.Paint
@@ -16,8 +19,10 @@ import android.text.style.StyleSpan
 import android.text.style.TypefaceSpan
 import com.kejipad.app.model.AiStudySession
 import com.kejipad.app.model.ClassNote
+import com.kejipad.app.model.SlideAttachment
 import com.kejipad.app.model.TranscriptSegment
 import com.kejipad.app.ui.components.LatexCanvasDrawer
+import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.OutputStream
 import java.util.Locale
@@ -44,6 +49,11 @@ data class TranscriptGroupingResult(
     val blocks: List<TranscriptIntervalBlock>
 )
 
+enum class ExportDocumentTarget {
+    SUMMARY_OUTLINE,
+    LECTURE_RECORD
+}
+
 sealed class MdBlock {
     data class Heading(val level: Int, val spans: List<InlineSpan>) : MdBlock()
     data class Bullet(val spans: List<InlineSpan>) : MdBlock()
@@ -53,7 +63,10 @@ sealed class MdBlock {
     data class Formula(val latex: String) : MdBlock()
     data class Chart(val rawJson: String, val spec: ChartSpec?) : MdBlock()
     data class Framework(val rawSource: String, val spec: FrameworkSpec?) : MdBlock()
+    data class LogicChain(val steps: List<LogicChainStep>, val rawSource: String) : MdBlock()
+    data class CodeBlock(val language: String, val code: String) : MdBlock()
     data class GeoGebra(val commands: List<String>, val rawSource: String, val appMode: String = "graphing") : MdBlock()
+    data class SlideImage(val slideId: String, val caption: String) : MdBlock()
     data class Table(
         val headers: List<List<InlineSpan>>,
         val rows: List<List<List<InlineSpan>>>
@@ -66,6 +79,7 @@ object NoteExportEngine {
     private val REGEX_QUOTE = Regex("^>\\s*(.+)$")
     private val REGEX_BULLET = Regex("^[-*+•]\\s+(.+)$")
     private val REGEX_NUMBERED = Regex("^(\\d+[.)、])\\s*(.+)$")
+    private val REGEX_SLIDE_IMAGE_LINE = Regex("^!\\[([^\\]]*)]\\(slide://([^)\\s]+)\\)$")
     private val REGEX_MD_IMAGE = Regex("!\\[([^\\]]*)]\\([^)]*\\)")
     private val REGEX_MD_LINK = Regex("\\[([^\\]]+)]\\([^)]*\\)")
     private val REGEX_INLINE_SPAN = Regex(
@@ -168,6 +182,12 @@ object NoteExportEngine {
                         ChartDslEngine.parse(rawBody)
                     } else null
 
+                    val autoLogicChain = if (!isExplicitFramework && !isExplicitChart && !isExplicitGgb &&
+                        autoFramework == null && autoChartSpec == null
+                    ) {
+                        LogicChainParser.parseIfAsciiLogicTree(rawBody, fenceLang)
+                    } else null
+
                     when {
                         isExplicitFramework || autoFramework != null -> {
                             blocks.add(
@@ -187,6 +207,9 @@ object NoteExportEngine {
                         }
                         autoChartSpec != null -> {
                             blocks.add(MdBlock.Chart(rawJson = rawBody, spec = autoChartSpec))
+                        }
+                        autoLogicChain != null -> {
+                            blocks.add(MdBlock.LogicChain(steps = autoLogicChain, rawSource = rawBody))
                         }
                         else -> {
                             blocks.add(MdBlock.Paragraph(listOf(InlineSpan(rawBody, code = true))))
@@ -278,6 +301,19 @@ object NoteExportEngine {
             if (numMatch != null) {
                 flushPara()
                 blocks.add(MdBlock.Numbered(numMatch.groupValues[1], parseInlineSpans(numMatch.groupValues[2].trim())))
+                idx++
+                continue
+            }
+
+            val slideImgMatch = REGEX_SLIDE_IMAGE_LINE.find(line)
+            if (slideImgMatch != null) {
+                flushPara()
+                blocks.add(
+                    MdBlock.SlideImage(
+                        slideId = slideImgMatch.groupValues[2].trim(),
+                        caption = slideImgMatch.groupValues[1].trim()
+                    )
+                )
                 idx++
                 continue
             }
@@ -535,29 +571,130 @@ object NoteExportEngine {
             .replace("##", "")
     }
 
+    private fun resolveTargetMarkdown(note: ClassNote, target: ExportDocumentTarget): String {
+        return when (target) {
+            ExportDocumentTarget.SUMMARY_OUTLINE -> note.summaryMarkdown
+            ExportDocumentTarget.LECTURE_RECORD -> note.lectureRecordMarkdown
+                .ifBlank { "> 当前笔记暂未生成「课堂记录」。" }
+        }
+    }
+
+    private fun buildSlideTagText(att: SlideAttachment, fallbackCaption: String): String {
+        val label = fallbackCaption.ifBlank { att.caption }.ifBlank { "课堂图片" }
+        val src = att.timeSourceTag.trim()
+        return if (src.isNotBlank()) {
+            "[图片标签] [${formatMmSs(att.timeSec)}] $label（来源：$src）"
+        } else {
+            "[图片标签] [${formatMmSs(att.timeSec)}] $label"
+        }
+    }
+
+    fun analysisMarkdown(raw: String): String = buildString {
+        var fence = false
+        var config = false
+        for (line in raw.lines()) {
+            if (line.trimStart().startsWith("```")) {
+                if (!fence) {
+                    fence = true
+                    config = line.trim().removePrefix("```").trim().lowercase() in listOf("chart","framework","json","geogebra","mermaid")
+                    if (config) appendLine("（图示内容请参照原图）")
+                } else {
+                    fence = false
+                    config = false
+                }
+            } else if (!config) appendLine(if (fence) "`" + line + "`" else line)
+        }
+    }.trim()
+
+    fun analysisPreview(raw: String): String = buildString {
+        appendBlocksAsPlainText(this, parseMarkdownBlocks(analysisMarkdown(raw)).filterNot { it is MdBlock.SlideImage })
+    }.trim().replace("`","").ifBlank { "请参照原图" }
+
+    private fun buildSlideAnalysisText(att: SlideAttachment): String {
+        val analysis = att.visionAnalysis.trim()
+        return if (analysis.isNotBlank()) {
+            "图片解读：${analysisPreview(analysis)}"
+        } else {
+            "图片解读：暂未生成视觉解读缓存。"
+        }
+    }
+
+    private data class ScaledDocxImage(
+        val bytes: ByteArray,
+        val isJpeg: Boolean,
+        val cxEmu: Long,
+        val cyEmu: Long
+    )
+
+    private fun loadScaledSlideImageForDocx(imagePath: String): ScaledDocxImage? {
+        if (imagePath.isBlank()) return null
+        val file = File(imagePath)
+        if (!file.exists() || file.length() <= 0L) return null
+        return runCatching {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            var sample = 1
+            while ((bounds.outWidth / sample) > 1280 || (bounds.outHeight / sample) > 1280) {
+                sample *= 2
+            }
+            val opts = BitmapFactory.Options().apply { inSampleSize = sample }
+            val bmp = BitmapFactory.decodeFile(file.absolutePath, opts) ?: return@runCatching null
+            try {
+                val maxW = 5486400L // ~15.2 cm width inside A4 margin
+                val ratio = bmp.height.coerceAtLeast(1).toDouble() / bmp.width.coerceAtLeast(1).toDouble()
+                val cy = (maxW * ratio).toLong().coerceIn(1_200_000L, 4_600_000L)
+                val cx = if (ratio > 1.25) (cy / ratio).toLong().coerceAtMost(maxW) else maxW
+                val baos = ByteArrayOutputStream()
+                bmp.compress(Bitmap.CompressFormat.JPEG, 86, baos)
+                val bytes = baos.toByteArray()
+                if (bytes.isEmpty()) null else ScaledDocxImage(bytes, isJpeg = true, cxEmu = cx, cyEmu = cy)
+            } finally {
+                bmp.recycle()
+            }
+        }.getOrNull()
+    }
+
     private fun cleanBodyForExport(markdown: String, keepTimestamps: Boolean): String {
+        val noSlideRefs = markdown.replace("\r\n", "\n")
+            .lines()
+            .filterNot { REGEX_SLIDE_IMAGE_LINE.matches(it.trim()) }
+            .joinToString("\n")
+        return cleanBodyPreservingSlideLines(noSlideRefs, keepTimestamps)
+    }
+
+    private fun cleanBodyPreservingSlideLines(markdown: String, keepTimestamps: Boolean): String {
         if (keepTimestamps) return markdown.trim()
         return markdown
             .replace("\r\n", "\n")
             .lines()
             .joinToString("\n") { line ->
-                line.replace(REGEX_TIMESTAMPS, " ")
-                    .replace(REGEX_PUNCT_SPACE, "$1")
-                    .replace(REGEX_MULTI_SPACE, " ")
-                    .trimEnd()
+                if (REGEX_SLIDE_IMAGE_LINE.matches(line.trim())) {
+                    line.trim()
+                } else {
+                    line.replace(REGEX_TIMESTAMPS, " ")
+                        .replace(REGEX_PUNCT_SPACE, "$1")
+                        .replace(REGEX_MULTI_SPACE, " ")
+                        .trimEnd()
+                }
             }
             .trim()
     }
 
-    private fun appendPlainHeader(sb: StringBuilder, note: ClassNote) {
+    private fun appendPlainHeader(sb: StringBuilder, note: ClassNote, docTypeLabel: String = "") {
         sb.appendLine("课程：${note.courseName}")
-        sb.appendLine("标题：${note.title}")
+        sb.appendLine(if (docTypeLabel.isNotBlank()) "标题：${note.title}（$docTypeLabel）" else "标题：${note.title}")
         sb.appendLine("时间：${note.createdAtText}    地点：${note.room}")
         sb.appendLine("════════════════════════════════════════")
         sb.appendLine()
     }
 
-    private fun appendBlocksAsPlainText(sb: StringBuilder, blocks: List<MdBlock>) {
+    private fun appendBlocksAsPlainText(
+        sb: StringBuilder,
+        blocks: List<MdBlock>,
+        attachmentsById: Map<String, SlideAttachment> = emptyMap(),
+        includeSlideImages: Boolean = false,
+        renderedSlideIds: MutableSet<String> = mutableSetOf()
+    ) {
         for (b in blocks) {
             when (b) {
                 is MdBlock.Heading -> {
@@ -596,10 +733,32 @@ object NoteExportEngine {
                     sb.appendLine(summary)
                     sb.appendLine()
                 }
+                is MdBlock.LogicChain -> {
+                    sb.appendLine(LogicChainParser.formatAsPlainText(b.steps))
+                    sb.appendLine()
+                }
+                is MdBlock.CodeBlock -> {
+                    sb.appendLine(b.code)
+                    sb.appendLine()
+                }
                 is MdBlock.GeoGebra -> {
                     sb.appendLine("[GeoGebra 交互指令（${b.appMode}）]")
                     b.commands.forEach { sb.appendLine("  • $it") }
                     sb.appendLine()
+                }
+                is MdBlock.SlideImage -> {
+                    if (!includeSlideImages) continue
+                    val att = attachmentsById[b.slideId]
+                    if (att != null) {
+                        renderedSlideIds.add(att.id)
+                        sb.appendLine(buildSlideTagText(att, b.caption))
+                        sb.appendLine("  文件：${att.imagePath}")
+                        sb.appendLine("  ${buildSlideAnalysisText(att)}")
+                        sb.appendLine()
+                    } else if (b.caption.isNotBlank()) {
+                        sb.appendLine("[图片标签] ${b.caption}")
+                        sb.appendLine()
+                    }
                 }
                 is MdBlock.Table -> {
                     val headerNames = b.headers.map { spans -> spans.joinToString("") { it.text }.trim() }
@@ -627,18 +786,47 @@ object NoteExportEngine {
         note: ClassNote,
         includeTimestampsInBody: Boolean = false,
         includeAnchorsAppendix: Boolean = false,
-        includeAiStudyAppendix: Boolean = false
+        includeAiStudyAppendix: Boolean = false,
+        target: ExportDocumentTarget = ExportDocumentTarget.SUMMARY_OUTLINE
     ): String {
         val sb = StringBuilder()
-        appendPlainHeader(sb, note)
+        val isRecord = target == ExportDocumentTarget.LECTURE_RECORD
+        appendPlainHeader(sb, note, if (isRecord) "课堂记录" else "")
 
-        val cleanedMd = cleanBodyForExport(note.summaryMarkdown, includeTimestampsInBody)
-        appendBlocksAsPlainText(sb, parseMarkdownBlocks(cleanedMd))
+        val rawBody = resolveTargetMarkdown(note, target)
+        val cleanedMd = if (isRecord) {
+            cleanBodyPreservingSlideLines(rawBody, includeTimestampsInBody)
+        } else {
+            cleanBodyForExport(rawBody, includeTimestampsInBody)
+        }
+        val attachmentsById = note.attachments.associateBy { it.id }
+        val renderedSlideIds = mutableSetOf<String>()
+        appendBlocksAsPlainText(
+            sb = sb,
+            blocks = parseMarkdownBlocks(cleanedMd),
+            attachmentsById = attachmentsById,
+            includeSlideImages = isRecord,
+            renderedSlideIds = renderedSlideIds
+        )
+
+        if (isRecord) {
+            val remaining = note.attachments.filter { it.id !in renderedSlideIds }
+            if (remaining.isNotEmpty()) {
+                sb.appendLine()
+                sb.appendLine("【未在正文定位的课堂图片补充】")
+                remaining.sortedBy { it.timeSec }.forEach { att ->
+                    sb.appendLine(buildSlideTagText(att, att.caption))
+                    if (att.imagePath.isNotBlank()) sb.appendLine("  文件：${att.imagePath}")
+                    sb.appendLine("  ${buildSlideAnalysisText(att)}")
+                    sb.appendLine()
+                }
+            }
+        }
 
         if (includeAnchorsAppendix && note.anchors.isNotEmpty()) {
             sb.appendLine()
             sb.appendLine("【课堂重点时间戳】")
-            note.anchors.forEach { a ->
+            note.anchors.filterNot { it.isAutomatic() }.forEach { a ->
                 sb.appendLine("  [${formatMmSs(a.timeSec)}] ${a.label}")
             }
         }
@@ -668,21 +856,71 @@ object NoteExportEngine {
         note: ClassNote,
         includeTimestampsInBody: Boolean = false,
         includeAnchorsAppendix: Boolean = false,
-        includeAiStudyAppendix: Boolean = false
+        includeAiStudyAppendix: Boolean = false,
+        target: ExportDocumentTarget = ExportDocumentTarget.SUMMARY_OUTLINE
     ) {
-        val cleanedMd = cleanBodyForExport(note.summaryMarkdown, includeTimestampsInBody)
+        val isRecord = target == ExportDocumentTarget.LECTURE_RECORD
+        val rawBody = resolveTargetMarkdown(note, target)
+        val cleanedMd = if (isRecord) {
+            cleanBodyPreservingSlideLines(rawBody, includeTimestampsInBody)
+        } else {
+            cleanBodyForExport(rawBody, includeTimestampsInBody)
+        }
+        val attachmentsById = note.attachments.associateBy { it.id }
+        val renderedSlideIds = mutableSetOf<String>()
+        val finalMdBody = if (isRecord) {
+            cleanedMd.lines().joinToString("\n") { line ->
+                val m = REGEX_SLIDE_IMAGE_LINE.find(line.trim())
+                if (m != null) {
+                    val slideId = m.groupValues[2].trim()
+                    val cap = m.groupValues[1].trim()
+                    val att = attachmentsById[slideId]
+                    if (att != null) {
+                        renderedSlideIds.add(att.id)
+                        buildString {
+                            if (att.imagePath.isNotBlank()) {
+                                appendLine("![${cap.ifBlank { att.caption }}](${att.imagePath})")
+                            }
+                            appendLine("- **${buildSlideTagText(att, cap)}**")
+                            append("> **图片解读**：${att.visionAnalysis.trim().ifBlank { "暂未生成视觉解读缓存。" }}")
+                        }
+                    } else {
+                        "- **[图片标签]** $cap"
+                    }
+                } else {
+                    line
+                }
+            }
+        } else {
+            cleanedMd
+        }
         val content = buildString {
-            appendLine("# ${note.title}")
+            appendLine(if (isRecord) "# ${note.title}（课堂记录）" else "# ${note.title}")
             appendLine()
             appendLine("- **课程**：${note.courseName}")
             appendLine("- **时间**：${note.createdAtText}")
             appendLine("- **教室**：${note.room}")
             appendLine()
-            appendLine(cleanedMd)
+            appendLine(finalMdBody)
+            if (isRecord) {
+                val remaining = note.attachments.filter { it.id !in renderedSlideIds }
+                if (remaining.isNotEmpty()) {
+                    appendLine()
+                    appendLine("## 未在正文定位的课堂图片补充")
+                    remaining.sortedBy { it.timeSec }.forEach { att ->
+                        appendLine()
+                        if (att.imagePath.isNotBlank()) {
+                            appendLine("![${att.caption.ifBlank { "课堂图片" }}](${att.imagePath})")
+                        }
+                        appendLine("- **${buildSlideTagText(att, att.caption)}**")
+                        appendLine("> **图片解读**：${att.visionAnalysis.trim().ifBlank { "暂未生成视觉解读缓存。" }}")
+                    }
+                }
+            }
             if (includeAnchorsAppendix && note.anchors.isNotEmpty()) {
                 appendLine()
                 appendLine("## 课堂重点时间戳")
-                note.anchors.forEach { a ->
+                note.anchors.filterNot { it.isAutomatic() }.forEach { a ->
                     appendLine("- `[${formatMmSs(a.timeSec)}]` ${a.label}")
                 }
             }
@@ -712,14 +950,16 @@ object NoteExportEngine {
         note: ClassNote,
         includeTimestampsInBody: Boolean = false,
         includeAnchorsAppendix: Boolean = false,
-        includeAiStudyAppendix: Boolean = false
+        includeAiStudyAppendix: Boolean = false,
+        target: ExportDocumentTarget = ExportDocumentTarget.SUMMARY_OUTLINE
     ) {
         outputStream.write(
             toCleanPlainText(
                 note = note,
                 includeTimestampsInBody = includeTimestampsInBody,
                 includeAnchorsAppendix = includeAnchorsAppendix,
-                includeAiStudyAppendix = includeAiStudyAppendix
+                includeAiStudyAppendix = includeAiStudyAppendix,
+                target = target
             ).toByteArray(Charsets.UTF_8)
         )
     }
@@ -729,7 +969,7 @@ object NoteExportEngine {
      */
     fun toAsrTranscriptText(
         note: ClassNote,
-        includeTimestamps: Boolean = true
+        includeTimestamps: Boolean = false
     ): String {
         val sb = StringBuilder()
         appendPlainHeader(sb, note)
@@ -758,17 +998,32 @@ object NoteExportEngine {
     fun exportTranscriptToTxt(
         outputStream: OutputStream,
         note: ClassNote,
-        includeTimestamps: Boolean = true
+        includeTimestamps: Boolean = false
     ) {
         outputStream.write(
             toAsrTranscriptText(note, includeTimestamps).toByteArray(Charsets.UTF_8)
         )
     }
 
+    data class ReadingStyle(
+        val ink: String = "",
+        val serif: Boolean = false,
+        val scale: Float = 1f,
+        val spacing: Float = 1f,
+        val highlight: String = "accent",
+        val paper: String = "FFFFFF",
+        val resources: android.content.res.Resources? = null
+    ) {
+        val markerFill: String get() = ink.chunked(2).joinToString("") {
+            "%02X".format((it.toInt(16)*0.16 + 255*0.84).toInt())
+        }
+    }
+
     internal data class ExportAccentPalette(
         val accentHex: String,
         val strongHex: String,
-        val tableHeaderFillHex: String
+        val tableHeaderFillHex: String,
+        val reading: ReadingStyle = ReadingStyle()
     )
 
     internal fun resolveExportAccentPalette(highlightColorHex: String): ExportAccentPalette {
@@ -796,11 +1051,59 @@ object NoteExportEngine {
         )
     }
 
+    private fun appendSlideToDocx(
+        bodyXml: StringBuilder,
+        att: SlideAttachment,
+        fallbackCaption: String,
+        embeddedImages: MutableList<Pair<String, ByteArray>>,
+        palette: ExportAccentPalette
+    ) {
+        val scaled = loadScaledSlideImageForDocx(att.imagePath)
+        if (scaled != null) {
+            val imgIdx = embeddedImages.size + 1
+            val rId = "rIdChart$imgIdx"
+            val ext = if (scaled.isJpeg) "jpg" else "png"
+            val fileName = "media/slide_$imgIdx.$ext"
+            embeddedImages.add(fileName to scaled.bytes)
+            bodyXml.append(
+                docxEmbeddedImageParagraph(
+                    rId = rId,
+                    docPrId = imgIdx,
+                    title = fallbackCaption.ifBlank { att.caption },
+                    cx = scaled.cxEmu,
+                    cy = scaled.cyEmu
+                )
+            )
+        }
+        bodyXml.append(
+            docxParagraph(palette.reading,
+                spans = listOf(InlineSpan(buildSlideTagText(att, fallbackCaption), bold = true)),
+                fontSizeHalfPt = 20,
+                colorHex = palette.accentHex,
+                leftIndentTwips = 240,
+                spaceBefore = 60,
+                spaceAfter = 40
+            )
+        )
+        bodyXml.append(
+            docxParagraph(palette.reading,
+                spans = listOf(InlineSpan(buildSlideAnalysisText(att))),
+                fontSizeHalfPt = 20,
+                colorHex = "475569",
+                leftIndentTwips = 240,
+                spaceAfter = 120
+            )
+        )
+    }
+
     private fun appendBlocksToDocx(
         bodyXml: StringBuilder,
         blocks: List<MdBlock>,
         embeddedImages: MutableList<Pair<String, ByteArray>> = mutableListOf(),
-        palette: ExportAccentPalette = resolveExportAccentPalette("")
+        palette: ExportAccentPalette = resolveExportAccentPalette(""),
+        attachmentsById: Map<String, SlideAttachment> = emptyMap(),
+        includeSlideImages: Boolean = false,
+        renderedSlideIds: MutableSet<String> = mutableSetOf()
     ) {
         for (b in blocks) {
             when (b) {
@@ -808,26 +1111,26 @@ object NoteExportEngine {
                     val sz = if (b.level <= 2) 28 else 24
                     val color = if (b.level <= 2) palette.accentHex else "0F172A"
                     val boldSpans = b.spans.map { it.copy(bold = true) }
-                    bodyXml.append(docxParagraph(boldSpans, fontSizeHalfPt = sz, colorHex = color, spaceBefore = 180, spaceAfter = 100))
+                    bodyXml.append(docxParagraph(palette.reading, boldSpans, fontSizeHalfPt = sz, colorHex = color, spaceBefore = 180, spaceAfter = 100))
                 }
                 is MdBlock.Bullet -> {
-                    val spans = listOf(InlineSpan("•  ", bold = true)) + b.spans
-                    bodyXml.append(docxParagraph(spans, fontSizeHalfPt = 22, leftIndentTwips = 360, spaceAfter = 80))
+                    val spans = listOf(InlineSpan("•  ")) + b.spans
+                    bodyXml.append(docxParagraph(palette.reading, spans, body = true, fontSizeHalfPt = 22, leftIndentTwips = 360, spaceAfter = 80))
                 }
                 is MdBlock.Numbered -> {
-                    val spans = listOf(InlineSpan("${b.prefix} ", bold = true)) + b.spans
-                    bodyXml.append(docxParagraph(spans, fontSizeHalfPt = 22, leftIndentTwips = 360, spaceAfter = 80))
+                    val spans = listOf(InlineSpan("${b.prefix} ")) + b.spans
+                    bodyXml.append(docxParagraph(palette.reading, spans, body = true, fontSizeHalfPt = 22, leftIndentTwips = 360, spaceAfter = 80))
                 }
                 is MdBlock.Quote -> {
-                    bodyXml.append(docxParagraph(b.spans, fontSizeHalfPt = 21, colorHex = "475569", leftIndentTwips = 420, spaceAfter = 100))
+                    bodyXml.append(docxParagraph(palette.reading, b.spans, body = true, fontSizeHalfPt = 21, colorHex = "475569", leftIndentTwips = 420, spaceAfter = 100))
                 }
                 is MdBlock.Paragraph -> {
-                    bodyXml.append(docxParagraph(b.spans, fontSizeHalfPt = 22, spaceAfter = 120))
+                    bodyXml.append(docxParagraph(palette.reading, b.spans, body = true, fontSizeHalfPt = 22, spaceAfter = 120))
                 }
                 is MdBlock.Formula -> {
                     val mathText = LatexMathEngine.toReadableUnicode(b.latex)
                     bodyXml.append(
-                        docxParagraph(
+                        docxParagraph(palette.reading,
                             spans = listOf(InlineSpan(mathText, math = true)),
                             fontSizeHalfPt = 23,
                             colorHex = palette.strongHex,
@@ -848,7 +1151,7 @@ object NoteExportEngine {
                         bodyXml.append(docxEmbeddedImageParagraph(rId = rId, docPrId = imgIdx, title = spec.title))
                     } else {
                         val summary = spec?.let(ChartDslEngine::toPlainSummary) ?: b.rawJson
-                        bodyXml.append(docxParagraph(listOf(InlineSpan(summary)), fontSizeHalfPt = 20, colorHex = "334155", leftIndentTwips = 320, spaceAfter = 100))
+                        bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan(summary)), fontSizeHalfPt = 20, colorHex = "334155", leftIndentTwips = 320, spaceAfter = 100))
                     }
                 }
                 is MdBlock.Framework -> {
@@ -862,12 +1165,51 @@ object NoteExportEngine {
                         bodyXml.append(docxEmbeddedImageParagraph(rId = rId, docPrId = imgIdx, title = spec.title))
                     } else {
                         val summary = spec?.let(FrameworkDiagramEngine::toPlainSummary) ?: b.rawSource
-                        bodyXml.append(docxParagraph(listOf(InlineSpan(summary)), fontSizeHalfPt = 20, colorHex = "334155", leftIndentTwips = 320, spaceAfter = 100))
+                        bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan(summary)), fontSizeHalfPt = 20, colorHex = "334155", leftIndentTwips = 320, spaceAfter = 100))
                     }
+                }
+                is MdBlock.LogicChain -> {
+                    b.steps.forEach { step ->
+                        val headSpans = buildList {
+                            if (step.badge.isNotBlank()) add(InlineSpan("[${step.badge}] ", bold = true))
+                            add(InlineSpan(step.title, bold = true))
+                        }
+                        bodyXml.append(docxParagraph(palette.reading, headSpans, fontSizeHalfPt = 22, colorHex = palette.accentHex, spaceBefore = 100, spaceAfter = 40))
+                        step.items.forEach { item ->
+                            val itemSpans = buildList {
+                                add(InlineSpan("•  "))
+                                if (item.leadLabel.isNotBlank()) add(InlineSpan("${item.leadLabel}：", bold = true))
+                                add(InlineSpan(item.text))
+                            }
+                            bodyXml.append(
+                                docxParagraph(
+                                    palette.reading,
+                                    itemSpans,
+                                    body = true,
+                                    fontSizeHalfPt = 21,
+                                    leftIndentTwips = 320 + item.depth * 240,
+                                    spaceAfter = 50
+                                )
+                            )
+                        }
+                    }
+                }
+                is MdBlock.CodeBlock -> {
+                    bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan(b.code, code = true)), fontSizeHalfPt = 19, colorHex = "334155", leftIndentTwips = 280, spaceAfter = 100))
                 }
                 is MdBlock.GeoGebra -> {
                     val lineText = "[GeoGebra 交互演示] ${b.commands.joinToString("；")}"
-                    bodyXml.append(docxParagraph(listOf(InlineSpan(lineText)), fontSizeHalfPt = 20, colorHex = palette.strongHex, leftIndentTwips = 320, spaceAfter = 100))
+                    bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan(lineText)), fontSizeHalfPt = 20, colorHex = palette.strongHex, leftIndentTwips = 320, spaceAfter = 100))
+                }
+                is MdBlock.SlideImage -> {
+                    if (!includeSlideImages) continue
+                    val att = attachmentsById[b.slideId]
+                    if (att != null) {
+                        renderedSlideIds.add(att.id)
+                        appendSlideToDocx(bodyXml, att, b.caption, embeddedImages, palette)
+                    } else if (b.caption.isNotBlank()) {
+                        bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan("[图片标签] ${b.caption}", bold = true)), fontSizeHalfPt = 20, colorHex = palette.accentHex, spaceAfter = 80))
+                    }
                 }
                 is MdBlock.Table -> {
                     bodyXml.append(docxTable(b, palette))
@@ -882,18 +1224,29 @@ object NoteExportEngine {
         includeTimestampsInBody: Boolean = false,
         includeAnchorsAppendix: Boolean = false,
         includeAiStudyAppendix: Boolean = false,
-        highlightColorHex: String = ""
+        highlightColorHex: String = "",
+        target: ExportDocumentTarget = ExportDocumentTarget.SUMMARY_OUTLINE,
+        reading: ReadingStyle = ReadingStyle()
     ) {
-        val palette = resolveExportAccentPalette(highlightColorHex)
-        val cleanedMd = cleanBodyForExport(note.summaryMarkdown, includeTimestampsInBody)
+        val isRecord = target == ExportDocumentTarget.LECTURE_RECORD
+        val palette = resolveExportAccentPalette(highlightColorHex).copy(reading = reading)
+        val rawBody = resolveTargetMarkdown(note, target)
+        val cleanedMd = if (isRecord) {
+            cleanBodyPreservingSlideLines(rawBody, includeTimestampsInBody)
+        } else {
+            cleanBodyForExport(rawBody, includeTimestampsInBody)
+        }
         val blocks = parseMarkdownBlocks(cleanedMd)
         val bodyXml = StringBuilder()
         val embeddedImages = mutableListOf<Pair<String, ByteArray>>()
+        val attachmentsById = note.attachments.associateBy { it.id }
+        val renderedSlideIds = mutableSetOf<String>()
 
         // 文档大标题与元信息
-        bodyXml.append(docxParagraph(listOf(InlineSpan(note.title, bold = true)), fontSizeHalfPt = 36, colorHex = palette.strongHex, spaceAfter = 120))
+        val titleText = if (isRecord) "${note.title}（课堂记录）" else "${note.title}（课程讲义）"
+        bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan(titleText, bold = true)), fontSizeHalfPt = 36, colorHex = palette.strongHex, spaceAfter = 120))
         bodyXml.append(
-            docxParagraph(
+            docxParagraph(palette.reading,
                 listOf(InlineSpan("${note.courseName}  |  ${note.createdAtText}  |  ${note.room}")),
                 fontSizeHalfPt = 20,
                 colorHex = "64748B",
@@ -901,26 +1254,44 @@ object NoteExportEngine {
             )
         )
 
-        appendBlocksToDocx(bodyXml, blocks, embeddedImages, palette)
+        appendBlocksToDocx(
+            bodyXml = bodyXml,
+            blocks = blocks,
+            embeddedImages = embeddedImages,
+            palette = palette,
+            attachmentsById = attachmentsById,
+            includeSlideImages = isRecord,
+            renderedSlideIds = renderedSlideIds
+        )
+
+        if (isRecord) {
+            val remaining = note.attachments.filter { it.id !in renderedSlideIds }
+            if (remaining.isNotEmpty()) {
+                bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan("未在正文定位的课堂图片补充", bold = true)), fontSizeHalfPt = 26, colorHex = palette.accentHex, spaceBefore = 220, spaceAfter = 100))
+                remaining.sortedBy { it.timeSec }.forEach { att ->
+                    appendSlideToDocx(bodyXml, att, att.caption, embeddedImages, palette)
+                }
+            }
+        }
 
         if (includeAnchorsAppendix && note.anchors.isNotEmpty()) {
-            bodyXml.append(docxParagraph(listOf(InlineSpan("课堂重点时间戳", bold = true)), fontSizeHalfPt = 26, colorHex = "B45309", spaceBefore = 240, spaceAfter = 100))
-            note.anchors.forEach { a ->
+            bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan("课堂重点时间戳", bold = true)), fontSizeHalfPt = 26, colorHex = "B45309", spaceBefore = 240, spaceAfter = 100))
+            note.anchors.filterNot { it.isAutomatic() }.forEach { a ->
                 val spans = listOf(
                     InlineSpan("[${formatMmSs(a.timeSec)}]  ", bold = true),
                     InlineSpan(stripResidualSymbols(a.label))
                 )
-                bodyXml.append(docxParagraph(spans, fontSizeHalfPt = 21, leftIndentTwips = 320, spaceAfter = 70))
+                bodyXml.append(docxParagraph(palette.reading, spans, fontSizeHalfPt = 21, leftIndentTwips = 320, spaceAfter = 70))
             }
         }
 
         if (includeAiStudyAppendix) {
             val sessions = collectSavedStudySessionsForExport(note)
             if (sessions.isNotEmpty()) {
-                bodyXml.append(docxParagraph(listOf(InlineSpan("本课 AI 陪学记录", bold = true)), fontSizeHalfPt = 28, colorHex = palette.accentHex, spaceBefore = 260, spaceAfter = 120))
+                bodyXml.append(docxParagraph(palette.reading, listOf(InlineSpan("本课 AI 陪学记录", bold = true)), fontSizeHalfPt = 28, colorHex = palette.accentHex, spaceBefore = 260, spaceAfter = 120))
                 sessions.forEachIndexed { sIdx, sess ->
                     bodyXml.append(
-                        docxParagraph(
+                        docxParagraph(palette.reading,
                             listOf(InlineSpan("${sIdx + 1}. ${sess.title}（${sess.createdAtText}）", bold = true)),
                             fontSizeHalfPt = 24,
                             colorHex = "0F172A",
@@ -930,7 +1301,7 @@ object NoteExportEngine {
                     )
                     sess.turns.forEachIndexed { tIdx, turn ->
                         bodyXml.append(
-                            docxParagraph(
+                            docxParagraph(palette.reading,
                                 listOf(InlineSpan("Q${tIdx + 1}：${turn.question.trim()}", bold = true)),
                                 fontSizeHalfPt = 22,
                                 colorHex = palette.strongHex,
@@ -947,6 +1318,7 @@ object NoteExportEngine {
 
         val documentXml = """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <w:document xmlns:w="http://schemas.openxmlformats.org/wordprocessingml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships" xmlns:wp="http://schemas.openxmlformats.org/drawingml/2006/wordprocessingDrawing" xmlns:a="http://schemas.openxmlformats.org/drawingml/2006/main" xmlns:pic="http://schemas.openxmlformats.org/drawingml/2006/picture">
+  <w:background w:color="${reading.paper}"/>
   <w:body>
     $bodyXml
     <w:sectPr>
@@ -957,17 +1329,24 @@ object NoteExportEngine {
 </w:document>"""
 
         ZipOutputStream(outputStream).use { zos ->
-            val pngDefaultTag = if (embeddedImages.isNotEmpty()) {
-                "\n  <Default Extension=\"png\" ContentType=\"image/png\"/>"
-            } else ""
+            val hasPng = embeddedImages.any { it.first.endsWith(".png", ignoreCase = true) }
+            val hasJpg = embeddedImages.any { it.first.endsWith(".jpg", ignoreCase = true) || it.first.endsWith(".jpeg", ignoreCase = true) }
+            val imgDefaultTags = buildString {
+                if (hasPng) append("\n  <Default Extension=\"png\" ContentType=\"image/png\"/>")
+                if (hasJpg) append("\n  <Default Extension=\"jpg\" ContentType=\"image/jpeg\"/>")
+            }
             writeZip(
                 zos,
                 "[Content_Types].xml",
                 """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Types xmlns="http://schemas.openxmlformats.org/package/2006/content-types">
   <Default Extension="rels" ContentType="application/vnd.openxmlformats-package.relationships+xml"/>
-  <Default Extension="xml" ContentType="application/xml"/>$pngDefaultTag
+  <Default Extension="xml" ContentType="application/xml"/>$imgDefaultTags
   <Override PartName="/word/document.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.document.main+xml"/>
+  <Override PartName="/word/settings.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.settings+xml"/>
+  <Override PartName="/word/styles.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.styles+xml"/>
+  <Override PartName="/word/fontTable.xml" ContentType="application/vnd.openxmlformats-officedocument.wordprocessingml.fontTable+xml"/>
+  <Default Extension="odttf" ContentType="application/vnd.openxmlformats-officedocument.obfuscatedFont"/>
 </Types>"""
             )
             writeZip(
@@ -978,7 +1357,7 @@ object NoteExportEngine {
   <Relationship Id="rId1" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument" Target="word/document.xml"/>
 </Relationships>"""
             )
-            if (embeddedImages.isNotEmpty()) {
+            run {
                 val relLines = embeddedImages.mapIndexed { idx, (fileName, _) ->
                     val rId = "rIdChart${idx + 1}"
                     """  <Relationship Id="$rId" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/image" Target="$fileName"/>"""
@@ -988,6 +1367,9 @@ object NoteExportEngine {
                     "word/_rels/document.xml.rels",
                     """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships">
+  <Relationship Id="rStyle" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles" Target="styles.xml"/>
+  <Relationship Id="rSettings" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/settings" Target="settings.xml"/>
+  <Relationship Id="rFonts" Type="http://schemas.openxmlformats.org/officeDocument/2006/relationships/fontTable" Target="fontTable.xml"/>
 $relLines
 </Relationships>"""
                 )
@@ -995,13 +1377,34 @@ $relLines
                     writeZipBytes(zos, "word/$fileName", pngBytes)
                 }
             }
+            val ns = "http://schemas.openxmlformats.org/wordprocessingml/2006/main"
+            val relNs = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+            val face = if (reading.serif) "Noto Serif SC" else "微软雅黑"
+            val fonts = """<w:rFonts w:ascii="$face" w:hAnsi="$face" w:eastAsia="$face" w:cs="$face" w:hint="eastAsia"/>"""
+            writeZip(zos, "word/styles.xml", """<w:styles xmlns:w="$ns"><w:docDefaults><w:rPrDefault><w:rPr>$fonts</w:rPr></w:rPrDefault></w:docDefaults><w:style w:type="paragraph" w:default="1" w:styleId="Normal"><w:name w:val="Normal"/><w:rPr>$fonts</w:rPr></w:style></w:styles>""")
+            writeZip(zos, "word/settings.xml", """<w:settings xmlns:w="$ns"><w:displayBackgroundShape/></w:settings>""")
+            var embed = ""
+            if (reading.serif && reading.resources != null) {
+                val bytes = reading.resources.openRawResource(com.kejipad.app.R.font.noto_serif_sc).use { it.readBytes() }
+                val key = java.util.UUID.randomUUID().toString().uppercase()
+                val mask = key.replace("-", "").chunked(2).map { it.toInt(16) }.reversed()
+                for (index in 0..31) bytes[index] = (bytes[index].toInt() xor mask[index%16]).toByte()
+                writeZipBytes(zos,"word/fonts/book.odttf",bytes)
+                writeZip(zos,"word/_rels/fontTable.xml.rels", """<Relationships xmlns="http://schemas.openxmlformats.org/package/2006/relationships"><Relationship Id="rBook" Type="$relNs/font" Target="fonts/book.odttf"/></Relationships>""")
+                embed = """<w:embedRegular r:id="rBook" w:fontKey="{$key}"/>"""
+            }
+            writeZip(zos, "word/fontTable.xml", """<w:fonts xmlns:w="$ns" xmlns:r="$relNs"><w:font w:name="$face"><w:altName w:val="${if(reading.serif) "宋体" else "Microsoft YaHei"}"/>$embed</w:font></w:fonts>""")
             writeZip(zos, "word/document.xml", documentXml)
         }
     }
 
-    private fun docxEmbeddedImageParagraph(rId: String, docPrId: Int, title: String): String {
-        val cx = 5486400L // ~15.2 cm width inside A4 margin
-        val cy = 3037000L // ~8.4 cm height (1120:620 ratio)
+    private fun docxEmbeddedImageParagraph(
+        rId: String,
+        docPrId: Int,
+        title: String,
+        cx: Long = 5486400L,
+        cy: Long = 3037000L
+    ): String {
         val safeTitle = escapeXml(title.ifBlank { "Chart" })
         return """<w:p><w:pPr><w:jc w:val="center"/><w:spacing w:before="100" w:after="140"/></w:pPr><w:r><w:drawing><wp:inline distT="0" distB="0" distL="0" distR="0"><wp:extent cx="$cx" cy="$cy"/><wp:docPr id="$docPrId" name="$safeTitle"/><a:graphic><a:graphicData uri="http://schemas.openxmlformats.org/drawingml/2006/picture"><pic:pic><pic:nvPicPr><pic:cNvPr id="$docPrId" name="$safeTitle"/><pic:cNvPicPr/></pic:nvPicPr><pic:blipFill><a:blip r:embed="$rId"/><a:stretch><a:fillRect/></a:stretch></pic:blipFill><pic:spPr><a:xfrm><a:off x="0" y="0"/><a:ext cx="$cx" cy="$cy"/></a:xfrm><a:prstGeom prst="rect"><a:avLst/></a:prstGeom></pic:spPr></pic:pic></a:graphicData></a:graphic></wp:inline></w:drawing></w:r></w:p>"""
     }
@@ -1073,12 +1476,27 @@ $relLines
         includeTimestampsInBody: Boolean = false,
         includeAnchorsAppendix: Boolean = false,
         includeAiStudyAppendix: Boolean = false,
-        highlightColorHex: String = ""
+        highlightColorHex: String = "",
+        target: ExportDocumentTarget = ExportDocumentTarget.SUMMARY_OUTLINE,
+        reading: ReadingStyle = ReadingStyle()
     ) {
-        val palette = resolveExportAccentPalette(highlightColorHex)
+        val isRecord = target == ExportDocumentTarget.LECTURE_RECORD
+        val attachmentsById = note.attachments.associateBy { it.id }
+        val renderedSlideIds = mutableSetOf<String>()
+        val palette = resolveExportAccentPalette(highlightColorHex).copy(reading = reading)
         val accentColorInt = Color.parseColor("#${palette.accentHex}")
         val strongColorInt = Color.parseColor("#${palette.strongHex}")
         val headerBgColorInt = Color.parseColor("#${palette.tableHeaderFillHex}")
+        val family = if (reading.serif) reading.resources?.getFont(com.kejipad.app.R.font.noto_serif_sc) ?: Typeface.SERIF else Typeface.SANS_SERIF
+        fun emphasize(text: SpannableStringBuilder, start: Int) {
+            fun applyStyle(value: Any) { text.setSpan(value, start, text.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE) }
+            if (reading.highlight == "marker" && reading.ink.isNotBlank()) {
+                applyStyle(android.text.style.BackgroundColorSpan(Color.parseColor("#" + reading.markerFill)))
+            } else {
+                applyStyle(ForegroundColorSpan(if (reading.ink.isBlank()) strongColorInt else Color.parseColor("#" + reading.ink)))
+                if (reading.highlight == "underline") applyStyle(android.text.style.UnderlineSpan())
+            }
+        }
         val pageWidth = 595
         val pageHeight = 842
         val marginX = 44f
@@ -1091,6 +1509,7 @@ $relLines
             var pageNum = 1
             var page = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
             var canvas = page.canvas
+            canvas.drawColor(Color.parseColor("#" + reading.paper))
             var curY = topMargin
 
             val footerPaint = Paint(Paint.ANTI_ALIAS_FLAG).apply {
@@ -1105,6 +1524,7 @@ $relLines
                 pageNum++
                 page = pdf.startPage(PdfDocument.PageInfo.Builder(pageWidth, pageHeight, pageNum).create())
                 canvas = page.canvas
+            canvas.drawColor(Color.parseColor("#" + reading.paper))
                 curY = topMargin
             }
 
@@ -1127,7 +1547,7 @@ $relLines
                     if (sp.text.isNotEmpty()) {
                         if (!defaultBold && sp.bold) {
                             ssb.setSpan(StyleSpan(Typeface.BOLD), start, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                            ssb.setSpan(ForegroundColorSpan(strongColorInt), start, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                            emphasize(ssb, start)
                         } else if (sp.code) {
                             ssb.setSpan(TypefaceSpan("monospace"), start, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
                             ssb.setSpan(ForegroundColorSpan(Color.parseColor("#0F766E")), start, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
@@ -1135,14 +1555,14 @@ $relLines
                     }
                 }
                 val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                    this.textSize = textSize
+                    this.textSize = textSize * reading.scale
                     this.color = colorInt
-                    this.typeface = if (defaultBold) Typeface.create(Typeface.DEFAULT, Typeface.BOLD) else Typeface.DEFAULT
+                    this.typeface = if (defaultBold) Typeface.create(family, Typeface.BOLD) else family
                 }
                 val availW = (contentWidth - indent).toInt().coerceAtLeast(100)
                 val layout = StaticLayout.Builder.obtain(ssb, 0, ssb.length, tp, availW)
                     .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                    .setLineSpacing(4f, 1.18f)
+                    .setLineSpacing(4f, 1.18f * reading.spacing)
                     .build()
 
                 val pageAvailableMax = bottomLimit - topMargin
@@ -1204,18 +1624,18 @@ $relLines
                             ssb.append(sp.text)
                             if (!isHeader && sp.bold && sp.text.isNotEmpty()) {
                                 ssb.setSpan(StyleSpan(Typeface.BOLD), st, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
-                                ssb.setSpan(ForegroundColorSpan(strongColorInt), st, ssb.length, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE)
+                                emphasize(ssb, st)
                             }
                         }
                         val tp = TextPaint(Paint.ANTI_ALIAS_FLAG).apply {
-                            textSize = if (isHeader) 10.5f else 10f
+                            textSize = (if (isHeader) 10.5f else 10f) * reading.scale
                             color = if (isHeader) strongColorInt else Color.parseColor("#1E293B")
-                            typeface = if (isHeader) Typeface.create(Typeface.DEFAULT, Typeface.BOLD) else Typeface.DEFAULT
+                            typeface = if (isHeader) Typeface.create(family, Typeface.BOLD) else family
                         }
                         val availW = (colWidths[colIdx] - cellPadX * 2).toInt().coerceAtLeast(24)
                         StaticLayout.Builder.obtain(ssb, 0, ssb.length, tp, availW)
                             .setAlignment(Layout.Alignment.ALIGN_NORMAL)
-                            .setLineSpacing(2f, 1.12f)
+                            .setLineSpacing(2f, 1.12f * reading.spacing)
                             .build()
                     }
                     val rowH = (layouts.maxOfOrNull { it.height } ?: 14) + cellPadY * 2
@@ -1243,21 +1663,62 @@ $relLines
                 }
 
                 val (headerLayouts, headerH) = buildRowLayouts(table.headers, isHeader = true)
-                val firstRowPair = table.rows.firstOrNull()?.let { buildRowLayouts(it, isHeader = false) }
-                val minTableBlockH = headerH + (firstRowPair?.second ?: 0f)
-                if (curY + minTableBlockH > bottomLimit && curY > topMargin) {
-                    finishPageAndStartNext()
+                // Split at each cell's own line boundary, including mixed font heights.
+                fun pagedRow(layouts: List<StaticLayout>, height: Float, header: Boolean, row: Int) {
+                    val repeatHead = !header && headerH < (bottomLimit - topMargin) / 2
+                    fun nextPage() {
+                        finishPageAndStartNext()
+                        if (repeatHead) drawRow(headerLayouts,headerH,true,-1)
+                    }
+                    if (curY + height > bottomLimit && curY > topMargin &&
+                        height <= bottomLimit - topMargin - (if (repeatHead) headerH else 0f)) nextPage()
+                    if (curY + height <= bottomLimit) {
+                        drawRow(layouts,height,header,row)
+                        return
+                    }
+                    val starts = IntArray(layouts.size)
+                    while (layouts.indices.any { starts[it] < layouts[it].lineCount }) {
+                        val available = bottomLimit - curY - 2 * cellPadY
+                        val ends = starts.copyOf()
+                        var h = 0
+                        layouts.forEachIndexed { i,l ->
+                            val top = l.getLineTop(starts[i])
+                            while (ends[i] < l.lineCount && l.getLineBottom(ends[i]) - top <= available) ends[i]++
+                            h = maxOf(h,l.getLineTop(ends[i])-top)
+                        }
+                        if (h == 0) {
+                            check(available < (bottomLimit-topMargin)/2) { "表格字号超出页面" }
+                            nextPage()
+                            continue
+                        }
+                        val y = curY
+                        val band = h + 2 * cellPadY
+                        if (header || row % 2 == 1) canvas.drawRect(marginX,y,marginX+contentWidth,y+band,
+                            if (header) headerBgPaint else altBgPaint)
+                        var x = marginX
+                        layouts.forEachIndexed { i,l ->
+                            val width = colWidths[i]
+                            canvas.drawRect(x,y,x+width,y+band,borderPaint)
+                            if (ends[i] > starts[i]) {
+                                val top = l.getLineTop(starts[i])
+                                canvas.save()
+                                canvas.clipRect(x,y+cellPadY,x+width,y+cellPadY+l.getLineTop(ends[i])-top)
+                                canvas.translate(x+cellPadX,y+cellPadY-top)
+                                l.draw(canvas)
+                                canvas.restore()
+                            }
+                            starts[i] = ends[i]
+                            x += width
+                        }
+                        curY += band
+                        if (layouts.indices.any { starts[it] < layouts[it].lineCount }) nextPage()
+                    }
                 }
                 curY += 2f
-                drawRow(headerLayouts, headerH, isHeader = true, rowIndex = -1)
-
-                table.rows.forEachIndexed { rIdx, rowCells ->
-                    val (rowLayouts, rowH) = buildRowLayouts(rowCells, isHeader = false)
-                    if (curY + rowH > bottomLimit) {
-                        finishPageAndStartNext()
-                        drawRow(headerLayouts, headerH, isHeader = true, rowIndex = -1)
-                    }
-                    drawRow(rowLayouts, rowH, isHeader = false, rowIndex = rIdx)
+                pagedRow(headerLayouts,headerH,true,-1)
+                table.rows.forEachIndexed { index, cells ->
+                    val (layouts,height) = buildRowLayouts(cells,false)
+                    pagedRow(layouts,height,false,index)
                 }
                 curY += 10f
             }
@@ -1368,9 +1829,58 @@ $relLines
                                 drawTextBlock(b.rawSource, 10f, Color.parseColor("#475569"), bold = false, spaceAfter = 6f)
                             }
                         }
+                        is MdBlock.LogicChain -> {
+                            b.steps.forEachIndexed { sIdx, step ->
+                                val titleLine = if (step.badge.isNotBlank()) "${step.badge} · ${step.title}" else step.title
+                                drawTextBlock(titleLine, 12f, accentColorInt, bold = true, indent = 4f, spaceAfter = 3f)
+                                step.items.forEach { item ->
+                                    val prefix = if (item.leadLabel.isNotBlank()) "•  ${item.leadLabel}：" else "•  "
+                                    drawTextBlock("$prefix${item.text}", 11f, Color.parseColor("#1E293B"), bold = false, indent = 16f + item.depth * 14f, spaceAfter = 3f)
+                                }
+                                if (sIdx < b.steps.lastIndex) curY += 4f
+                            }
+                            curY += 6f
+                        }
+                        is MdBlock.CodeBlock -> {
+                            drawTextBlock(b.code, 10f, Color.parseColor("#334155"), bold = false, indent = 10f, spaceAfter = 8f)
+                        }
                         is MdBlock.GeoGebra -> {
                             val txt = "[GeoGebra 交互图板] " + b.commands.joinToString("；")
                             drawTextBlock(txt, 10.5f, strongColorInt, bold = false, indent = 12f, spaceAfter = 6f)
+                        }
+                        is MdBlock.SlideImage -> {
+                            if (!isRecord) continue
+                            val att = attachmentsById[b.slideId]
+                            if (att != null) {
+                                renderedSlideIds.add(att.id)
+                                runCatching {
+                                    val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                                    val bmp = if (att.imagePath.isNotBlank() && File(att.imagePath).exists()) {
+                                        BitmapFactory.decodeFile(att.imagePath, opts)
+                                    } else null
+                                    if (bmp != null) {
+                                        try {
+                                            val maxImgW = contentWidth.toFloat()
+                                            val maxImgH = 260f
+                                            val scale = minOf(maxImgW / bmp.width.coerceAtLeast(1), maxImgH / bmp.height.coerceAtLeast(1), 1f)
+                                            val drawW = bmp.width * scale
+                                            val drawH = bmp.height * scale
+                                            if (curY + drawH + 14f > bottomLimit && curY > topMargin) {
+                                                finishPageAndStartNext()
+                                            }
+                                            val left = marginX + (contentWidth - drawW) / 2f
+                                            canvas.drawBitmap(bmp, null, RectF(left, curY, left + drawW, curY + drawH), null)
+                                            curY += drawH + 6f
+                                        } finally {
+                                            bmp.recycle()
+                                        }
+                                    }
+                                }
+                                drawTextBlock(buildSlideTagText(att, b.caption), 10.2f, accentColorInt, bold = true, indent = 8f, spaceAfter = 3f)
+                                drawTextBlock(buildSlideAnalysisText(att), 9.8f, Color.parseColor("#475569"), bold = false, indent = 8f, spaceAfter = 10f)
+                            } else if (b.caption.isNotBlank()) {
+                                drawTextBlock("[图片标签] ${b.caption}", 10.2f, accentColorInt, bold = true, indent = 8f, spaceAfter = 6f)
+                            }
                         }
                         is MdBlock.Table -> {
                             drawTableBlock(b)
@@ -1379,37 +1889,49 @@ $relLines
                 }
             }
 
-            drawTextBlock(note.title, 18f, Color.parseColor("#0F172A"), bold = true, spaceAfter = 6f)
+            val pdfTitle = if (isRecord) "${note.title}（课堂记录）" else "${note.title}（课程讲义）"
+            drawTextBlock(pdfTitle, 18f, Color.parseColor("#0F172A"), bold = true, spaceAfter = 6f)
             drawTextBlock("${note.courseName} · ${note.createdAtText} · ${note.room}", 10.5f, Color.parseColor("#64748B"), bold = false, spaceAfter = 14f)
 
-            val cleanedMd = cleanBodyForExport(note.summaryMarkdown, includeTimestampsInBody)
+            val rawBody = resolveTargetMarkdown(note, target)
+            val cleanedMd = if (isRecord) {
+                cleanBodyPreservingSlideLines(rawBody, includeTimestampsInBody)
+            } else {
+                cleanBodyForExport(rawBody, includeTimestampsInBody)
+            }
             drawMdBlocks(parseMarkdownBlocks(cleanedMd))
 
-            val validSlides = note.attachments.filter { it.imagePath.isNotBlank() && File(it.imagePath).exists() }
-            if (validSlides.isNotEmpty()) {
-                curY += 10f
-                drawTextBlock("课堂课件与板书插图（共 ${validSlides.size} 张）", 13.5f, accentColorInt, bold = true, spaceAfter = 8f)
-                validSlides.forEachIndexed { idx, att ->
-                    val label = "${idx + 1}. [${formatMmSs(att.timeSec)}] ${att.caption.ifBlank { "课堂课件" }}"
-                    drawTextBlock(label, 10.5f, Color.parseColor("#334155"), bold = true, spaceAfter = 4f)
-                    runCatching {
-                        val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
-                        val bmp = BitmapFactory.decodeFile(att.imagePath, opts) ?: return@runCatching
-                        try {
-                            val maxImgW = contentWidth.toFloat()
-                            val maxImgH = 260f
-                            val scale = minOf(maxImgW / bmp.width.coerceAtLeast(1), maxImgH / bmp.height.coerceAtLeast(1), 1f)
-                            val drawW = bmp.width * scale
-                            val drawH = bmp.height * scale
-                            if (curY + drawH + 10f > bottomLimit && curY > topMargin) {
-                                finishPageAndStartNext()
+            if (isRecord) {
+                val remainingSlides = note.attachments.filter { it.id !in renderedSlideIds }
+                if (remainingSlides.isNotEmpty()) {
+                    curY += 10f
+                    drawTextBlock("未在正文定位的课堂图片补充（共 ${remainingSlides.size} 张）", 13.5f, accentColorInt, bold = true, spaceAfter = 8f)
+                    remainingSlides.sortedBy { it.timeSec }.forEach { att ->
+                        runCatching {
+                            val opts = BitmapFactory.Options().apply { inSampleSize = 2 }
+                            val bmp = if (att.imagePath.isNotBlank() && File(att.imagePath).exists()) {
+                                BitmapFactory.decodeFile(att.imagePath, opts)
+                            } else null
+                            if (bmp != null) {
+                                try {
+                                    val maxImgW = contentWidth.toFloat()
+                                    val maxImgH = 260f
+                                    val scale = minOf(maxImgW / bmp.width.coerceAtLeast(1), maxImgH / bmp.height.coerceAtLeast(1), 1f)
+                                    val drawW = bmp.width * scale
+                                    val drawH = bmp.height * scale
+                                    if (curY + drawH + 14f > bottomLimit && curY > topMargin) {
+                                        finishPageAndStartNext()
+                                    }
+                                    val left = marginX + (contentWidth - drawW) / 2f
+                                    canvas.drawBitmap(bmp, null, RectF(left, curY, left + drawW, curY + drawH), null)
+                                    curY += drawH + 6f
+                                } finally {
+                                    bmp.recycle()
+                                }
                             }
-                            val left = marginX + (contentWidth - drawW) / 2f
-                            canvas.drawBitmap(bmp, null, RectF(left, curY, left + drawW, curY + drawH), null)
-                            curY += drawH + 10f
-                        } finally {
-                            bmp.recycle()
                         }
+                        drawTextBlock(buildSlideTagText(att, att.caption), 10.2f, accentColorInt, bold = true, indent = 8f, spaceAfter = 3f)
+                        drawTextBlock(buildSlideAnalysisText(att), 9.8f, Color.parseColor("#475569"), bold = false, indent = 8f, spaceAfter = 10f)
                     }
                 }
             }
@@ -1417,7 +1939,7 @@ $relLines
             if (includeAnchorsAppendix && note.anchors.isNotEmpty()) {
                 curY += 8f
                 drawTextBlock("课堂重点时间戳", 13.5f, Color.parseColor("#B45309"), bold = true, spaceAfter = 6f)
-                note.anchors.forEach { a ->
+                note.anchors.filterNot { it.isAutomatic() }.forEach { a ->
                     drawTextBlock("[${formatMmSs(a.timeSec)}]  ${stripResidualSymbols(a.label)}", 11f, Color.parseColor("#334155"), bold = false, indent = 12f, spaceAfter = 4f)
                 }
             }
@@ -1448,27 +1970,35 @@ $relLines
     }
 
     private fun docxParagraph(
+        reading: ReadingStyle,
         spans: List<InlineSpan>,
         fontSizeHalfPt: Int = 22,
         colorHex: String = "1E293B",
         leftIndentTwips: Int = 0,
         spaceBefore: Int = 0,
-        spaceAfter: Int = 80
+        spaceAfter: Int = 80,
+        body: Boolean = false
     ): String {
         val runs = spans.joinToString("") { span ->
             val rPr = buildString {
                 append("<w:rPr>")
+                val emphasis = body && span.bold && reading.ink.isNotBlank()
+                val ink = if (emphasis && reading.highlight != "marker") reading.ink else colorHex
+                val size = (fontSizeHalfPt * reading.scale + 0.5f).toInt()
+                val west = if (reading.serif) "Times New Roman" else "Calibri"
+                val east = if (reading.serif) "Noto Serif SC" else "微软雅黑"
+                append("""<w:rFonts w:ascii="$west" w:hAnsi="$west" w:eastAsia="$east" w:hint="eastAsia" w:cs="$west"/>""")
                 if (span.bold) append("<w:b/>")
                 if (span.math) append("<w:i/>")
-                append("<w:color w:val=\"$colorHex\"/>")
-                append("<w:sz w:val=\"$fontSizeHalfPt\"/>")
-                append("<w:szCs w:val=\"$fontSizeHalfPt\"/>")
+                append("""<w:color w:val="$ink"/><w:sz w:val="$size"/><w:szCs w:val="$size"/>""")
+                if (emphasis && reading.highlight == "underline") append("""<w:u w:val="single" w:color="$ink"/>""")
+                if (emphasis && reading.highlight == "marker") append("""<w:shd w:val="clear" w:fill="${reading.markerFill}"/>""")
                 append("</w:rPr>")
             }
             "<w:r>$rPr<w:t xml:space=\"preserve\">${escapeXml(span.text)}</w:t></w:r>"
         }
         val indentXml = if (leftIndentTwips > 0) "<w:ind w:left=\"$leftIndentTwips\"/>" else ""
-        return """<w:p><w:pPr><w:spacing w:before="$spaceBefore" w:after="$spaceAfter" w:line="320" w:lineRule="auto"/>$indentXml</w:pPr>$runs</w:p>"""
+        return """<w:p><w:pPr><w:spacing w:before="$spaceBefore" w:after="$spaceAfter" w:line="${(320 * reading.spacing).toInt()}" w:lineRule="auto"/>$indentXml</w:pPr>$runs</w:p>"""
     }
 
     private fun docxTable(table: MdBlock.Table, palette: ExportAccentPalette = resolveExportAccentPalette("")): String {
@@ -1492,7 +2022,8 @@ $relLines
                 else -> ""
             }
             val effectiveSpans = if (isHeader) spans.map { it.copy(bold = true) } else spans
-            val pXml = docxParagraph(
+            val pXml = docxParagraph(palette.reading,
+                body = !isHeader,
                 spans = effectiveSpans.ifEmpty { listOf(InlineSpan("")) },
                 fontSizeHalfPt = if (isHeader) 20 else 19,
                 colorHex = if (isHeader) palette.strongHex else "1E293B",

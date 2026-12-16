@@ -1,0 +1,11 @@
+<resources>
+    <string name="widget_agenda_name">课记 · 今日课表</string>
+    <string name="widget_agenda_description">小卡片看下一节，拉宽看今天还剩几节课</string>
+    <string name="widget_pick_label">下一节 · 明天</string>
+    <string name="widget_pick_time">08:00</string>
+    <string name="widget_pick_title">高等数学</string>
+    <string name="widget_today_label">今天</string>
+    <string name="widget_record_idle">录音台</string>
+    <string name="widget_record_local">课堂录音</string>
+    <string name="widget_enter">打开</string>
+</resources>

@@ -5,7 +5,7 @@
     android:layout_height="match_parent"
     android:background="@drawable/widget_bg"
     android:orientation="vertical"
-    android:padding="12dp">
+    android:padding="16dp">
 
     <!-- 顶栏：学期周次 + 下节自动录提示 + 刷新 -->
     <LinearLayout
@@ -29,7 +29,7 @@
                 android:maxLines="1"
                 android:text="@string/widget_default_title"
                 android:textColor="#0F172A"
-                android:textSize="14sp"
+                android:textSize="18sp"
                 android:textStyle="bold" />
 
             <TextView
@@ -38,8 +38,8 @@
                 android:layout_height="wrap_content"
                 android:ellipsize="end"
                 android:maxLines="1"
-                android:text="@string/widget_default_subtitle"
-                android:textColor="#2563EB"
+                android:layout_marginTop="4dp" android:text="@string/widget_default_subtitle"
+                android:textColor="#087F78"
                 android:textSize="12sp" />
         </LinearLayout>
 
@@ -65,7 +65,7 @@
         android:layout_height="0dp"
         android:layout_weight="1"
         android:divider="@android:color/transparent"
-        android:dividerHeight="6dp"
+        android:dividerHeight="2dp"
         android:scrollbars="none" />
 
     <TextView

@@ -1,5 +1,9 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiRadius
+import androidx.lifecycle.lifecycleScope
+import kotlinx.coroutines.flow.first
+import kotlinx.coroutines.launch
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -67,7 +71,6 @@ class PreClassAlertActivity : ComponentActivity() {
         pendingStartCourse = null
         if (granted && pending != null) {
             launchRecordingService(pending, isAuto = false)
-            finish()
         } else {
             RecordingSessionManager.setError("未授予麦克风权限，无法开启课堂录音")
             Toast.makeText(this, "请授予麦克风权限后再开录", Toast.LENGTH_LONG).show()
@@ -112,9 +115,10 @@ class PreClassAlertActivity : ComponentActivity() {
                     },
                     onCancelToday = {
                         if (course != null) {
-                            AppRepository.markCourseSkippedThisWeek(this, course.id)
+                            ClassAlarmScheduler.markCourseSkippedForDate(this, course.id)
+                            ClassAlarmScheduler.rescheduleAll(this)
                         }
-                        Toast.makeText(this, "已手动取消本次自动录音", Toast.LENGTH_SHORT).show()
+                        Toast.makeText(this, "已取消今天这节课的自动录音", Toast.LENGTH_SHORT).show()
                         finish()
                     }
                 )
@@ -172,10 +176,13 @@ class PreClassAlertActivity : ComponentActivity() {
             return
         }
         launchRecordingService(target, isAuto)
-        finish()
     }
 
+    private var launching = false
     private fun launchRecordingService(target: CourseItem, isAuto: Boolean) {
+        if (launching) return
+        if (RecordingSessionManager.state.value.isRecording) { finish(); return }
+        launching = true
         val settings = AppRepository.settings.value
         val mergedEnd = ClassAlarmScheduler.resolveMergedEndTime(
             course = target,
@@ -184,7 +191,7 @@ class PreClassAlertActivity : ComponentActivity() {
             mergeEnabled = settings.mergeConsecutiveClasses
         )
         val mergedNote = if (mergedEnd != target.endTime) "连堂已自动合并至 $mergedEnd" else "下课自动停止"
-        ClassRecordingService.startRecording(
+        val submitted = ClassRecordingService.startRecording(
             context = this,
             courseId = target.id,
             courseName = target.name,
@@ -193,13 +200,20 @@ class PreClassAlertActivity : ComponentActivity() {
             endTime = mergedEnd,
             scheduleDesc = "授课教师：${target.teacher} · 定时：${target.startTime}-$mergedEnd（$mergedNote）"
         )
-        if (!isAuto) {
+        if (submitted && !isAuto) {
             startActivity(
                 Intent(this, MainActivity::class.java).apply {
                     flags = Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP
                     putExtra(MainActivity.EXTRA_INITIAL_TAB, 2)
                 }
             )
+        }
+        // Keep the visible activity until Android has promoted the microphone service.
+        lifecycleScope.launch {
+            if (submitted) kotlinx.coroutines.withTimeoutOrNull(8000L) {
+                RecordingSessionManager.state.first { it.isRecording || it.lastError != null }
+            }
+            finish()
         }
     }
 }
@@ -233,8 +247,8 @@ fun PreClassAlertDialogContent(
             .widthIn(max = 500.dp)
             .fillMaxWidth()
             .padding(16.dp),
-        shape = RoundedCornerShape(24.dp),
-        tonalElevation = 8.dp,
+        shape = RoundedCornerShape(KeJiRadius.Container),
+        tonalElevation = 0.dp,
         shadowElevation = 12.dp,
         color = MaterialTheme.colorScheme.surface
     ) {
@@ -329,21 +343,21 @@ fun PreClassAlertDialogContent(
                 Button(
                     onClick = { onStartNow(false) },
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(KeJiRadius.Control)
                 ) {
                     Text("立即开始", fontWeight = FontWeight.SemiBold)
                 }
                 OutlinedButton(
                     onClick = onDelay,
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp)
+                    shape = RoundedCornerShape(KeJiRadius.Control)
                 ) {
                     Text("延后 3 分钟")
                 }
                 OutlinedButton(
                     onClick = onCancelToday,
                     modifier = Modifier.weight(1f),
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Control),
                     colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
                 ) {
                     Text("取消本次")

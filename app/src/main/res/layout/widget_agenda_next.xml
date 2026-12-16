@@ -1,0 +1,31 @@
+<?xml version="1.0" encoding="utf-8"?>
+<LinearLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:gravity="center_vertical"
+    android:orientation="vertical"
+    android:paddingHorizontal="12dp"
+    android:paddingVertical="8dp"
+    android:background="@drawable/widget_bg">
+    <TextView android:id="@+id/agenda_label"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+        android:importantForAccessibility="no"
+        android:text="@string/widget_pick_label" android:textColor="@color/widget_muted" android:textSize="12sp"/>
+    <TextView android:id="@+id/agenda_time"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="4dp"
+        android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+        android:importantForAccessibility="no"
+        android:text="@string/widget_pick_time" android:textColor="@color/widget_accent"
+        android:fontFamily="sans-serif-medium" android:fontFeatureSettings="tnum"
+        android:textSize="27sp"/>
+    <TextView android:id="@+id/agenda_title"
+        android:layout_width="match_parent" android:layout_height="wrap_content"
+        android:layout_marginTop="3dp"
+        android:maxLines="1" android:ellipsize="end" android:includeFontPadding="false"
+        android:importantForAccessibility="no"
+        android:text="@string/widget_pick_title" android:textColor="@color/widget_ink"
+        android:fontFamily="sans-serif-medium" android:textSize="16sp"/>
+</LinearLayout>

@@ -1,6 +1,7 @@
 package com.kejipad.remotecam.protocol
 
 import java.io.File
+import java.security.MessageDigest
 import java.util.UUID
 
 data class RemoteCaptureSession(
@@ -31,14 +32,46 @@ class RemoteCaptureSessionStore(
     private val onIncomingRequest: (RemoteCaptureSession) -> Unit = {},
     private val onSessionChanged: (RemoteCaptureSession?) -> Unit = {}
 ) {
+    @Volatile var phoneLocked: () -> Boolean = { false }
+    @Volatile var notificationsAvailable: () -> Boolean = { true }
     private val lock = Any()
     private val sessions = LinkedHashMap<String, RemoteCaptureSession>()
     private var activeRequestId: String? = null
+    private var failedPinAttempts = 0
+    private var pinLockedUntilMillis = 0L
 
     fun verifyPin(candidatePin: String): Boolean {
         val expected = pinProvider().trim()
         val actual = candidatePin.trim()
-        return expected.isNotEmpty() && expected == actual
+        synchronized(lock) {
+            val now = clockMillis()
+            if (pinLockedUntilMillis > now) {
+                return false
+            }
+            if (expected.isEmpty() || actual.isEmpty()) {
+                return false
+            }
+            val ok = MessageDigest.isEqual(
+                expected.toByteArray(Charsets.UTF_8),
+                actual.toByteArray(Charsets.UTF_8)
+            )
+            if (ok) {
+                failedPinAttempts = 0
+                pinLockedUntilMillis = 0L
+            } else {
+                failedPinAttempts++
+                if (failedPinAttempts >= MAX_PIN_ATTEMPTS) {
+                    pinLockedUntilMillis = now + PIN_LOCK_DURATION_MS
+                    failedPinAttempts = 0
+                }
+            }
+            return ok
+        }
+    }
+
+    fun remainingPinLockSeconds(): Long = synchronized(lock) {
+        val rem = pinLockedUntilMillis - clockMillis()
+        if (rem > 0L) (rem + 999L) / 1000L else 0L
     }
 
     fun createRequest(
@@ -49,7 +82,9 @@ class RemoteCaptureSessionStore(
         requestedId: String = ""
     ): Result<RemoteCaptureSession> {
         if (!verifyPin(pin)) {
-            return Result.failure(SecurityException("配对码不正确"))
+            val lockSec = remainingPinLockSeconds()
+            val msg = if (lockSec > 0L) "配对码错误次数过多，请 ${lockSec} 秒后再试" else "配对码不正确"
+            return Result.failure(SecurityException(msg))
         }
         val created: RemoteCaptureSession
         synchronized(lock) {
@@ -82,8 +117,9 @@ class RemoteCaptureSessionStore(
             activeRequestId = safeId
         }
         onIncomingRequest(created)
-        onSessionChanged(created)
-        return Result.success(created)
+        val latest = getSession(created.requestId) ?: created
+        onSessionChanged(latest)
+        return Result.success(latest)
     }
 
     fun getSession(requestId: String): RemoteCaptureSession? {
@@ -142,10 +178,11 @@ class RemoteCaptureSessionStore(
     fun completeWithImageFile(requestId: String, imageFile: File, takenWallMillis: Long): RemoteCaptureSession? {
         val updated: RemoteCaptureSession?
         synchronized(lock) {
-            val cur = sessions[requestId] ?: return null
-            if (cur.state == RemoteCaptureState.CANCELLED || cur.state == RemoteCaptureState.REJECTED) {
-                deleteTempFileQuietly(imageFile)
-                return cur
+            pruneExpiredLocked()
+            val cur = sessions[requestId]
+            if (cur == null || cur.state != RemoteCaptureState.CAPTURING || activeRequestId != requestId) {
+                if (cur?.imageFile != imageFile) deleteTempFileQuietly(imageFile)
+                return null
             }
             updated = cur.copy(
                 state = RemoteCaptureState.READY,
@@ -163,7 +200,9 @@ class RemoteCaptureSessionStore(
     fun failRequest(requestId: String, errorMessage: String): RemoteCaptureSession? {
         val updated: RemoteCaptureSession?
         synchronized(lock) {
+            pruneExpiredLocked()
             val cur = sessions[requestId] ?: return null
+            if (cur.state != RemoteCaptureState.CAPTURING && cur.state != RemoteCaptureState.PENDING_CONFIRM) return cur
             deleteTempFileQuietly(cur.imageFile)
             updated = cur.copy(
                 state = RemoteCaptureState.FAILED,
@@ -255,5 +294,10 @@ class RemoteCaptureSessionStore(
     private fun deleteTempFileQuietly(file: File?) {
         if (file == null) return
         runCatching { if (file.exists()) file.delete() }
+    }
+
+    companion object {
+        const val MAX_PIN_ATTEMPTS = 5
+        const val PIN_LOCK_DURATION_MS = 60_000L
     }
 }

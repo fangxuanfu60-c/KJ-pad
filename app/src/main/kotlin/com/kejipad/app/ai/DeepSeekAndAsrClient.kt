@@ -33,6 +33,16 @@ object DeepSeekAndAsrClient {
             get() = if (promptTokens > 0) ((cacheHitTokens.toLong() * 100L) / promptTokens).toInt().coerceIn(0, 100) else 0
     }
 
+    enum class ClassroomWebSearchState {
+        DISABLED,
+        ALLOWED,
+        SEARCHING,
+        COMPLETED_NATIVE,
+        COMPLETED_TAVILY,
+        NOT_TRIGGERED,
+        FAILED
+    }
+
     internal data class ClassroomSseChunk(
         val contentDelta: String = "",
         val reasoningDelta: String = "",
@@ -40,7 +50,10 @@ object DeepSeekAndAsrClient {
         val citations: List<InClassWebCitation> = emptyList(),
         val serverToolCallsJson: String? = null,
         val usage: ClassroomUsageStats? = null,
-        val isDone: Boolean = false
+        val isDone: Boolean = false,
+        val hasNativeSearchSignal: Boolean = false,
+        val isSearchingSignal: Boolean = false,
+        val answerModelId: String? = null
     )
 
     data class ClassroomStreamResult(
@@ -48,7 +61,11 @@ object DeepSeekAndAsrClient {
         val citations: List<InClassWebCitation>,
         val serverToolCallsJson: String?,
         val fullReasoning: String = "",
-        val usage: ClassroomUsageStats = ClassroomUsageStats()
+        val usage: ClassroomUsageStats = ClassroomUsageStats(),
+        val webSearchActive: Boolean = false,
+        val webSearchState: ClassroomWebSearchState = ClassroomWebSearchState.DISABLED,
+        val webSearchNotice: String? = null,
+        val answerModelId: String? = null
     )
 
     data class ManualCutQuestionOption(
@@ -104,9 +121,14 @@ object DeepSeekAndAsrClient {
         settings: AppSettings,
         courseKeywords: String,
         existingTaskId: String = "",
-        onTaskSubmitted: ((String) -> Unit)? = null
+        onTaskSubmitted: ((String) -> Unit)? = null,
+        onProgress: (Int) -> Unit = {},
+        checkpoint: File? = null,
+        onBlankPart: (Int) -> Unit = {},
+        onBlankRange: ((BlankAsrRange) -> Unit)? = null,
+        onTimestampedResult: () -> Unit = {}
     ): Result<List<TranscriptSegment>> =
-        CloudAsrClient.transcribeAudio(audioFile, settings, courseKeywords, existingTaskId, onTaskSubmitted)
+        CloudAsrClient.transcribeAudio(audioFile, settings, courseKeywords, existingTaskId, onTaskSubmitted, onProgress, checkpoint, onBlankPart, onBlankRange, onTimestampedResult)
 
     suspend fun testAsrConnection(settings: AppSettings): Result<String> =
         CloudAsrClient.testAsrConnection(settings)
@@ -131,20 +153,38 @@ object DeepSeekAndAsrClient {
     internal fun formatSlidesOcrBlock(attachments: List<SlideAttachment>): String =
         ClassroomAskClient.formatSlidesOcrBlock(attachments)
 
+    suspend fun ensureSlideAttachmentsAnalyzed(
+        attachments: List<SlideAttachment>,
+        courseName: String,
+        keywords: String,
+        transcriptSegments: List<TranscriptSegment>,
+        referenceDayMillis: Long?,
+        settings: AppSettings
+    ): List<SlideAttachment> = ClassroomAskClient.ensureSlideAttachmentsAnalyzed(
+        attachments = attachments,
+        courseName = courseName,
+        keywords = keywords,
+        transcriptSegments = transcriptSegments,
+        referenceDayMillis = referenceDayMillis,
+        settings = settings
+    )
+
     suspend fun summarizeWithDeepSeek(
         courseName: String,
         keywords: String,
         transcriptText: String,
         bookmarks: List<BookmarkAnchor>,
         settings: AppSettings,
-        ocrNotesBlock: String = ""
+        ocrNotesBlock: String = "",
+        savedQaBlock: String = ""
     ): Result<String> = ClassroomAskClient.summarizeWithDeepSeek(
         courseName = courseName,
         keywords = keywords,
         transcriptText = transcriptText,
         bookmarks = bookmarks,
         settings = settings,
-        ocrNotesBlock = ocrNotesBlock
+        ocrNotesBlock = ocrNotesBlock,
+        savedQaBlock = savedQaBlock
     )
 
     suspend fun generateLectureRecordWithDeepSeek(
@@ -153,14 +193,16 @@ object DeepSeekAndAsrClient {
         transcriptText: String,
         bookmarks: List<BookmarkAnchor>,
         settings: AppSettings,
-        ocrNotesBlock: String = ""
+        ocrNotesBlock: String = "",
+        savedQaBlock: String = ""
     ): Result<String> = ClassroomAskClient.generateLectureRecordWithDeepSeek(
         courseName = courseName,
         keywords = keywords,
         transcriptText = transcriptText,
         bookmarks = bookmarks,
         settings = settings,
-        ocrNotesBlock = ocrNotesBlock
+        ocrNotesBlock = ocrNotesBlock,
+        savedQaBlock = savedQaBlock
     )
 
     suspend fun generateDualLectureDocuments(
@@ -170,7 +212,11 @@ object DeepSeekAndAsrClient {
         bookmarks: List<BookmarkAnchor>,
         settings: AppSettings,
         ocrNotesBlock: String = "",
-        onRecordDone: (suspend (Result<String>) -> Unit)? = null
+        savedQaBlock: String = "",
+        onRecordDone: (suspend (Result<String>) -> Unit)? = null,
+        checkpoint: java.io.File? = null,
+        progress: suspend (String) -> Unit = {},
+        onlyRecord: Boolean = false, onlySummary: Boolean = false
     ): DualLectureOutput = ClassroomAskClient.generateDualLectureDocuments(
         courseName = courseName,
         keywords = keywords,
@@ -178,7 +224,8 @@ object DeepSeekAndAsrClient {
         bookmarks = bookmarks,
         settings = settings,
         ocrNotesBlock = ocrNotesBlock,
-        onRecordDone = onRecordDone
+        savedQaBlock = savedQaBlock,
+        onRecordDone = onRecordDone, checkpoint = checkpoint, progress = progress, onlyRecord = onlyRecord, onlySummary = onlySummary
     )
 
     suspend fun parseScheduleWithDeepSeek(
@@ -251,9 +298,16 @@ object DeepSeekAndAsrClient {
         baseUrl: String,
         model: String,
         tavilyApiKey: String,
-        enableWebSearch: Boolean
+        enableWebSearch: Boolean,
+        preferTavilyWhenConfigured: Boolean = false
     ): ClassroomWebSearchMode =
-        ClassroomAskClient.resolveClassroomWebSearchMode(baseUrl, model, tavilyApiKey, enableWebSearch)
+        ClassroomAskClient.resolveClassroomWebSearchMode(
+            baseUrl = baseUrl,
+            model = model,
+            tavilyApiKey = tavilyApiKey,
+            enableWebSearch = enableWebSearch,
+            preferTavilyWhenConfigured = preferTavilyWhenConfigured
+        )
 
     suspend fun streamClassroomAskWithDeepSeek(
         question: String,
@@ -266,9 +320,12 @@ object DeepSeekAndAsrClient {
         enableThinking: Boolean = false,
         compactFloatingMode: Boolean = false,
         onStatusUpdate: (String) -> Unit = {},
+        onWebSearchState: (ClassroomWebSearchState) -> Unit = {},
+        onResetStream: () -> Unit = {},
         onReasoningDelta: (String) -> Unit = {},
         onContentDelta: (String) -> Unit = {},
-        webSearchQuery: String = ""
+        webSearchQuery: String = "",
+        onAnswerModel: (String) -> Unit = {}
     ): Result<ClassroomStreamResult> = ClassroomAskClient.streamClassroomAskWithDeepSeek(
         question = question,
         courseName = courseName,
@@ -280,9 +337,12 @@ object DeepSeekAndAsrClient {
         enableThinking = enableThinking,
         compactFloatingMode = compactFloatingMode,
         onStatusUpdate = onStatusUpdate,
+        onWebSearchState = onWebSearchState,
+        onResetStream = onResetStream,
         onReasoningDelta = onReasoningDelta,
         onContentDelta = onContentDelta,
-        webSearchQuery = webSearchQuery
+        webSearchQuery = webSearchQuery,
+        onAnswerModel = onAnswerModel
     )
 
     // ---- Tavily 联网检索 ----

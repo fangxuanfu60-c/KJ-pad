@@ -1,6 +1,15 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
+}
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+  if (keystorePropsFile.exists()) {
+    keystorePropsFile.inputStream().use { load(it) }
+  }
 }
 
 android {
@@ -15,11 +24,25 @@ android {
     versionName = "1.0.0"
   }
 
+  signingConfigs {
+    if (keystorePropsFile.exists()) {
+      create("release") {
+        val sf = keystoreProps.getProperty("storeFile")?.trim().orEmpty()
+        if (sf.isNotEmpty()) {
+          storeFile = rootProject.file(sf)
+        }
+        storePassword = keystoreProps.getProperty("storePassword")
+        keyAlias = keystoreProps.getProperty("keyAlias")
+        keyPassword = keystoreProps.getProperty("keyPassword")
+      }
+    }
+  }
+
   buildTypes {
     release {
       isMinifyEnabled = true
       isShrinkResources = true
-      signingConfig = signingConfigs.getByName("debug")
+      signingConfigs.findByName("release")?.let { signingConfig = it }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
     }
   }

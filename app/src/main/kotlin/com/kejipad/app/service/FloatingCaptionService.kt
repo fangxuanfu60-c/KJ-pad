@@ -46,6 +46,7 @@ class FloatingCaptionService : Service() {
     private var collapsedPill: LinearLayout? = null
     private var expandedCard: LinearLayout? = null
     private var pillDotView: View? = null
+    private var pillTextView: TextView? = null
     private var cardHeaderTime: TextView? = null
     private var questionBanner: LinearLayout? = null
     private var questionTextView: TextView? = null
@@ -57,6 +58,7 @@ class FloatingCaptionService : Service() {
     private var isExpanded = false
     private var currentActiveQuestion: LiveFeedItem? = null
     private var dismissedQuestionId: String? = null
+    private var snapAnimator: android.animation.ValueAnimator? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -244,7 +246,7 @@ class FloatingCaptionService : Service() {
             gravity = Gravity.CENTER_VERTICAL
         }
         val aiStatusTxt = TextView(this).apply {
-            text = "DeepSeek V4.1 速答"
+            text = "随堂速答"
             setTextColor(Color.parseColor("#93C5FD"))
             setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
             setTypeface(typeface, android.graphics.Typeface.BOLD)
@@ -330,6 +332,11 @@ class FloatingCaptionService : Service() {
         container.addView(pill)
 
         val dm = resources.displayMetrics
+        val posPrefs = getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE)
+        val defaultX = (dm.widthPixels - dp(96)).coerceAtLeast(16)
+        val defaultY = (dm.heightPixels * 0.65f).toInt()
+        val savedX = if (posPrefs.contains("x")) posPrefs.getInt("x", defaultX) else defaultX
+        val savedY = if (posPrefs.contains("y")) posPrefs.getInt("y", defaultY) else defaultY
         val lp = WindowManager.LayoutParams(
             WindowManager.LayoutParams.WRAP_CONTENT,
             WindowManager.LayoutParams.WRAP_CONTENT,
@@ -338,8 +345,8 @@ class FloatingCaptionService : Service() {
             PixelFormat.TRANSLUCENT
         ).apply {
             gravity = Gravity.TOP or Gravity.START
-            x = (dm.widthPixels - dp(84)).coerceAtLeast(16)
-            y = (dm.heightPixels * 0.65f).toInt()
+            x = savedX.coerceIn(0, (dm.widthPixels - dp(56)).coerceAtLeast(0))
+            y = savedY.coerceIn(dp(24), (dm.heightPixels - dp(56)).coerceAtLeast(dp(24)))
         }
 
         attachDragAndTap(pill, lp, onTap = {
@@ -354,6 +361,7 @@ class FloatingCaptionService : Service() {
         collapsedPill = pill
         expandedCard = card
         pillDotView = dot
+        pillTextView = pillTxt
         cardHeaderTime = timerTxt
         questionBanner = qBanner
         questionTextView = qTextView
@@ -379,6 +387,8 @@ class FloatingCaptionService : Service() {
         target.setOnTouchListener { _, event ->
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
+                    snapAnimator?.cancel()
+                    snapAnimator = null
                     downRawX = event.rawX
                     downRawY = event.rawY
                     startX = lp.x
@@ -400,6 +410,8 @@ class FloatingCaptionService : Service() {
                 MotionEvent.ACTION_UP -> {
                     if (!moved) {
                         onTap?.invoke()
+                    } else {
+                        snapFloatingToNearestEdge(lp)
                     }
                     true
                 }
@@ -409,19 +421,34 @@ class FloatingCaptionService : Service() {
     }
 
     private fun applyExpandState() {
-        expandedCard?.visibility = if (isExpanded) View.VISIBLE else View.GONE
+        val card = expandedCard ?: return
+        card.animate().cancel()
+        if (isExpanded) {
+            if (card.visibility != View.VISIBLE) {
+                card.alpha = 0f
+                card.translationY = -dp(6).toFloat()
+            }
+            card.visibility = View.VISIBLE
+            card.animate().alpha(1f).translationY(0f).setDuration(155L).start()
+        } else {
+            card.animate().alpha(0f).translationY(-dp(6).toFloat()).setDuration(105L)
+                .withEndAction { if (!isExpanded) card.visibility = View.GONE }.start()
+        }
     }
 
     private fun observeSession() {
         scope.launch {
             RecordingSessionManager.state.collectLatest { st ->
-                val mm = st.elapsedSec / 60
-                val ss = st.elapsedSec % 60
-                val baseTime = String.format(Locale.US, "%02d:%02d", mm, ss)
+                val baseTime = formatElapsedForPill(st.elapsedSec)
                 cardHeaderTime?.text = if (st.isPaused && st.nextAutoResumeAtMillis > 0L) {
                     "$baseTime · ${st.nextAutoResumeLabel}续录"
                 } else {
                     baseTime
+                }
+                pillTextView?.text = when {
+                    !st.isRecording -> "记"
+                    st.isPaused -> "暂停 $baseTime"
+                    else -> baseTime
                 }
                 pillDotView?.background = roundedBg(
                     when {
@@ -444,7 +471,7 @@ class FloatingCaptionService : Service() {
 
                 if (st.floatingAiVisible) {
                     aiResultBox?.visibility = View.VISIBLE
-                    aiStatusView?.text = st.floatingAiStatus.ifBlank { "DeepSeek V4.1 速答" }
+                    aiStatusView?.text = st.floatingAiStatus.ifBlank { "随堂速答" }
                     val cleanAnswer = st.floatingAiAnswer
                         .replace("**", "")
                         .replace("### ", "")
@@ -475,7 +502,52 @@ class FloatingCaptionService : Service() {
         }
     }
 
+    private fun snapFloatingToNearestEdge(lp: WindowManager.LayoutParams) {
+        val dm = resources.displayMetrics
+        val viewW = rootView?.width?.takeIf { it > 0 } ?: dp(96)
+        val margin = dp(8)
+        val leftX = margin
+        val rightX = (dm.widthPixels - viewW - margin).coerceAtLeast(margin)
+        val targetX = if (lp.x + viewW / 2 < dm.widthPixels / 2) leftX else rightX
+        val clampedY = lp.y.coerceIn(dp(24), (dm.heightPixels - dp(56)).coerceAtLeast(dp(24)))
+        lp.y = clampedY
+        if (abs(lp.x - targetX) <= 2) {
+            lp.x = targetX
+            runCatching { windowManager.updateViewLayout(rootView, lp) }
+            getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE)
+                .edit().putInt("x", targetX).putInt("y", clampedY).apply()
+            return
+        }
+        snapAnimator?.cancel()
+        snapAnimator = android.animation.ValueAnimator.ofInt(lp.x, targetX).apply {
+            duration = 240L
+            interpolator = android.view.animation.DecelerateInterpolator(1.8f)
+            addUpdateListener { anim ->
+                lp.x = anim.animatedValue as Int
+                runCatching { windowManager.updateViewLayout(rootView, lp) }
+            }
+            addListener(object : android.animation.AnimatorListenerAdapter() {
+                private var cancelled = false
+                override fun onAnimationCancel(animation: android.animation.Animator) {
+                    cancelled = true
+                }
+                override fun onAnimationEnd(animation: android.animation.Animator) {
+                    if (!cancelled) {
+                        lp.x = targetX
+                        runCatching { windowManager.updateViewLayout(rootView, lp) }
+                        getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE)
+                            .edit().putInt("x", targetX).putInt("y", clampedY).apply()
+                    }
+                    if (snapAnimator === animation) snapAnimator = null
+                }
+            })
+            start()
+        }
+    }
+
     override fun onDestroy() {
+        snapAnimator?.cancel()
+        snapAnimator = null
         scope.cancel()
         runCatching { rootView?.let { windowManager.removeView(it) } }
         rootView = null
@@ -498,8 +570,21 @@ class FloatingCaptionService : Service() {
     companion object {
         private const val ACTION_STOP = "com.kejipad.app.FLOAT_STOP"
         private const val ACTION_TOGGLE_EXPAND = "com.kejipad.app.FLOAT_TOGGLE_EXPAND"
+        private const val PREFS_FLOATING_POS = "floating_caption_pos"
         private const val QUESTION_TTL_SEC = 45
         private const val MAX_SPEECH_AFTER_QUESTION = 2
+
+        internal fun formatElapsedForPill(elapsedSec: Int): String {
+            val s = elapsedSec.coerceAtLeast(0)
+            val h = s / 3600
+            val m = (s % 3600) / 60
+            val sec = s % 60
+            return if (h > 0) {
+                String.format(Locale.US, "%d:%02d:%02d", h, m, sec)
+            } else {
+                String.format(Locale.US, "%02d:%02d", m, sec)
+            }
+        }
 
         /**
          * 悬浮窗短时提问显示约束：

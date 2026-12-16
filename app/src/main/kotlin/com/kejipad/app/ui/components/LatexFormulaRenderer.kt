@@ -1,5 +1,6 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.KeJiRadius
 import android.graphics.Canvas
 import android.graphics.Paint
 import android.graphics.Path
@@ -442,7 +443,7 @@ fun LatexFormulaBlock(
     val heightDp = with(density) { (metrics.height + padPx * 2).coerceAtLeast(36f).toDp() }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(KeJiRadius.Card),
         color = containerColor,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.75f)),
         modifier = modifier.fillMaxWidth()

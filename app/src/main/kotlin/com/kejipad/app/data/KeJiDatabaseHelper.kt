@@ -5,7 +5,11 @@ import android.content.Context
 import android.database.sqlite.SQLiteDatabase
 import android.database.sqlite.SQLiteOpenHelper
 import com.kejipad.app.model.ClassNote
+import com.kejipad.app.model.isKnowledgeNote
+import com.kejipad.app.model.knowledgeSummary
+import com.kejipad.app.model.knowledgeTranscript
 import com.kejipad.app.model.SemesterData
+import com.kejipad.app.model.StudyBankQuestion
 
 data class DbSnapshot(
     val activeSemesterId: String,
@@ -22,12 +26,13 @@ data class DbSnapshot(
  * 1) 替代整包单文件 JSON 的全量覆写，以事务化表存储学期、课程、笔记与待处理转写队列；
  * 2) 内置 FTS4 (unicode61) 虚拟表，支持跨学期上百篇课堂笔记毫秒级检索（并结合 LIKE 精确支持中文子串）。
  */
-class KeJiDatabaseHelper(context: Context) : SQLiteOpenHelper(
+class KeJiDatabaseHelper internal constructor(context: Context, databaseName: String) : SQLiteOpenHelper(
     context.applicationContext,
-    DB_NAME,
+    databaseName,
     null,
     DB_VERSION
 ) {
+    constructor(context: Context) : this(context, DB_NAME)
 
     override fun onCreate(db: SQLiteDatabase) {
         db.execSQL(
@@ -95,12 +100,46 @@ class KeJiDatabaseHelper(context: Context) : SQLiteOpenHelper(
             """.trimIndent()
         )
         ensurePerNotePayloadTable(db)
+        ensureStudyQuestionBankTable(db)
     }
 
     override fun onUpgrade(db: SQLiteDatabase, oldVersion: Int, newVersion: Int) {
         if (oldVersion < 2) {
             ensurePerNotePayloadTable(db)
         }
+        if (oldVersion < 3) {
+            ensureStudyQuestionBankTable(db)
+        }
+    }
+
+    private fun ensureStudyQuestionBankTable(db: SQLiteDatabase) {
+        db.execSQL(
+            """
+            CREATE TABLE IF NOT EXISTS study_question_bank (
+                id TEXT PRIMARY KEY,
+                semester_id TEXT NOT NULL,
+                course_name TEXT NOT NULL,
+                note_id TEXT NOT NULL,
+                chapter_title TEXT NOT NULL,
+                concept_name TEXT NOT NULL,
+                question_type TEXT NOT NULL,
+                priority INTEGER NOT NULL,
+                payload_json TEXT NOT NULL,
+                source_hash TEXT NOT NULL,
+                review_level INTEGER NOT NULL DEFAULT 0,
+                next_due_day INTEGER NOT NULL DEFAULT 0,
+                starred INTEGER NOT NULL DEFAULT 0,
+                archived INTEGER NOT NULL DEFAULT 0,
+                updated_at INTEGER NOT NULL
+            )
+            """.trimIndent()
+        )
+        db.execSQL(
+            """
+            CREATE INDEX IF NOT EXISTS idx_study_bank_scope
+            ON study_question_bank(semester_id, course_name, note_id)
+            """.trimIndent()
+        )
     }
 
     private fun ensurePerNotePayloadTable(db: SQLiteDatabase) {
@@ -146,44 +185,9 @@ class KeJiDatabaseHelper(context: Context) : SQLiteOpenHelper(
             db.delete("notes_fts", null, null)
 
             semesters.forEachIndexed { idx, sem ->
-                db.insert(
-                    "semesters",
-                    null,
-                    ContentValues().apply {
-                        put("id", sem.id)
-                        put("name", sem.name)
-                        put("term_code", sem.termCode)
-                        put("sort_order", idx)
-                        put("payload_json", semesterJsonSerializer(sem))
-                    }
-                )
-                sem.courses.forEach { c ->
-                    db.insert(
-                        "courses",
-                        null,
-                        ContentValues().apply {
-                            put("id", "${sem.id}_${c.id}")
-                            put("semester_id", sem.id)
-                            put("name", c.name)
-                            put("day_of_week", c.dayOfWeek)
-                            put("start_node", c.startNode)
-                        }
-                    )
-                }
-                sem.unscheduledCourses.forEach { u ->
-                    db.insert(
-                        "unscheduled_courses",
-                        null,
-                        ContentValues().apply {
-                            put("id", "${sem.id}_${u.id}")
-                            put("semester_id", sem.id)
-                            put("name", u.name)
-                        }
-                    )
-                }
+                writeSemesterStructure(db, idx, sem, semesterJsonSerializer)
                 sem.notes.forEachIndexed { nIdx, n ->
-                    val transcriptText = n.transcript.joinToString("\n") { it.text }
-                    insertNoteIndex(db, sem.id, n, transcriptText)
+                    insertNoteIndex(db, sem.id, n)
                     db.insertWithOnConflict(
                         "semester_notes_payload",
                         null,
@@ -217,6 +221,118 @@ class KeJiDatabaseHelper(context: Context) : SQLiteOpenHelper(
             upsertKv(db, KEY_SETTINGS, settingsJson)
             upsertKv(db, KEY_PENDING_JOBS, pendingJobsJson)
             upsertKv(db, KEY_NOTES_STORAGE_MODE, NOTES_STORAGE_PER_NOTE_V2)
+            upsertKv(db, KEY_KNOWLEDGE_PROJECTION, "1")
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    /**
+     * 增量更新变动学期、笔记与 kv_store 元数据，避免常规编辑时全表重写。
+     */
+    fun upsertIncremental(
+        activeSemesterId: String,
+        settingsJson: String,
+        dirtyNotes: List<Triple<String, ClassNote, Int>>,
+        dirtySemesters: List<Pair<Int, SemesterData>>,
+        semesterJsonSerializer: (SemesterData) -> String,
+        noteJsonSerializer: (ClassNote) -> String,
+        pendingJobsJson: String
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            ensurePerNotePayloadTable(db)
+            dirtySemesters.forEach { (sortOrder, semester) ->
+                db.delete("courses", "semester_id = ?", arrayOf(semester.id))
+                db.delete("unscheduled_courses", "semester_id = ?", arrayOf(semester.id))
+                writeSemesterStructure(db, sortOrder, semester, semesterJsonSerializer)
+            }
+            dirtyNotes.forEach { (semesterId, note, sortOrder) ->
+                db.delete("notes", "id = ? AND semester_id = ?", arrayOf(note.id, semesterId))
+                db.delete("notes_fts", "note_id = ? AND semester_id = ?", arrayOf(note.id, semesterId))
+                insertNoteIndex(db, semesterId, note)
+                db.insertWithOnConflict(
+                    "semester_notes_payload",
+                    null,
+                    ContentValues().apply {
+                        put("semester_id", semesterId)
+                        put("note_id", note.id)
+                        put("is_deleted", 0)
+                        put("sort_order", sortOrder)
+                        put("payload_json", noteJsonSerializer(note))
+                    },
+                    SQLiteDatabase.CONFLICT_REPLACE
+                )
+            }
+            upsertKv(db, KEY_ACTIVE_SEMESTER_ID, activeSemesterId)
+            upsertKv(db, KEY_SETTINGS, settingsJson)
+            upsertKv(db, KEY_PENDING_JOBS, pendingJobsJson)
+            upsertKv(db, KEY_NOTES_STORAGE_MODE, NOTES_STORAGE_PER_NOTE_V2)
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    private fun writeSemesterStructure(
+        db: SQLiteDatabase,
+        sortOrder: Int,
+        sem: SemesterData,
+        semesterJsonSerializer: (SemesterData) -> String
+    ) {
+        db.insertWithOnConflict(
+            "semesters",
+            null,
+            ContentValues().apply {
+                put("id", sem.id)
+                put("name", sem.name)
+                put("term_code", sem.termCode)
+                put("sort_order", sortOrder)
+                put("payload_json", semesterJsonSerializer(sem))
+            },
+            SQLiteDatabase.CONFLICT_REPLACE
+        )
+        sem.courses.forEach { c ->
+            db.insert(
+                "courses",
+                null,
+                ContentValues().apply {
+                    put("id", "${sem.id}_${c.id}")
+                    put("semester_id", sem.id)
+                    put("name", c.name)
+                    put("day_of_week", c.dayOfWeek)
+                    put("start_node", c.startNode)
+                }
+            )
+        }
+        sem.unscheduledCourses.forEach { u ->
+            db.insert(
+                "unscheduled_courses",
+                null,
+                ContentValues().apply {
+                    put("id", "${sem.id}_${u.id}")
+                    put("semester_id", sem.id)
+                    put("name", u.name)
+                }
+            )
+        }
+    }
+
+    /** Refresh only derived search tables once; note payloads, queues and audio are unchanged. */
+    internal fun upgradeKnowledgeProjection(semesters: List<SemesterData>) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            val current = db.rawQuery("SELECT v FROM kv_store WHERE k = ?", arrayOf(KEY_KNOWLEDGE_PROJECTION))
+                .use { it.moveToFirst() }
+            if (!current) {
+                db.delete("notes", null, null)
+                db.delete("notes_fts", null, null)
+                semesters.forEach { sem -> sem.notes.forEach { insertNoteIndex(db, sem.id, it) } }
+                upsertKv(db, KEY_KNOWLEDGE_PROJECTION, "1")
+            }
             db.setTransactionSuccessful()
         } finally {
             db.endTransaction()
@@ -226,10 +342,11 @@ class KeJiDatabaseHelper(context: Context) : SQLiteOpenHelper(
     private fun insertNoteIndex(
         db: SQLiteDatabase,
         semesterId: String,
-        note: ClassNote,
-        transcriptText: String
+        note: ClassNote
     ) {
-        val combinedSummary = listOf(note.summaryMarkdown, note.lectureRecordMarkdown)
+        if (!note.isKnowledgeNote()) return
+        val transcriptText = note.knowledgeTranscript().joinToString("\n") { it.text }
+        val combinedSummary = listOf(note.knowledgeSummary(), note.lectureRecordMarkdown, note.classAffairsMarkdown)
             .filter { it.isNotBlank() }
             .joinToString("\n")
         db.insert(
@@ -269,6 +386,13 @@ class KeJiDatabaseHelper(context: Context) : SQLiteOpenHelper(
             SQLiteDatabase.CONFLICT_REPLACE
         )
     }
+
+    /** The widget does not need the note payloads, settings credentials, or transcription queue. */
+    internal fun loadActiveSemesterHeader(): String? = readableDatabase.rawQuery(
+        "SELECT payload_json FROM semesters ORDER BY CASE WHEN id = " +
+            "(SELECT v FROM kv_store WHERE k = ?) THEN 0 ELSE 1 END, sort_order LIMIT 1",
+        arrayOf(KEY_ACTIVE_SEMESTER_ID)
+    ).use { cursor -> if (cursor.moveToFirst()) cursor.getString(0) else null }
 
     fun loadSnapshot(): DbSnapshot? {
         val db = readableDatabase
@@ -374,9 +498,138 @@ class KeJiDatabaseHelper(context: Context) : SQLiteOpenHelper(
         return result
     }
 
+    fun loadStudyQuestions(semesterId: String): List<StudyBankQuestion> {
+        val db = readableDatabase
+        ensureStudyQuestionBankTable(writableDatabase)
+        val out = mutableListOf<StudyBankQuestion>()
+        db.rawQuery(
+            """
+            SELECT id, semester_id, course_name, note_id, chapter_title, concept_name,
+                   question_type, priority, payload_json, source_hash,
+                   review_level, next_due_day, starred, archived, updated_at
+            FROM study_question_bank
+            WHERE semester_id = ?
+            ORDER BY priority ASC, updated_at DESC
+            """.trimIndent(),
+            arrayOf(semesterId)
+        ).use { c ->
+            while (c.moveToNext()) {
+                out += StudyBankQuestion.fromPayloadJson(
+                    id = c.getString(0),
+                    semesterId = c.getString(1),
+                    courseName = c.getString(2),
+                    noteId = c.getString(3),
+                    chapterTitle = c.getString(4),
+                    conceptName = c.getString(5),
+                    questionTypeWire = c.getString(6),
+                    priority = c.getInt(7),
+                    payloadJson = c.getString(8),
+                    sourceHash = c.getString(9),
+                    reviewLevel = c.getInt(10),
+                    nextDueDay = c.getLong(11),
+                    starred = c.getInt(12) != 0,
+                    archived = c.getInt(13) != 0,
+                    updatedAt = c.getLong(14)
+                )
+            }
+        }
+        return out
+    }
+
+    fun replaceNoteStudyQuestions(
+        semesterId: String,
+        noteId: String,
+        incoming: List<StudyBankQuestion>,
+        appendOnly: Boolean = false
+    ) {
+        val db = writableDatabase
+        db.beginTransaction()
+        try {
+            ensureStudyQuestionBankTable(db)
+            require(incoming.isNotEmpty() && incoming.all { it.noteId == noteId && it.semesterId == semesterId })
+            val retained = mutableSetOf<String>()
+            val existingBySignature = mutableMapOf<String, Triple<Int, Long, Boolean>>()
+            db.rawQuery(
+                "SELECT concept_name, question_type, review_level, next_due_day, starred, id, archived FROM study_question_bank WHERE semester_id = ? AND note_id = ?",
+                arrayOf(semesterId, noteId)
+            ).use { c ->
+                while (c.moveToNext()) {
+                    if (appendOnly || c.getInt(4) != 0 || c.getInt(6) != 0) retained += c.getString(5)
+                    if (c.getInt(6) != 0) continue
+                    val sig = "${c.getString(0)}|${c.getString(1)}"
+                    existingBySignature[sig] = Triple(c.getInt(2), c.getLong(3), c.getInt(4) != 0)
+                }
+            }
+            // 保留已星标或已归档的旧题，避免重新生成覆盖用户手工保留内容
+            if (!appendOnly) db.delete(
+                "study_question_bank",
+                "semester_id = ? AND note_id = ? AND starred = 0 AND archived = 0",
+                arrayOf(semesterId, noteId)
+            )
+            val now = System.currentTimeMillis()
+            incoming.forEach { q ->
+                if (q.id in retained) return@forEach
+                val sig = "${q.conceptName}|${q.questionType.wire}"
+                val prev = if(appendOnly) null else existingBySignature[sig]
+                val cv = ContentValues().apply {
+                    put("id", q.id)
+                    put("semester_id", semesterId)
+                    put("course_name", q.courseName)
+                    put("note_id", noteId)
+                    put("chapter_title", q.chapterTitle)
+                    put("concept_name", q.conceptName)
+                    put("question_type", q.questionType.wire)
+                    put("priority", q.priority)
+                    put("payload_json", q.payloadToJson())
+                    put("source_hash", q.sourceHash)
+                    put("review_level", prev?.first ?: q.reviewLevel)
+                    put("next_due_day", prev?.second ?: q.nextDueDay)
+                    put("starred", if (q.starred) 1 else 0)
+                    put("archived", if (q.archived) 1 else 0)
+                    put("updated_at", if (q.updatedAt > 0L) q.updatedAt else now)
+                }
+                db.insertOrThrow("study_question_bank", null, cv)
+            }
+            db.setTransactionSuccessful()
+        } finally {
+            db.endTransaction()
+        }
+    }
+
+    fun updateStudyQuestionReview(id: String, reviewLevel: Int, nextDueDay: Long) {
+        val db = writableDatabase
+        ensureStudyQuestionBankTable(db)
+        val cv = ContentValues().apply {
+            put("review_level", reviewLevel)
+            put("next_due_day", nextDueDay)
+            put("updated_at", System.currentTimeMillis())
+        }
+        db.update("study_question_bank", cv, "id = ?", arrayOf(id))
+    }
+
+    fun updateStudyQuestionFlags(id: String, starred: Boolean? = null, archived: Boolean? = null) {
+        val db = writableDatabase
+        ensureStudyQuestionBankTable(db)
+        val cv = ContentValues().apply {
+            if (starred != null) put("starred", if (starred) 1 else 0)
+            if (archived != null) put("archived", if (archived) 1 else 0)
+            put("updated_at", System.currentTimeMillis())
+        }
+        if (cv.size() > 1) {
+            db.update("study_question_bank", cv, "id = ?", arrayOf(id))
+        }
+    }
+
+    fun deleteStudyQuestion(id: String) {
+        val db = writableDatabase
+        ensureStudyQuestionBankTable(db)
+        db.delete("study_question_bank", "id = ?", arrayOf(id))
+    }
+
     companion object {
         private const val DB_NAME = "kejipad_knowledge.db"
-        private const val DB_VERSION = 2
+        private const val KEY_KNOWLEDGE_PROJECTION = "knowledge_projection_v1"
+        private const val DB_VERSION = 3
         private const val KEY_ACTIVE_SEMESTER_ID = "active_semester_id"
         private const val KEY_SETTINGS = "settings_json"
         private const val KEY_PENDING_JOBS = "pending_jobs_json"

@@ -52,7 +52,6 @@ import androidx.compose.material.icons.filled.PowerSettingsNew
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Tune
 import androidx.compose.material.icons.filled.Wifi
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.Icon
@@ -112,27 +111,28 @@ class MainActivity : ComponentActivity() {
             val isDark = isSystemInDarkTheme()
             val scheme = if (isDark) {
                 darkColorScheme(
-                    primary = Color(0xFF60A5FA),
-                    onPrimary = Color(0xFF0B1120),
+                    primary = Color(0xFF66D4C3),
+                    onPrimary = Color(0xFF101516),
                     secondary = Color(0xFF34D399),
-                    background = Color(0xFF0B1120),
-                    surface = Color(0xFF131C2E),
-                    surfaceVariant = Color(0xFF1C2740),
-                    onSurface = Color(0xFFF1F5F9),
+                    background = Color(0xFF101516),
+                    surface = Color(0xFF182021),
+                    surfaceVariant = Color(0xFF233031),
+                    onSurface = Color(0xFFF5F7F6),
                     onSurfaceVariant = Color(0xFF94A3B8),
-                    outlineVariant = Color(0xFF25324D)
+                    outlineVariant = Color(0xFF344142)
                 )
             } else {
                 lightColorScheme(
-                    primary = Color(0xFF2563EB),
+                    primary = Color(0xFF087F78),
                     onPrimary = Color.White,
-                    secondary = Color(0xFF059669),
-                    background = Color(0xFFF1F5F9),
+                    secondary = Color(0xFF16796C),
+                    onBackground = Color(0xFF172424),
+                    background = Color(0xFFF5F7F6),
                     surface = Color.White,
-                    surfaceVariant = Color(0xFFE8EEF7),
-                    onSurface = Color(0xFF0F172A),
+                    surfaceVariant = Color(0xFFE9F1EF),
+                    onSurface = Color(0xFF172424),
                     onSurfaceVariant = Color(0xFF64748B),
-                    outlineVariant = Color(0xFFE2E8F0)
+                    outlineVariant = Color(0xFFE2E8E6)
                 )
             }
 
@@ -251,12 +251,12 @@ private fun CompanionHomeScreen(
         pendingCaptureFile = null
         if (reqId.isNullOrBlank()) return@rememberLauncherForActivityResult
         if (ok && file != null && file.exists() && file.length() > 0L) {
-            RemoteCameraCoordinator.submitCapturedPhoto(
+            val accepted = RemoteCameraCoordinator.submitCapturedPhoto(
                 requestId = reqId,
                 file = file,
                 takenWallMillis = System.currentTimeMillis()
             )
-            Toast.makeText(context, "拍照完成，正在回传给平板", Toast.LENGTH_SHORT).show()
+            Toast.makeText(context, if (accepted) "拍照完成，正在回传给平板" else "本次拍照请求已失效", Toast.LENGTH_SHORT).show()
         } else {
             runCatching { file?.delete() }
             RemoteCameraCoordinator.failRequest(reqId, "手机端取消了拍照或未保存图片")
@@ -348,137 +348,36 @@ private fun CompanionHomeScreen(
                 .padding(horizontal = 20.dp, vertical = 16.dp),
             verticalArrangement = Arrangement.spacedBy(16.dp)
         ) {
-            // Top Minimal App Bar
-            Row(
-                modifier = Modifier.fillMaxWidth(),
-                horizontalArrangement = Arrangement.SpaceBetween,
-                verticalAlignment = Alignment.CenterVertically
-            ) {
-                Row(
-                    verticalAlignment = Alignment.CenterVertically,
-                    horizontalArrangement = Arrangement.spacedBy(12.dp)
-                ) {
-                    Box(
-                        modifier = Modifier
-                            .size(42.dp)
-                            .clip(RoundedCornerShape(13.dp))
-                            .background(
-                                Brush.linearGradient(
-                                    listOf(Color(0xFF1D4ED8), Color(0xFF0EA5E9))
-                                )
-                            ),
-                        contentAlignment = Alignment.Center
-                    ) {
-                        Icon(
-                            imageVector = Icons.Default.CameraAlt,
-                            contentDescription = null,
-                            tint = Color.White,
-                            modifier = Modifier.size(22.dp)
-                        )
-                    }
-                    Column {
-                        Text(
-                            text = "课记拍照助手",
-                            style = MaterialTheme.typography.titleMedium,
-                            fontWeight = FontWeight.Bold,
-                            color = MaterialTheme.colorScheme.onSurface
-                        )
-                        Row(
-                            verticalAlignment = Alignment.CenterVertically,
-                            horizontalArrangement = Arrangement.spacedBy(6.dp)
-                        ) {
-                            Box(
-                                modifier = Modifier
-                                    .size(7.dp)
-                                    .clip(CircleShape)
-                                    .background(if (snap.serviceRunning) accentGreen else Color(0xFF94A3B8))
-                            )
-                            Text(
-                                text = if (snap.serviceRunning) "待命 · 需本人允许才拍照" else "监听已暂停",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
+            val colors = MaterialTheme.colorScheme
+            Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                androidx.compose.foundation.Image(androidx.compose.ui.res.painterResource(R.drawable.lens_mark),
+                    null, Modifier.size(48.dp))
+                Column(Modifier.weight(1f)) {
+                    Text("课记随拍", fontWeight = FontWeight.Bold, fontSize = 21.sp)
+                    Text(when {
+                        !snap.serviceRunning -> "服务已暂停"
+                        snap.autoOpenCamera -> "等待连接  ·  直接打开相机"
+                        else -> "等待连接  ·  拍摄前确认"
+                    }, style = MaterialTheme.typography.bodySmall, color = colors.onSurfaceVariant)
                 }
-
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Surface(
-                        shape = CircleShape,
-                        color = MaterialTheme.colorScheme.surface,
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        IconButton(
-                            onClick = { RemoteCameraService.refresh(context) },
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.Refresh,
-                                contentDescription = "刷新",
-                                modifier = Modifier.size(18.dp),
-                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                            )
-                        }
-                    }
-                    Surface(
-                        shape = CircleShape,
-                        color = if (snap.serviceRunning) MaterialTheme.colorScheme.surface else MaterialTheme.colorScheme.primary.copy(alpha = 0.14f),
-                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
-                    ) {
-                        IconButton(
-                            onClick = {
-                                if (snap.serviceRunning) RemoteCameraService.stop(context) else RemoteCameraService.start(context)
-                            },
-                            modifier = Modifier.size(38.dp)
-                        ) {
-                            Icon(
-                                Icons.Default.PowerSettingsNew,
-                                contentDescription = if (snap.serviceRunning) "暂停服务" else "开启服务",
-                                modifier = Modifier.size(18.dp),
-                                tint = if (snap.serviceRunning) accentGreen else MaterialTheme.colorScheme.primary
-                            )
-                        }
-                    }
+                IconButton(onClick = { RemoteCameraService.refresh(context) }) { Icon(Icons.Default.Refresh, "刷新", tint = colors.onSurfaceVariant) }
+                Switch(snap.serviceRunning, { if (it) RemoteCameraService.start(context) else RemoteCameraService.stop(context) },
+                    colors = SwitchDefaults.colors(checkedTrackColor = colors.primary))
+            }
+            val allPopupPermsOk = hasNotifPerm && hasBtPerm && canOverlay && canFullScreen && ignoringBattery
+            val missing = listOf(hasNotifPerm,hasBtPerm,canOverlay,canFullScreen,ignoringBattery).count { !it }
+            Surface(Modifier.fillMaxWidth().clickable { expandPermCard = !expandPermCard },
+                shape = RoundedCornerShape(16.dp), color = colors.primary.copy(alpha = .075f)) {
+                Row(Modifier.padding(horizontal = 16.dp, vertical = 12.dp), verticalAlignment = Alignment.CenterVertically) {
+                    Text(if (allPopupPermsOk) "后台接收已就绪" else "还有 $missing 项权限待开启",
+                        Modifier.weight(1f), style = MaterialTheme.typography.bodyMedium, color = colors.primary)
+                    Text(if (expandPermCard) "收起  ↑" else "查看  ›", color = colors.primary, fontWeight = FontWeight.SemiBold)
                 }
             }
-
-            // Background Popup Readiness Card (crucial so phone pops dialog on desktop/other apps)
-            val allPopupPermsOk = hasNotifPerm && hasBtPerm && canOverlay && canFullScreen && ignoringBattery
-            if (!allPopupPermsOk || expandPermCard) {
-                Surface(
-                    shape = RoundedCornerShape(18.dp),
-                    color = if (allPopupPermsOk) MaterialTheme.colorScheme.surface else if (isDark) Color(0xFF2B2111) else Color(0xFFFFFBEB),
-                    border = BorderStroke(
-                        1.dp,
-                        if (allPopupPermsOk) MaterialTheme.colorScheme.outlineVariant else Color(0xFFF59E0B).copy(alpha = 0.5f)
-                    )
-                ) {
-                    Column(
-                        modifier = Modifier.fillMaxWidth().padding(14.dp),
-                        verticalArrangement = Arrangement.spacedBy(8.dp)
-                    ) {
-                        Row(
-                            modifier = Modifier.fillMaxWidth(),
-                            horizontalArrangement = Arrangement.SpaceBetween,
-                            verticalAlignment = Alignment.CenterVertically
-                        ) {
-                            Column(modifier = Modifier.weight(1f)) {
-                                Text(
-                                    text = if (allPopupPermsOk) "后台随时弹窗权限已就绪" else "切出软件也能秒弹窗（必开下方未开启项）",
-                                    style = MaterialTheme.typography.labelLarge,
-                                    fontWeight = FontWeight.Bold
-                                )
-                                Text(
-                                    text = "国产系统默认拦截后台弹窗，授予「悬浮窗」后在微信/桌面都能直接弹窗",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            }
-                            if (allPopupPermsOk) {
-                                TextButton(onClick = { expandPermCard = false }) { Text("收起", style = MaterialTheme.typography.labelSmall) }
-                            }
-                        }
-
+            if (expandPermCard) {
+                Surface(shape = RoundedCornerShape(20.dp), color = colors.surface) {
+                    Column(Modifier.padding(16.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
                         PermissionActionRow(
                             title = "悬浮窗（显示在其他应用上层）",
                             desc = "在微信、桌面或看课件时直接顶部弹窗询问",
@@ -520,7 +419,7 @@ private fun CompanionHomeScreen(
                             }
                         )
                         PermissionActionRow(
-                            title = "电池优化白名单（后台保活）",
+                            title = "后台运行",
                             desc = "防止退到后台几分钟后系统断网断蓝牙",
                             granted = ignoringBattery,
                             onAction = {
@@ -534,7 +433,7 @@ private fun CompanionHomeScreen(
                             }
                         )
                         PermissionActionRow(
-                            title = "后台弹出界面（小米/vivo/OPPO 必开）",
+                            title = "允许后台打开相机",
                             desc = "开启后手机切在桌面/微信时才能直接跳进系统相机",
                             granted = false,
                             actionLabel = "去设置",
@@ -542,176 +441,43 @@ private fun CompanionHomeScreen(
                         )
                     }
                 }
-            } else {
-                Surface(
-                    shape = RoundedCornerShape(14.dp),
-                    color = accentGreen.copy(alpha = 0.10f),
-                    border = BorderStroke(1.dp, accentGreen.copy(alpha = 0.30f)),
-                    modifier = Modifier.fillMaxWidth().clickable { expandPermCard = true }
-                ) {
-                    Text(
-                        text = "✓ 悬浮窗 · 锁屏弹窗 · 蓝牙 · 后台保活已就绪（点此复查）",
-                        modifier = Modifier.padding(horizontal = 14.dp, vertical = 9.dp),
-                        style = MaterialTheme.typography.labelMedium,
-                        color = accentGreen,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                }
             }
-
-            // Hero Dark Viewfinder PIN Card
-            val heroBrush = if (isDark) {
-                Brush.linearGradient(listOf(Color(0xFF172554), Color(0xFF0F172A)))
-            } else {
-                Brush.linearGradient(listOf(Color(0xFF0F172A), Color(0xFF1E293B)))
-            }
-            Surface(
-                shape = RoundedCornerShape(24.dp),
-                color = Color.Transparent,
-                shadowElevation = 4.dp
-            ) {
-                Column(
-                    modifier = Modifier
-                        .fillMaxWidth()
-                        .background(heroBrush)
-                        .padding(20.dp),
-                    verticalArrangement = Arrangement.spacedBy(16.dp)
-                ) {
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.SpaceBetween,
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
-                        Column {
-                            Text(
-                                text = "平板配对授权码",
-                                style = MaterialTheme.typography.labelMedium,
-                                color = Color.White.copy(alpha = 0.72f)
-                            )
-                            Text(
-                                text = snap.deviceName.ifBlank { "我的手机" },
-                                style = MaterialTheme.typography.bodySmall,
-                                fontWeight = FontWeight.Medium,
-                                color = Color(0xFF93C5FD)
-                            )
-                        }
-                        Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = Color.White.copy(alpha = 0.12f),
-                                modifier = Modifier.clickable { showEditPinDialog = true }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(Icons.Default.Edit, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                                    Text("自定", style = MaterialTheme.typography.labelSmall, color = Color.White)
-                                }
-                            }
-                            Surface(
-                                shape = RoundedCornerShape(999.dp),
-                                color = Color.White.copy(alpha = 0.12f),
-                                modifier = Modifier.clickable {
-                                    CompanionPrefs.regeneratePin(context)
-                                    RemoteCameraCoordinator.refreshPrefs(context)
-                                    RemoteCameraService.refresh(context)
-                                }
-                            ) {
-                                Row(
-                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                    verticalAlignment = Alignment.CenterVertically,
-                                    horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                ) {
-                                    Icon(Icons.Default.Refresh, contentDescription = null, tint = Color.White, modifier = Modifier.size(13.dp))
-                                    Text("换码", style = MaterialTheme.typography.labelSmall, color = Color.White)
+            Surface(Modifier.fillMaxWidth(), shape = RoundedCornerShape(24.dp), color = colors.surface,
+                border = BorderStroke(1.dp, colors.outlineVariant)) {
+                Column(Modifier.padding(horizontal = 18.dp, vertical = 14.dp), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Text("配对码", Modifier.weight(1f), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                        TextButton(onClick = { showEditPinDialog = true }) { Text("自定义") }
+                        TextButton(onClick = {
+                            CompanionPrefs.regeneratePin(context)
+                            RemoteCameraCoordinator.refreshPrefs(context)
+                            RemoteCameraService.refresh(context)
+                        }) { Text("换码") }
+                    }
+                    val digits = snap.pin.ifBlank { "----" }
+                    Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.spacedBy(if (digits.length > 5) 4.dp else 9.dp)) {
+                        digits.forEach { digit ->
+                            Surface(Modifier.weight(1f), color = colors.primary.copy(alpha = .065f), shape = RoundedCornerShape(14.dp)) {
+                                Box(Modifier.padding(vertical = 15.dp), contentAlignment = Alignment.Center) {
+                                    Text(digit.toString(), color = colors.primary, fontWeight = FontWeight.SemiBold,
+                                        fontFamily = FontFamily.Monospace, fontSize = if (digits.length > 5) 23.sp else 34.sp)
                                 }
                             }
                         }
                     }
-
-                    // Individual PIN digit tiles
-                    val pinChars = snap.pin.ifBlank { "----" }.toList()
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp)
-                    ) {
-                        pinChars.forEach { ch ->
-                            Surface(
-                                modifier = Modifier.weight(1f).height(64.dp),
-                                shape = RoundedCornerShape(16.dp),
-                                color = Color.White.copy(alpha = 0.10f),
-                                border = BorderStroke(1.dp, Color.White.copy(alpha = 0.16f))
-                            ) {
-                                Box(contentAlignment = Alignment.Center) {
-                                    Text(
-                                        text = ch.toString(),
-                                        fontSize = 28.sp,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.Bold,
-                                        color = Color.White
-                                    )
-                                }
-                            }
+                    Row(verticalAlignment = Alignment.CenterVertically) {
+                        Column(Modifier.weight(1f)) {
+                            Text(if (primaryIp == null) "可通过蓝牙配对" else "同一网络下连接", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                            if (primaryIp != null) Text("$primaryIp:${snap.httpPort}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
                         }
-                    }
-
-                    // Quick Copy Pairing Chip
-                    if (primaryIp != null) {
-                        val pairingUri = RemoteCameraProtocol.formatPairingUri(primaryIp, snap.httpPort, snap.pin)
-                        Surface(
-                            shape = RoundedCornerShape(14.dp),
-                            color = Color.White.copy(alpha = 0.08f),
-                            border = BorderStroke(1.dp, Color.White.copy(alpha = 0.12f)),
-                            modifier = Modifier
-                                .fillMaxWidth()
-                                .clickable {
-                                    copyToClipboard(context, pairingUri)
-                                    Toast.makeText(context, "已复制配对串，可直接粘贴到平板", Toast.LENGTH_SHORT).show()
-                                }
-                        ) {
-                            Row(
-                                modifier = Modifier.padding(horizontal = 12.dp, vertical = 10.dp),
-                                verticalAlignment = Alignment.CenterVertically,
-                                horizontalArrangement = Arrangement.SpaceBetween
-                            ) {
-                                Column(modifier = Modifier.weight(1f)) {
-                                    Text(
-                                        text = "热点 / 局域网地址",
-                                        style = MaterialTheme.typography.labelSmall,
-                                        color = Color.White.copy(alpha = 0.65f)
-                                    )
-                                    Text(
-                                        text = "$primaryIp:${snap.httpPort}",
-                                        style = MaterialTheme.typography.bodyMedium,
-                                        fontFamily = FontFamily.Monospace,
-                                        fontWeight = FontWeight.SemiBold,
-                                        color = Color.White,
-                                        maxLines = 1,
-                                        overflow = TextOverflow.Ellipsis
-                                    )
-                                }
-                                Surface(
-                                    shape = RoundedCornerShape(10.dp),
-                                    color = Color(0xFF3B82F6)
-                                ) {
-                                    Row(
-                                        modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp),
-                                        verticalAlignment = Alignment.CenterVertically,
-                                        horizontalArrangement = Arrangement.spacedBy(4.dp)
-                                    ) {
-                                        Icon(Icons.Default.ContentCopy, contentDescription = null, tint = Color.White, modifier = Modifier.size(14.dp))
-                                        Text("复制配对码", style = MaterialTheme.typography.labelSmall, fontWeight = FontWeight.SemiBold, color = Color.White)
-                                    }
-                                }
-                            }
-                        }
+                        TextButton(onClick = {
+                            copyToClipboard(context, if (primaryIp != null) RemoteCameraProtocol.formatPairingUri(primaryIp,snap.httpPort,snap.pin) else snap.pin)
+                            Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
+                        }) { Text(if (primaryIp == null) "复制配对码" else "复制连接信息") }
                     }
                 }
             }
-
-            // Dual Channel Cards Row
+            Surface(shape = RoundedCornerShape(20.dp), color = colors.surface, border = BorderStroke(1.dp, colors.outlineVariant)) {
             Row(
                 modifier = Modifier.fillMaxWidth(),
                 horizontalArrangement = Arrangement.spacedBy(12.dp)
@@ -731,17 +497,18 @@ private fun CompanionHomeScreen(
                     active = btStatus.listening,
                     accent = accentGreen,
                     subtitle = when {
-                        btStatus.listening -> "已监听 · 校园网直用"
+                        btStatus.listening -> "等待拍摄请求"
                         btStatus.missingPermission -> "点击上方去开启授权"
                         !btStatus.adapterEnabled -> "系统蓝牙未开启"
                         else -> btStatus.error.ifBlank { "准备中" }
                     }
                 )
             }
+            }
 
             // Direct Camera & Bluetooth Speed Switches Card
             Surface(
-                shape = RoundedCornerShape(18.dp),
+                shape = RoundedCornerShape(KeJiRadius.Container),
                 color = MaterialTheme.colorScheme.surface,
                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
             ) {
@@ -759,7 +526,7 @@ private fun CompanionHomeScreen(
                             Box(
                                 modifier = Modifier
                                     .size(38.dp)
-                                    .clip(RoundedCornerShape(11.dp))
+                                    .clip(RoundedCornerShape(KeJiRadius.Card))
                                     .background(MaterialTheme.colorScheme.surfaceVariant),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -802,7 +569,7 @@ private fun CompanionHomeScreen(
                             Box(
                                 modifier = Modifier
                                     .size(38.dp)
-                                    .clip(RoundedCornerShape(11.dp))
+                                    .clip(RoundedCornerShape(KeJiRadius.Card))
                                     .background(MaterialTheme.colorScheme.surfaceVariant),
                                 contentAlignment = Alignment.Center
                             ) {
@@ -814,7 +581,7 @@ private fun CompanionHomeScreen(
                                 )
                             }
                             Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
-                                Text("蓝牙高清加速（2400px / Q90）", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
+                                Text("蓝牙高清传输", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.SemiBold)
                                 Text(
                                     text = if (snap.bluetoothFastMode) "蓝牙传图约 5 秒（热点/Wi-Fi 仍传满像素原图）" else "蓝牙也强制传满像素原图（约 20 秒）",
                                     style = MaterialTheme.typography.labelSmall,
@@ -838,7 +605,7 @@ private fun CompanionHomeScreen(
             // Subtle Status Banner (when non-empty)
             AnimatedVisibility(visible = snap.lastStatusBanner.isNotBlank(), enter = fadeIn(), exit = fadeOut()) {
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Card),
                     color = MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
@@ -867,7 +634,7 @@ private fun CompanionHomeScreen(
                 modifier = Modifier.fillMaxWidth().padding(top = 2.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
-                TextButton(onClick = { showGuideSheet = !showGuideSheet }) {
+                TextButton(onClick = { showGuideSheet = !showGuideSheet }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                     Text(
                         text = if (showGuideSheet) "收起连接说明" else "连接方式与校园网说明 ▾",
                         style = MaterialTheme.typography.labelMedium,
@@ -876,7 +643,7 @@ private fun CompanionHomeScreen(
                 }
                 AnimatedVisibility(visible = showGuideSheet) {
                     Surface(
-                        shape = RoundedCornerShape(14.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Card),
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
@@ -884,8 +651,8 @@ private fun CompanionHomeScreen(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("1. 连热点 / 同 Wi-Fi：平板选「热点 / Wi-Fi」即 0.5 秒原图直传。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                            Text("2. 教学楼校园网环境：平板直接选「蓝牙直连」，先在系统蓝牙配对一次即可绕开校园网隔离。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("两台设备连接同一个热点或 Wi-Fi，可传输原图。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("校园网搜不到设备时，先在系统设置配对，再选蓝牙直连。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (snap.localIps.size > 1) {
                                 Text("全部本机 IP：${snap.localIps.joinToString(" · ")}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)
                             }
@@ -906,7 +673,7 @@ private fun CompanionHomeScreen(
             ) {
                 Surface(
                     modifier = Modifier.fillMaxWidth(),
-                    shape = RoundedCornerShape(26.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Container),
                     color = MaterialTheme.colorScheme.surface,
                     tonalElevation = 8.dp,
                     shadowElevation = 16.dp
@@ -937,7 +704,7 @@ private fun CompanionHomeScreen(
                         )
                         Surface(
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(14.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Card),
                             color = MaterialTheme.colorScheme.background,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                         ) {
@@ -959,7 +726,7 @@ private fun CompanionHomeScreen(
                             OutlinedButton(
                                 onClick = { RemoteCameraCoordinator.rejectRequest(activeSession.requestId) },
                                 modifier = Modifier.weight(1f).height(48.dp),
-                                shape = RoundedCornerShape(14.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control),
                                 colors = ButtonDefaults.outlinedButtonColors(contentColor = MaterialTheme.colorScheme.error)
                             ) {
                                 Icon(Icons.Default.Close, contentDescription = null, modifier = Modifier.size(18.dp))
@@ -969,7 +736,7 @@ private fun CompanionHomeScreen(
                             Button(
                                 onClick = { approveAndOpenSystemCamera(activeSession) },
                                 modifier = Modifier.weight(1.4f).height(48.dp),
-                                shape = RoundedCornerShape(14.dp)
+                                shape = RoundedCornerShape(KeJiRadius.Control)
                             ) {
                                 Icon(Icons.Default.CameraAlt, contentDescription = null, modifier = Modifier.size(18.dp))
                                 Spacer(Modifier.width(6.dp))
@@ -984,7 +751,7 @@ private fun CompanionHomeScreen(
 
     if (showEditPinDialog) {
         var pinInput by remember { mutableStateOf(snap.pin) }
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = { showEditPinDialog = false },
             title = { Text("自定义 4~8 位配对码") },
             text = {
@@ -993,7 +760,8 @@ private fun CompanionHomeScreen(
                     onValueChange = { pinInput = it.filter { ch -> ch.isDigit() || ch.isLetter() }.take(8) },
                     label = { Text("配对码（建议 4 位数字）") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(KeJiRadius.Card)
                 )
             },
             confirmButton = {
@@ -1007,11 +775,12 @@ private fun CompanionHomeScreen(
                             RemoteCameraService.refresh(context)
                             showEditPinDialog = false
                         }
-                    }
+                    },
+                    shape = RoundedCornerShape(KeJiRadius.Control)
                 ) { Text("保存") }
             },
             dismissButton = {
-                TextButton(onClick = { showEditPinDialog = false }) { Text("取消") }
+                TextButton(onClick = { showEditPinDialog = false }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
             }
         )
     }
@@ -1028,12 +797,8 @@ private fun ChannelStatusTile(
 ) {
     Surface(
         modifier = modifier,
-        shape = RoundedCornerShape(18.dp),
-        color = MaterialTheme.colorScheme.surface,
-        border = BorderStroke(
-            1.dp,
-            if (active) accent.copy(alpha = 0.35f) else MaterialTheme.colorScheme.outlineVariant
-        )
+        shape = RoundedCornerShape(KeJiRadius.Container),
+        color = MaterialTheme.colorScheme.surface
     ) {
         Column(
             modifier = Modifier.padding(14.dp),
@@ -1047,7 +812,7 @@ private fun ChannelStatusTile(
                 Box(
                     modifier = Modifier
                         .size(34.dp)
-                        .clip(RoundedCornerShape(10.dp))
+                        .clip(RoundedCornerShape(KeJiRadius.Control))
                         .background(if (active) accent.copy(alpha = 0.14f) else MaterialTheme.colorScheme.surfaceVariant),
                     contentAlignment = Alignment.Center
                 ) {
@@ -1086,7 +851,7 @@ private fun PermissionActionRow(
     onAction: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(KeJiRadius.Card),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
@@ -1109,7 +874,7 @@ private fun PermissionActionRow(
                 )
             } else {
                 Surface(
-                    shape = RoundedCornerShape(999.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Control),
                     color = MaterialTheme.colorScheme.primary,
                     modifier = Modifier.clickable(onClick = onAction)
                 ) {

@@ -1,5 +1,17 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.components.keJiPressScale
+import androidx.compose.foundation.pager.HorizontalPager
+import androidx.compose.foundation.pager.rememberPagerState
+import androidx.compose.ui.graphics.graphicsLayer
+import androidx.compose.ui.draw.drawWithContent
+import androidx.compose.ui.layout.onGloballyPositioned
+import androidx.compose.ui.layout.boundsInWindow
+import androidx.compose.ui.geometry.Rect
+import androidx.compose.runtime.derivedStateOf
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.components.KeJiAlertDialog
 import android.Manifest
 import android.content.Intent
 import android.content.pm.PackageManager
@@ -8,6 +20,16 @@ import android.provider.OpenableColumns
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
+import androidx.compose.animation.AnimatedContent
+import androidx.compose.animation.AnimatedVisibility
+import androidx.compose.animation.core.tween
+import androidx.compose.animation.fadeIn
+import androidx.compose.animation.fadeOut
+import androidx.compose.animation.slideInHorizontally
+import androidx.compose.animation.slideOutHorizontally
+import androidx.compose.animation.togetherWith
+import androidx.compose.runtime.produceState
+import com.kejipad.app.ui.components.rememberKeJiHaptics
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
@@ -52,13 +74,14 @@ import androidx.compose.material.icons.filled.School
 import androidx.compose.material.icons.filled.UploadFile
 import com.kejipad.app.ui.components.KeJiStatusTag
 import com.kejipad.app.ui.components.KeJiStatusTone
+import com.kejipad.app.ui.components.LocalKeJiFeedback
+import com.kejipad.app.ui.components.showSmart
 import com.kejipad.app.ui.components.showWeekMondayDatePicker
 import com.kejipad.app.ui.theme.KeJiLayout
 import com.kejipad.app.ui.theme.KeJiRadius
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.temporal.ChronoUnit
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -86,7 +109,15 @@ import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
+import androidx.compose.ui.graphics.compositeOver
+import androidx.compose.ui.graphics.luminance
+import androidx.compose.ui.window.DialogProperties
+import androidx.compose.foundation.layout.imePadding
+import androidx.compose.foundation.layout.navigationBarsPadding
 import androidx.compose.ui.draw.clip
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.input.pointer.pointerInput
 import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextOverflow
@@ -103,32 +134,38 @@ import com.kejipad.app.model.ExcelImportResult
 import com.kejipad.app.model.ExcelSheetSummary
 import com.kejipad.app.model.PeriodSlot
 import com.kejipad.app.service.ClassRecordingService
-import com.kejipad.app.ui.theme.CourseAccents
-import com.kejipad.app.ui.theme.SuccessGreen
-import com.kejipad.app.ui.theme.WarningAmber
+import com.kejipad.app.ui.theme.courseAccentColor
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.flow.map
+import kotlinx.coroutines.flow.distinctUntilChanged
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 
 private val DAY_NAMES = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
-private val NODE_HEIGHT: Dp = 56.dp
+private val NODE_HEIGHT: Dp = 60.dp
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun ScheduleScreen(
     onOpenRecorder: () -> Unit,
+    onOpenNoteById: (String) -> Unit,
     onOpenNoteForCourse: (String) -> Unit,
     @Suppress("UNUSED_PARAMETER") onTestAlert: () -> Unit
 ) {
     val context = LocalContext.current
+    val feedback = LocalKeJiFeedback.current
+    val haptics = rememberKeJiHaptics()
     val scope = rememberCoroutineScope()
     val semesters by AppRepository.semesters.collectAsState()
     val activeSemester by AppRepository.activeSemester.collectAsState()
     val courses by AppRepository.courses.collectAsState()
     val unscheduled by AppRepository.unscheduled.collectAsState()
     val slots by AppRepository.slots.collectAsState()
+    val effectiveSlots = remember(slots, courses) {
+        resolveEffectiveScheduleSlots(slots, courses)
+    }
     val settings by AppRepository.settings.collectAsState()
     val notes by AppRepository.notes.collectAsState()
 
@@ -137,6 +174,14 @@ fun ScheduleScreen(
     var selectedCourseId by rememberSaveable { mutableStateOf("") }
     var activeDetailSlotCourses by remember { mutableStateOf<List<CourseItem>>(emptyList()) }
     var showActionsMenu by remember { mutableStateOf(false) }
+    var showPeriodTemplate by remember(activeSemester.id) { mutableStateOf(false) }
+    var lectureEditor by remember(activeSemester.id) { mutableStateOf<com.kejipad.app.model.OneTimeLecture?>(null) }
+    val lectureRecording by com.kejipad.app.service.RecordingSessionManager.state
+        .let { track -> remember(track) { track.map { it.isRecording }.distinctUntilChanged() } }
+        .collectAsState(com.kejipad.app.service.RecordingSessionManager.state.value.isRecording)
+    var showTasksDialog by rememberSaveable { mutableStateOf(false) }
+    val taskStore = remember(activeSemester.id) { ScheduleTaskStore(context, activeSemester.id) }
+    val pendingTaskCount = taskStore.tasks.values.count { !it.done }
     LaunchedEffect(activeSemester.id) {
         selectedCourseId = ""
         activeDetailSlotCourses = emptyList()
@@ -148,7 +193,25 @@ fun ScheduleScreen(
     var isAiParsing by remember { mutableStateOf(false) }
     var showSemesterDialog by remember { mutableStateOf(false) }
     var showWeekCalibrationDialog by remember { mutableStateOf(false) }
+    val realWeek = remember(activeSemester.id, activeSemester.startDate, activeSemester.currentWeek) {
+        AppRepository.resolveEffectiveWeek(activeSemester)
+    }
+    val weekPager = androidx.compose.runtime.key(activeSemester.id, realWeek) {
+        rememberPagerState(initialPage = realWeek.coerceIn(1, 26) - 1) { 26 }
+    }
+    val displayWeek by remember(weekPager) { derivedStateOf { weekPager.currentPage + 1 } }
+    var lastPageChange by remember { androidx.compose.runtime.mutableLongStateOf(0L) }
+    fun showWeek(week: Int) {
+        val now = android.os.SystemClock.uptimeMillis()
+        val duration = if (now - lastPageChange < 250L) 100 else 210
+        lastPageChange = now
+        scope.launch {
+            weekPager.animateScrollToPage(week.coerceIn(1, 26) - 1, animationSpec = tween(duration))
+        }
+    }
+    var courseOrigin by remember { mutableStateOf<Rect?>(null) }
     var editingCourse by remember { mutableStateOf<CourseItem?>(null) }
+    var newSlot by remember { mutableStateOf<Pair<Int, Int>?>(null) }
     var showCreateCourseDialog by remember { mutableStateOf(false) }
     var pendingRecordAction by remember { mutableStateOf<(() -> Unit)?>(null) }
 
@@ -160,7 +223,7 @@ fun ScheduleScreen(
         if (granted) {
             action?.invoke()
         } else {
-            Toast.makeText(context, "未授予麦克风权限，无法开启课堂录音", Toast.LENGTH_SHORT).show()
+            feedback.showSmart(context, "未授予麦克风权限，无法开启课堂录音", Toast.LENGTH_SHORT)
         }
     }
 
@@ -177,10 +240,27 @@ fun ScheduleScreen(
         }
     }
 
-    val nextUpcoming = remember(courses, activeSemester.currentWeek, settings.leadMinutes) {
-        ClassAlarmScheduler.getNextUpcomingCourse(courses, activeSemester.currentWeek, settings.leadMinutes)
+    val clockMinute by produceState(initialValue = System.currentTimeMillis() / 60000L) {
+        while (true) {
+            val now = System.currentTimeMillis()
+            value = now / 60000L
+            kotlinx.coroutines.delay(60000L - now % 60000L)
+        }
     }
-
+    val nextUpcoming = remember(courses, realWeek, settings.leadMinutes, settings.holidayDates,
+        settings.mergeConsecutiveClasses, clockMinute) {
+        val skips = ClassAlarmScheduler.loadSkippedCourseDates(context)
+        val now = clockMinute * 60000L
+        val fmt = java.text.SimpleDateFormat("HH:mm", Locale.CHINA)
+        courses.mapNotNull { course ->
+            val start = ClassAlarmScheduler.computeRescheduledTriggerMillis(
+                course, realWeek, 0, now, settings.holidayDates, settings.mergeConsecutiveClasses,
+                courses, skips[course.id]) ?: return@mapNotNull null
+            val reminder = start - settings.leadMinutes * 60000L
+            com.kejipad.app.model.UpcomingCourseInfo(course, start, fmt.format(java.util.Date(reminder)),
+                DAY_NAMES.getOrElse(course.dayOfWeek) { "" })
+        }.minByOrNull { it.triggerTimeMillis }
+    }
     val openExcelLauncher = rememberLauncherForActivityResult(
         contract = ActivityResultContracts.OpenDocument()
     ) { uri: Uri? ->
@@ -206,7 +286,7 @@ fun ScheduleScreen(
                         importPreview = singleRes
                     }
                 }.onFailure { err ->
-                    Toast.makeText(context, "读取 Excel 失败：${err.message}", Toast.LENGTH_LONG).show()
+                    feedback.showSmart(context, "读取 Excel 失败：${err.message}", Toast.LENGTH_LONG)
                 }
             }
         }
@@ -225,9 +305,9 @@ fun ScheduleScreen(
                     }
                 }
                 res.onSuccess {
-                    Toast.makeText(context, "已导出标准 .xlsx 个人课表", Toast.LENGTH_SHORT).show()
+                    feedback.showSmart(context, "已导出标准 .xlsx 个人课表", Toast.LENGTH_SHORT)
                 }.onFailure { err ->
-                    Toast.makeText(context, "导出失败：${err.message}", Toast.LENGTH_LONG).show()
+                    feedback.showSmart(context, "导出失败：${err.message}", Toast.LENGTH_LONG)
                 }
             }
         }
@@ -244,7 +324,16 @@ fun ScheduleScreen(
                     Surface(
                         shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.65f),
-                        modifier = modifier
+                        modifier = modifier.clickable(enabled = nextUpcoming != null) {
+                            nextUpcoming?.let {
+                                courseOrigin = null
+                                val days = ChronoUnit.DAYS.between(LocalDate.now(),
+                                    java.time.Instant.ofEpochMilli(it.triggerTimeMillis).atZone(java.time.ZoneId.systemDefault()).toLocalDate())
+                                showWeek(realWeek + ((LocalDate.now().dayOfWeek.value - 1 + days) / 7).toInt())
+                                selectedCourseId = it.course.id
+                                activeDetailSlotCourses = listOf(it.course)
+                            }
+                        }
                     ) {
                         Row(
                             modifier = Modifier.padding(horizontal = 11.dp, vertical = 7.dp),
@@ -255,11 +344,13 @@ fun ScheduleScreen(
                                 modifier = Modifier
                                     .size(7.dp)
                                     .clip(CircleShape)
-                                    .background(if (nextUpcoming != null) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant)
+                                    .background(if (nextUpcoming != null) keJiColors.success else MaterialTheme.colorScheme.onSurfaceVariant)
                             )
                             Text(
                                 text = if (nextUpcoming != null) {
-                                    "下节：${nextUpcoming.dayLabel} ${nextUpcoming.course.startTime}《${nextUpcoming.course.name}》(${nextUpcoming.triggerTimeText}弹窗)"
+                                    val minutes = nextUpcoming.triggerTimeMillis / 60000L - clockMinute
+                                    if (minutes in 1L..30L) "还有 $minutes 分钟 · ${nextUpcoming.course.name}  ${nextUpcoming.course.room}"
+                                    else "下一节   ${nextUpcoming.dayLabel} ${nextUpcoming.course.startTime}   ${nextUpcoming.course.name}   ·   ${nextUpcoming.triggerTimeText} 提醒"
                                 } else {
                                     "本周暂无待触发课程"
                                 },
@@ -300,7 +391,7 @@ fun ScheduleScreen(
                         ) {
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 IconButton(
-                                    onClick = { AppRepository.setSemesterWeek(context, activeSemester.currentWeek - 1) },
+                                    onClick = { haptics.tick(); showWeek(weekPager.targetPage) },
                                     modifier = Modifier.size(34.dp)
                                 ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowLeft, contentDescription = "上一周") }
                                 Row(
@@ -311,12 +402,22 @@ fun ScheduleScreen(
                                         .clickable { showWeekCalibrationDialog = true }
                                         .padding(horizontal = 6.dp, vertical = 6.dp)
                                 ) {
-                                    Text(
-                                        text = "第 ${activeSemester.currentWeek} 周",
-                                        style = MaterialTheme.typography.labelLarge,
-                                        fontWeight = FontWeight.SemiBold,
-                                        maxLines = 1
-                                    )
+                                    AnimatedContent(
+                                        targetState = displayWeek,
+                                        transitionSpec = {
+                                            val direction = if (targetState > initialState) 1 else -1
+                                            (slideInHorizontally(tween(190)) { direction * it / 4 } + fadeIn(tween(150))) togetherWith
+                                                (slideOutHorizontally(tween(135)) { -direction * it / 4 } + fadeOut(tween(105)))
+                                        },
+                                        label = "weekNumber"
+                                    ) { week ->
+                                        Text(
+                                            text = "第 $week 周",
+                                            style = MaterialTheme.typography.labelLarge,
+                                            fontWeight = FontWeight.SemiBold,
+                                            maxLines = 1
+                                        )
+                                    }
                                     Icon(
                                         Icons.Default.CalendarMonth,
                                         contentDescription = "设置第一周周一与教学周",
@@ -325,9 +426,34 @@ fun ScheduleScreen(
                                     )
                                 }
                                 IconButton(
-                                    onClick = { AppRepository.setSemesterWeek(context, activeSemester.currentWeek + 1) },
+                                    onClick = { haptics.tick(); showWeek(weekPager.targetPage + 2) },
                                     modifier = Modifier.size(34.dp)
                                 ) { Icon(Icons.AutoMirrored.Filled.KeyboardArrowRight, contentDescription = "下一周") }
+                                AnimatedVisibility(
+                                    visible = displayWeek != realWeek,
+                                    enter = fadeIn(tween(180)) + slideInHorizontally(tween(180)) { if (displayWeek < realWeek) -it / 2 else it / 2 },
+                                    exit = fadeOut(tween(140)) + slideOutHorizontally(tween(140)) { if (displayWeek < realWeek) -it / 2 else it / 2 }
+                                ) {
+                                    Surface(
+                                        shape = RoundedCornerShape(KeJiRadius.Control),
+                                        color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
+                                        border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
+                                        modifier = Modifier
+                                            .padding(end = 6.dp)
+                                            .clickable {
+                                                haptics.confirm()
+                                                showWeek(realWeek)
+                                            }
+                                    ) {
+                                        Text(
+                                            text = if (displayWeek < realWeek) "回本周($realWeek) →" else "← 回本周($realWeek)",
+                                            style = MaterialTheme.typography.labelSmall,
+                                            fontWeight = FontWeight.SemiBold,
+                                            color = MaterialTheme.colorScheme.primary,
+                                            modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                        )
+                                    }
+                                }
                             }
                         }
 
@@ -339,29 +465,67 @@ fun ScheduleScreen(
 
                 @Composable
                 fun HeaderActionsBar(modifier: Modifier = Modifier) {
-                    Box(modifier = modifier) {
+                    Row(
+                        modifier = modifier,
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.background,
-                            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.clickable { showActionsMenu = true }
+                            shape = RoundedCornerShape(KeJiRadius.Control),
+                            color = if (pendingTaskCount > 0) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+                            else MaterialTheme.colorScheme.background,
+                            border = BorderStroke(
+                                1.dp,
+                                if (pendingTaskCount > 0) MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)
+                                else MaterialTheme.colorScheme.outlineVariant
+                            ),
+                            modifier = Modifier.clickable { showTasksDialog = true }
                         ) {
-                            Box(
-                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
-                                contentAlignment = Alignment.Center
-                            ) {
-                                Icon(
-                                    imageVector = Icons.Default.MoreVert,
-                                    contentDescription = "课表功能菜单",
-                                    modifier = Modifier.size(20.dp),
-                                    tint = MaterialTheme.colorScheme.onSurface
-                                )
-                            }
+                            Text(
+                                text = if (pendingTaskCount > 0) "待办 $pendingTaskCount" else "待办",
+                                style = MaterialTheme.typography.labelLarge,
+                                fontWeight = FontWeight.SemiBold,
+                                color = if (pendingTaskCount > 0) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface,
+                                modifier = Modifier.padding(horizontal = 10.dp, vertical = 7.dp)
+                            )
                         }
+                        Box {
+                            Surface(
+                                shape = RoundedCornerShape(KeJiRadius.Control),
+                                color = MaterialTheme.colorScheme.background,
+                                border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
+                                modifier = Modifier.clickable { showActionsMenu = true }
+                            ) {
+                                Box(
+                                    modifier = Modifier.padding(horizontal = 10.dp, vertical = 8.dp),
+                                    contentAlignment = Alignment.Center
+                                ) {
+                                    Icon(
+                                        imageVector = Icons.Default.MoreVert,
+                                        contentDescription = "课表功能菜单",
+                                        modifier = Modifier.size(20.dp),
+                                        tint = MaterialTheme.colorScheme.onSurface
+                                    )
+                                }
+                            }
                         DropdownMenu(
                             expanded = showActionsMenu,
                             onDismissRequest = { showActionsMenu = false }
                         ) {
+                            DropdownMenuItem(text = { Text("新增临时讲座") }, onClick = {
+                                showActionsMenu = false
+                                val today = LocalDate.now()
+                                val firstDay = runCatching { LocalDate.parse(activeSemester.startDate)
+                                    .with(java.time.temporal.TemporalAdjusters.previousOrSame(java.time.DayOfWeek.MONDAY))
+                                    .plusWeeks((displayWeek - 1).toLong()) }.getOrDefault(today)
+                                val date = if (today >= firstDay && today < firstDay.plusDays(7)) today else firstDay
+                                lectureEditor = com.kejipad.app.model.OneTimeLecture(
+                                    com.kejipad.app.model.LECTURE_ID_PREFIX + UUID.randomUUID().toString().take(10), "", date.toString(), "")
+                            })
+                            DropdownMenuItem(text = { Text("编辑本学期节次") }, onClick = {
+                                showActionsMenu = false
+                                showPeriodTemplate = true
+                            })
                             DropdownMenuItem(
                                 text = { Text(if (onlyCurrentWeek) "仅显示本周课程" else "只看本周课程") },
                                 leadingIcon = {
@@ -420,10 +584,11 @@ fun ScheduleScreen(
                                 leadingIcon = { Icon(Icons.Default.Download, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                 onClick = {
                                     showActionsMenu = false
-                                    exportExcelLauncher.launch("${activeSemester.name}_第${activeSemester.currentWeek}周课表.xlsx")
+                                    exportExcelLauncher.launch("${activeSemester.name}_第${displayWeek}周课表.xlsx")
                                 }
                             )
                         }
+                    }
                     }
                 }
 
@@ -472,20 +637,36 @@ fun ScheduleScreen(
                     .padding(if (isWide) 16.dp else 12.dp),
                 verticalArrangement = Arrangement.spacedBy(if (isWide) 14.dp else 12.dp)
             ) {
-                SingleNodeTimetableCard(
-                    courses = courses,
-                    slots = slots,
-                    semesterStartDate = activeSemester.startDate,
-                    currentWeek = activeSemester.currentWeek,
-                    onlyCurrentWeek = onlyCurrentWeek,
-                    showWeekend = showWeekend,
-                    selectedCourseId = selectedCourseId,
-                    courseHasNotes = { name -> notes.any { it.courseName == name } },
-                    onSelectSlot = { slotList ->
-                        selectedCourseId = slotList.firstOrNull()?.id.orEmpty()
-                        activeDetailSlotCourses = slotList
+                LectureWeekSection(com.kejipad.app.model.lecturesInWeek(activeSemester, displayWeek)) { lectureEditor = it }
+                BoxWithConstraints(Modifier.fillMaxWidth()) {
+                    val canPage = maxWidth >= 520.dp
+                    HorizontalPager(
+                        state = weekPager,
+                        userScrollEnabled = canPage,
+                        modifier = Modifier.fillMaxWidth()
+                    ) { page ->
+                        val targetWeek = page + 1
+                        SingleNodeTimetableCard(
+                            courses = courses,
+                            slots = effectiveSlots,
+                            semesterStartDate = activeSemester.startDate,
+                            currentWeek = targetWeek,
+                            onlyCurrentWeek = onlyCurrentWeek,
+                            showWeekend = showWeekend,
+                            selectedCourseId = selectedCourseId,
+                            courseHasNotes = { item -> com.kejipad.app.model.lessonNotes(notes, courses, activeSemester.startDate, targetWeek, item).isNotEmpty() },
+                            onEmptySlot = { day, node ->
+                                newSlot = day to node
+                                showCreateCourseDialog = true
+                            },
+                            onSelectSlot = { slotList, origin ->
+                                courseOrigin = origin
+                                selectedCourseId = slotList.firstOrNull()?.id.orEmpty()
+                                activeDetailSlotCourses = slotList
+                            }
+                        )
                     }
-                )
+                }
                 UnscheduledCoursesSection(
                     list = unscheduled,
                     onManualRecord = { u ->
@@ -507,6 +688,26 @@ fun ScheduleScreen(
         }
     }
 
+    if (showPeriodTemplate) PeriodTemplateDialog(slots, { showPeriodTemplate = false }) { updated ->
+        AppRepository.updateSlots(context, updated)
+        showPeriodTemplate = false
+    }
+    lectureEditor?.let { lecture ->
+        LectureEditor(
+            item = lecture, existing = activeSemester.lectures.any { it.id == lecture.id }, recording = lectureRecording,
+            now = java.time.LocalDateTime.now(), close = { lectureEditor = null },
+            save = { AppRepository.saveLecture(context, it); lectureEditor = null },
+            remove = { AppRepository.removeLecture(context, lecture.id); lectureEditor = null },
+            record = { chosen -> startRecordWithMicPermission {
+                if (!com.kejipad.app.service.RecordingSessionManager.state.value.isRecording) {
+                    val started = ClassRecordingService.startRecording(context, chosen.id, chosen.title, "", "临时讲座", "",
+                        "临时讲座 · ${chosen.date} ${chosen.startTime} · 手动结束")
+                    if (started) { lectureEditor = null; onOpenRecorder() }
+                }
+            } }
+        )
+    }
+
     if (activeDetailSlotCourses.isNotEmpty()) {
         val liveSlotCourses = activeDetailSlotCourses.mapNotNull { candidate ->
             courses.find { it.id == candidate.id }
@@ -515,12 +716,22 @@ fun ScheduleScreen(
         if (activeCourse == null) {
             LaunchedEffect(Unit) { activeDetailSlotCourses = emptyList() }
         } else {
+            val matches = com.kejipad.app.model.lessonNotes(notes, courses, activeSemester.startDate, displayWeek, activeCourse)
             CourseDetailDialog(
+                origin = courseOrigin,
                 slotCourses = liveSlotCourses,
                 course = activeCourse,
                 leadMinutes = settings.leadMinutes,
-                currentWeek = activeSemester.currentWeek,
-                hasNotes = notes.any { it.courseName == activeCourse.name },
+                currentWeek = displayWeek,
+                lessonNotes = matches,
+                openLesson = { activeDetailSlotCourses = emptyList(); onOpenNoteById(it) },
+                linkNote = { id ->
+                    notes.find { it.id == id }?.let { note ->
+                        val day = LocalDate.parse(activeSemester.startDate).plusWeeks(displayWeek - 1L).plusDays(activeCourse.dayOfWeek.toLong())
+                        AppRepository.updateNoteAcrossSemesters(context, note.copy(scheduleCourseId = activeCourse.id, lessonDate = day.toString()))
+                    }
+                },
+                unlinked = notes.filter { it.courseName == activeCourse.name && it.scheduleCourseId.isBlank() && it !in matches },
                 onSelectCourse = { c -> selectedCourseId = c.id },
                 onDismiss = { activeDetailSlotCourses = emptyList() },
                 onToggleAuto = { c -> AppRepository.updateCourse(context, c.copy(autoRecord = !c.autoRecord)) },
@@ -532,7 +743,13 @@ fun ScheduleScreen(
                 onDelete = { c ->
                     AppRepository.deleteCourse(context, c.id)
                     activeDetailSlotCourses = activeDetailSlotCourses.filterNot { it.id == c.id }
-                    Toast.makeText(context, "已删除《${c.name}》", Toast.LENGTH_SHORT).show()
+                    val semesterId = activeSemester.id
+                    feedback?.show("已删除《${c.name}》", actionLabel = "撤销") {
+                        val latest = AppRepository.semesters.value.find { it.id == semesterId }
+                        if (AppRepository.activeSemester.value.id == semesterId && latest != null && latest.courses.none { it.id == c.id }) {
+                            AppRepository.addOrUpdateCourse(context, c)
+                        } else feedback.show("学期或课程已变化，未覆盖现有课程")
+                    }
                 },
                 onStartRecordNow = { c ->
                     activeDetailSlotCourses = emptyList()
@@ -557,6 +774,14 @@ fun ScheduleScreen(
         }
     }
 
+    if (showTasksDialog) {
+        ScheduleTasksDialog(
+            store = taskStore,
+            courseNames = (courses.map { it.name } + unscheduled.map { it.name }).distinct(),
+            onClose = { showTasksDialog = false }
+        )
+    }
+
     if (showSemesterDialog) {
         SemesterManagerDialog(
             semesters = semesters,
@@ -569,10 +794,10 @@ fun ScheduleScreen(
             onUpdateStartDate = { dateStr ->
                 AppRepository.setSemesterStartDateAndRecalc(context, dateStr)
                     .onSuccess { (monday, week) ->
-                        Toast.makeText(context, "第1周周一已设为 $monday，当前自动计算为第 $week 周", Toast.LENGTH_SHORT).show()
+                        feedback.showSmart(context, "第1周周一已设为 $monday，当前自动计算为第 $week 周", Toast.LENGTH_SHORT)
                     }
                     .onFailure { err ->
-                        Toast.makeText(context, err.message ?: "日期格式无效", Toast.LENGTH_SHORT).show()
+                        feedback.showSmart(context, err.message ?: "日期格式无效", Toast.LENGTH_SHORT)
                     }
             }
         )
@@ -581,26 +806,28 @@ fun ScheduleScreen(
     if (showWeekCalibrationDialog) {
         WeekCalibrationDialog(
             semesterName = activeSemester.name,
-            currentWeek = activeSemester.currentWeek,
+            currentWeek = displayWeek,
             currentStartDate = activeSemester.startDate,
             onDismiss = { showWeekCalibrationDialog = false },
             onApplyStartDate = { dateStr ->
                 AppRepository.setSemesterStartDateAndRecalc(context, dateStr)
                     .onSuccess { (monday, week) ->
+                        showWeek(week)
                         showWeekCalibrationDialog = false
-                        Toast.makeText(context, "第1周周一已设为 $monday，当前为第 $week 周", Toast.LENGTH_SHORT).show()
+                        feedback.showSmart(context, "第1周周一已设为 $monday，当前为第 $week 周", Toast.LENGTH_SHORT)
                     }
                     .onFailure { err ->
-                        Toast.makeText(context, err.message ?: "日期格式无效", Toast.LENGTH_SHORT).show()
+                        feedback.showSmart(context, err.message ?: "日期格式无效", Toast.LENGTH_SHORT)
                     }
             },
             onCalibrateWeekAsToday = { targetWeek ->
                 val (monday, week) = AppRepository.calibrateWeekAsToday(context, targetWeek)
+                showWeek(week)
                 showWeekCalibrationDialog = false
-                Toast.makeText(context, "已锁定本周为第 $week 周（第1周周一自动校准为 $monday）", Toast.LENGTH_LONG).show()
+                feedback.showSmart(context, "已锁定本周为第 $week 周（第1周周一自动校准为 $monday）", Toast.LENGTH_LONG)
             },
             onJumpWeekPreview = { targetWeek ->
-                AppRepository.setSemesterWeek(context, targetWeek)
+                showWeek(targetWeek)
                 showWeekCalibrationDialog = false
             }
         )
@@ -608,15 +835,18 @@ fun ScheduleScreen(
 
     if (showCreateCourseDialog || editingCourse != null) {
         CourseEditDialog(
+            existingCourses = courses, currentWeek = displayWeek,
             initial = editingCourse,
-            slots = slots,
-            onDismiss = { showCreateCourseDialog = false; editingCourse = null },
+            newSlot = newSlot,
+            slots = effectiveSlots,
+            onDismiss = { newSlot = null; showCreateCourseDialog = false; editingCourse = null },
             onSave = { item ->
                 AppRepository.addOrUpdateCourse(context, item)
                 selectedCourseId = item.id
+                newSlot = null
                 showCreateCourseDialog = false
                 editingCourse = null
-                Toast.makeText(context, "已保存课程《${item.name}》", Toast.LENGTH_SHORT).show()
+                feedback.showSmart(context, "已保存课程《${item.name}》", Toast.LENGTH_SHORT)
             }
         )
     }
@@ -629,12 +859,8 @@ fun ScheduleScreen(
             onSave = { updatedWeeks ->
                 AppRepository.updateCourseSkippedWeeks(context, target.id, updatedWeeks)
                 skipWeeksCourse = null
-                Toast.makeText(
-                    context,
-                    if (updatedWeeks.isEmpty()) "已取消《${target.name}》的跳过周次"
-                    else "已保存跳过周次：第 ${updatedWeeks.sorted().joinToString(",")} 周",
-                    Toast.LENGTH_SHORT
-                ).show()
+                feedback.showSmart(context, if (updatedWeeks.isEmpty()) "已取消《${target.name}》的跳过周次"
+                    else "已保存跳过周次：第 ${updatedWeeks.sorted().joinToString(",")} 周", Toast.LENGTH_SHORT)
             }
         )
     }
@@ -651,7 +877,7 @@ fun ScheduleScreen(
                         runCatching { ExcelScheduleCodec.parseExcelSheetByIndex(bytes, fileName, sheetIdx, slots) }
                     }
                     res.onSuccess { importPreview = it }
-                        .onFailure { Toast.makeText(context, "解析工作表失败：${it.message}", Toast.LENGTH_LONG).show() }
+                        .onFailure { feedback.showSmart(context, "解析工作表失败：${it.message}", Toast.LENGTH_LONG) }
                 }
             },
             onBatchImport = { selectedIndices ->
@@ -659,28 +885,29 @@ fun ScheduleScreen(
                 scope.launch {
                     val count = withContext(Dispatchers.IO) {
                         var importedSemesters = 0
-                        selectedIndices.forEach { sIdx ->
+                        selectedIndices.forEach { (sIdx, monday) ->
                             val meta = sheets.find { it.index == sIdx } ?: return@forEach
                             val res = ExcelScheduleCodec.parseExcelSheetByIndex(bytes, fileName, sIdx, slots)
                             if (res.scheduledCourses.isNotEmpty() || res.unscheduledCourses.isNotEmpty()) {
                                 val semTitle = meta.name
-                                AppRepository.importIntoSemester(context, res, createNewSemesterName = semTitle)
+                                AppRepository.importIntoSemester(context, res, createNewSemesterName = semTitle, newSemesterStart = monday)
                                 importedSemesters++
                             }
                         }
                         importedSemesters
                     }
-                    Toast.makeText(context, "已批量导入 $count 个工作表并自动建立对应学期", Toast.LENGTH_LONG).show()
+                    feedback.showSmart(context, "已批量导入 $count 个工作表并自动建立对应学期", Toast.LENGTH_LONG)
                 }
             }
         )
     }
 
     importPreview?.let { res ->
+        var importMonday by remember(res) { mutableStateOf("") }
         var newSemName by remember(res) {
             mutableStateOf(res.detectedSemesterName?.let { "学期 $it" } ?: "新学期课表")
         }
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = { if (!isAiParsing) importPreview = null },
             title = { Text("课表导入预览", fontWeight = FontWeight.Bold) },
             text = {
@@ -690,7 +917,7 @@ fun ScheduleScreen(
                         Text(
                             text = "已提取 ${res.detectedSlots.size} 节精准作息（第1节 ${res.detectedSlots.first().startTime} 起）",
                             style = MaterialTheme.typography.bodySmall,
-                            color = SuccessGreen
+                            color = keJiColors.success
                         )
                     }
                     res.scheduledCourses.take(6).forEach { c ->
@@ -704,8 +931,10 @@ fun ScheduleScreen(
                         onValueChange = { newSemName = it },
                         label = { Text("若“新建学期并导入”，新学期名称") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(KeJiRadius.Card)
                     )
+                    ImportWeekButton(importMonday) { importMonday = it }
                 }
             },
             confirmButton = {
@@ -724,12 +953,13 @@ fun ScheduleScreen(
                                     aiRes.onSuccess { list ->
                                         AppRepository.updateCourses(context, list)
                                         importPreview = null
-                                        Toast.makeText(context, "大模型已解析并导入 ${list.size} 门课程", Toast.LENGTH_SHORT).show()
+                                        feedback.showSmart(context, "大模型已解析并导入 ${list.size} 门课程", Toast.LENGTH_SHORT)
                                     }.onFailure { err ->
-                                        Toast.makeText(context, "AI 解析失败：${err.message}", Toast.LENGTH_LONG).show()
+                                        feedback.showSmart(context, "AI 解析失败：${err.message}", Toast.LENGTH_LONG)
                                     }
                                 }
-                            }
+                            },
+                            shape = RoundedCornerShape(KeJiRadius.Control)
                         ) { Text(if (isAiParsing) "解析中..." else "AI 智能解析") }
                     }
                     OutlinedButton(
@@ -737,21 +967,23 @@ fun ScheduleScreen(
                         onClick = {
                             AppRepository.importIntoSemester(context, res, createNewSemesterName = null)
                             importPreview = null
-                            Toast.makeText(context, "已导入到当前学期「${activeSemester.name}」", Toast.LENGTH_SHORT).show()
-                        }
+                            feedback.showSmart(context, "已导入到当前学期「${activeSemester.name}」", Toast.LENGTH_SHORT)
+                        },
+                        shape = RoundedCornerShape(KeJiRadius.Control)
                     ) { Text("导入当前学期") }
                     Button(
-                        enabled = !isAiParsing && (res.scheduledCourses.isNotEmpty() || res.unscheduledCourses.isNotEmpty()),
+                        enabled = importMonday.isNotBlank() && newSemName.isNotBlank() && !isAiParsing && (res.scheduledCourses.isNotEmpty() || res.unscheduledCourses.isNotEmpty()),
                         onClick = {
-                            AppRepository.importIntoSemester(context, res, createNewSemesterName = newSemName)
+                            AppRepository.importIntoSemester(context, res, createNewSemesterName = newSemName, newSemesterStart = importMonday)
                             importPreview = null
-                            Toast.makeText(context, "已新建学期「$newSemName」并完成导入", Toast.LENGTH_SHORT).show()
-                        }
+                            feedback.showSmart(context, "已新建学期「$newSemName」并完成导入", Toast.LENGTH_SHORT)
+                        },
+                        shape = RoundedCornerShape(KeJiRadius.Control)
                     ) { Text("新建学期导入") }
                 }
             },
             dismissButton = {
-                TextButton(enabled = !isAiParsing, onClick = { importPreview = null }) { Text("取消") }
+                TextButton(enabled = !isAiParsing, onClick = { importPreview = null }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
             }
         )
     }
@@ -766,27 +998,35 @@ private fun SingleNodeTimetableCard(
     onlyCurrentWeek: Boolean,
     showWeekend: Boolean,
     selectedCourseId: String,
-    courseHasNotes: (String) -> Boolean,
-    onSelectSlot: (List<CourseItem>) -> Unit
+    courseHasNotes: (CourseItem) -> Boolean,
+    onEmptySlot: (Int, Int) -> Unit,
+    onSelectSlot: (List<CourseItem>, Rect?) -> Unit
 ) {
     val visibleDays = if (showWeekend) 7 else 5
-    val nodeCount = slots.size.coerceAtLeast(11)
+    val effectiveSlots = slots
+    val nodeCount = effectiveSlots.size.coerceAtLeast(1)
     val totalGridHeight = NODE_HEIGHT * nodeCount
-    val todayDayIndex: Int? = remember(semesterStartDate, currentWeek) {
-        runCatching {
-            val semMonday = LocalDate.parse(semesterStartDate.trim())
-            val weekStart = semMonday.plusDays(((currentWeek - 1).coerceAtLeast(0)) * 7L)
-            val today = LocalDate.now()
-            val diff = ChronoUnit.DAYS.between(weekStart, today).toInt()
-            if (diff in 0..6) diff else null
-        }.getOrNull()
+    val weekStart = remember(semesterStartDate, currentWeek) {
+        runCatching { LocalDate.parse(semesterStartDate.trim()).plusWeeks((currentWeek - 1).coerceAtLeast(0).toLong()) }.getOrNull()
     }
-    val nowTime: LocalTime = remember(todayDayIndex) { LocalTime.now() }
+    val todayDayIndex = weekStart?.let { ChronoUnit.DAYS.between(it, LocalDate.now()).toInt() }
+    val dark = MaterialTheme.colorScheme.surface.luminance() < 0.4f
+    val nowTime: LocalTime by produceState(LocalTime.now()) {
+        while (true) {
+            value = LocalTime.now()
+            kotlinx.coroutines.delay(30_000L)
+        }
+    }
+    val needleNodeOffset = remember(nowTime, effectiveSlots, nodeCount) {
+        computeTimetableNeedleNodeOffset(nowTime, effectiveSlots.take(nodeCount))
+    }
+    val axisDividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
+    val gridDividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
 
     Surface(
         shape = RoundedCornerShape(KeJiRadius.Container),
         color = MaterialTheme.colorScheme.surface,
-        tonalElevation = 1.dp,
+        tonalElevation = 0.dp,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
         BoxWithConstraints(modifier = Modifier.fillMaxWidth()) {
@@ -848,46 +1088,84 @@ private fun SingleNodeTimetableCard(
                                     fontWeight = FontWeight.Bold,
                                     color = if (isTodayCol) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
                                 )
-                                if (isTodayCol) {
-                                    KeJiStatusTag("今天", KeJiStatusTone.PRIMARY)
+                                if (!needHorizontalScroll) {
+                                    weekStart?.plusDays(d.toLong())?.let { date ->
+                                        Text("${date.monthValue}/${date.dayOfMonth}",
+                                            style = MaterialTheme.typography.labelMedium,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                    }
                                 }
+                                if (isTodayCol && !needHorizontalScroll) KeJiStatusTag("今天", KeJiStatusTone.PRIMARY)
                             }
                         }
                     }
                 }
                 HorizontalDivider(modifier = Modifier.width(gridContentWidth), color = MaterialTheme.colorScheme.outlineVariant)
 
-                // 单节跨行网格主体
+                // 单节跨行网格主体（分割线零占位绘制，确保卡片与网格像素对齐、底部不截断）
                 Row(modifier = Modifier.width(gridContentWidth).height(totalGridHeight)) {
-                    // 左侧 1~11 节时间轴
+                    // 左侧 1~N 节时间轴（完整显示每节上课与下课时间，如 21:10 - 21:55）
                     Column(
                         modifier = Modifier
                             .width(timeAxisWidth)
                             .fillMaxHeight()
                             .background(MaterialTheme.colorScheme.background.copy(alpha = 0.4f))
                     ) {
-                    slots.take(nodeCount).forEachIndexed { idx, slot ->
-                        Box(
-                            modifier = Modifier.fillMaxWidth().height(NODE_HEIGHT),
-                            contentAlignment = Alignment.Center
-                        ) {
-                            Column(horizontalAlignment = Alignment.CenterHorizontally) {
-                                Text("${idx + 1}", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                                Text(slot.startTime, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                        effectiveSlots.take(nodeCount).forEachIndexed { idx, slot ->
+                            Box(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .height(NODE_HEIGHT)
+                                    .drawBehind {
+                                        if (idx < nodeCount - 1) {
+                                            drawLine(
+                                                color = axisDividerColor,
+                                                start = Offset(0f, size.height - 0.5f),
+                                                end = Offset(size.width, size.height - 0.5f),
+                                                strokeWidth = 1.dp.toPx()
+                                            )
+                                        }
+                                    },
+                                contentAlignment = Alignment.Center
+                            ) {
+                                Column(horizontalAlignment = Alignment.CenterHorizontally) {
+                                    Text(
+                                        "${idx + 1}",
+                                        style = MaterialTheme.typography.labelMedium,
+                                        fontWeight = FontWeight.Bold,
+                                        lineHeight = 15.sp
+                                    )
+                                    Text(
+                                        slot.startTime,
+                                        fontSize = 10.sp,
+                                        lineHeight = 12.sp,
+                                        color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                        maxLines = 1,
+                                        softWrap = false
+                                    )
+                                    if (slot.endTime.isNotBlank()) {
+                                        Text(
+                                            slot.endTime,
+                                            fontSize = 10.sp,
+                                            lineHeight = 12.sp,
+                                            color = MaterialTheme.colorScheme.onSurfaceVariant.copy(alpha = 0.72f),
+                                            maxLines = 1,
+                                            softWrap = false
+                                        )
+                                    }
+                                }
                             }
                         }
-                        if (idx < nodeCount - 1) {
-                            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f))
-                        }
                     }
-                }
 
                 // 右侧每天一列，按 startNode 与 step 绝对定位铺展
                 for (d in 0 until visibleDays) {
                     val isTodayCol = todayDayIndex == d
-                    val dayCourses = courses.filter { c ->
-                        c.dayOfWeek == d && (!onlyCurrentWeek || c.isActiveInWeek(currentWeek))
-                    }.sortedWith(compareByDescending<CourseItem> { it.isActiveInWeek(currentWeek) }.thenBy { it.startNode })
+                    val dayCourses = remember(courses, d, onlyCurrentWeek, currentWeek) {
+                        courses.filter { c ->
+                            c.dayOfWeek == d && (!onlyCurrentWeek || c.isActiveInWeek(currentWeek))
+                        }.sortedWith(compareByDescending<CourseItem> { it.isActiveInWeek(currentWeek) }.thenBy { it.startNode })
+                    }
 
                     Box(
                         modifier = Modifier
@@ -898,13 +1176,30 @@ private fun SingleNodeTimetableCard(
                                 else Modifier
                             )
                     ) {
-                        // 淡雅背景网格线
+                        // 淡雅背景网格线（零占位绘制，消除累计偏移）
                         Column(modifier = Modifier.fillMaxSize()) {
                             repeat(nodeCount) { idx ->
-                                Spacer(modifier = Modifier.fillMaxWidth().height(NODE_HEIGHT))
-                                if (idx < nodeCount - 1) {
-                                    HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f))
-                                }
+                                val occupied = dayCourses.any { idx + 1 in it.startNode until (it.startNode + it.step) }
+                                Box(
+                                    Modifier
+                                        .fillMaxWidth()
+                                        .height(NODE_HEIGHT)
+                                        .drawBehind {
+                                            if (idx < nodeCount - 1) {
+                                                drawLine(
+                                                    color = gridDividerColor,
+                                                    start = Offset(0f, size.height - 0.5f),
+                                                    end = Offset(size.width, size.height - 0.5f),
+                                                    strokeWidth = 1.dp.toPx()
+                                                )
+                                            }
+                                        }
+                                        .then(
+                                            if (!occupied && idx < effectiveSlots.size) Modifier.clickable(
+                                                onClickLabel = "在${DAY_NAMES[d]}第${idx + 1}节添加课程"
+                                            ) { onEmptySlot(d, idx + 1) } else Modifier
+                                        )
+                                )
                             }
                         }
 
@@ -914,26 +1209,41 @@ private fun SingleNodeTimetableCard(
                             val topOffset = NODE_HEIGHT * (node - 1)
                             val primary = list.first()
                             val blockHeight = (NODE_HEIGHT * primary.step.coerceIn(1, nodeCount - node + 1)) - 4.dp
-                            val accent = CourseAccents[primary.colorIndex % CourseAccents.size]
+                            val accent = courseAccentColor(primary.colorIndex)
                             val isSel = list.any { it.id == selectedCourseId }
                             val activeWeek = primary.isActiveInWeek(currentWeek)
                             val skipped = primary.isSkippedInWeek(currentWeek)
-                            val hasNote = courseHasNotes(primary.name)
-                            val isOngoing = isTodayCol && activeWeek && !skipped && runCatching {
-                                val st = LocalTime.parse(primary.startTime)
-                                val et = LocalTime.parse(primary.endTime)
-                                !nowTime.isBefore(st) && !nowTime.isAfter(et)
-                            }.getOrDefault(false)
-
+                            val hasNote = courseHasNotes(primary)
+                            val progress = if (isTodayCol && activeWeek && !skipped)
+                                lessonProgress(primary.startTime, primary.endTime, nowTime) else null
+                            val isOngoing = progress != null
+                            var bounds by remember(primary.id) { mutableStateOf<Rect?>(null) }
+                            val press = remember { androidx.compose.foundation.interaction.MutableInteractionSource() }
                             Surface(
                                 modifier = Modifier
                                     .fillMaxWidth()
                                     .offset(y = topOffset + 2.dp)
                                     .height(blockHeight)
                                     .padding(horizontal = 3.dp)
-                                    .clickable { onSelectSlot(list) },
+                                    .onGloballyPositioned { bounds = it.boundsInWindow() }
+                                    .keJiPressScale(.982f, press)
+                                    .drawWithContent {
+                                        drawContent()
+                                        if (progress != null) {
+                                            val inset = 10.dp.toPx()
+                                            val y = size.height - 2.dp.toPx()
+                                            drawLine(accent, Offset(inset, y),
+                                                Offset(inset + (size.width - 2 * inset).coerceAtLeast(0f) * progress, y),
+                                                2.dp.toPx())
+                                        }
+                                    }
+                                    .clickable(interactionSource = press, indication = null) { onSelectSlot(list, bounds) },
                                 shape = RoundedCornerShape(KeJiRadius.Card),
-                                color = accent.copy(alpha = if (activeWeek) 0.14f else 0.05f),
+                                color = accent.copy(alpha = when {
+                                    !activeWeek -> 0.045f
+                                    dark -> 0.22f
+                                    else -> 0.105f
+                                }).compositeOver(MaterialTheme.colorScheme.surface),
                                 border = BorderStroke(
                                     width = when {
                                         isSel -> 2.dp
@@ -943,7 +1253,7 @@ private fun SingleNodeTimetableCard(
                                     color = when {
                                         isSel -> MaterialTheme.colorScheme.primary
                                         isOngoing -> MaterialTheme.colorScheme.primary.copy(alpha = 0.85f)
-                                        else -> accent.copy(alpha = 0.25f)
+                                        else -> androidx.compose.ui.graphics.Color.Transparent
                                     }
                                 )
                             ) {
@@ -957,21 +1267,21 @@ private fun SingleNodeTimetableCard(
                                     Column(
                                         modifier = Modifier
                                             .fillMaxSize()
-                                            .padding(horizontal = 7.dp, vertical = 6.dp),
+                                            .padding(horizontal = if (needHorizontalScroll) 5.dp else 11.dp, vertical = if (primary.step == 1) 3.dp else 9.dp),
                                         verticalArrangement = Arrangement.SpaceBetween
                                     ) {
                                         Column(verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                             Text(
                                                 text = primary.name,
-                                                style = MaterialTheme.typography.labelMedium,
+                                                style = if (needHorizontalScroll) MaterialTheme.typography.labelMedium else MaterialTheme.typography.bodyMedium,
                                                 fontWeight = FontWeight.Bold,
                                                 color = if (activeWeek) MaterialTheme.colorScheme.onSurface else MaterialTheme.colorScheme.onSurfaceVariant,
-                                                maxLines = if (primary.step >= 3) 3 else 2,
+                                                maxLines = if (primary.step == 1) 1 else if (primary.step >= 3) 3 else 2,
                                                 overflow = TextOverflow.Ellipsis
                                             )
                                             Text(
                                                 text = primary.room.replace("(观澜湖)", ""),
-                                                style = MaterialTheme.typography.labelSmall,
+                                                style = MaterialTheme.typography.labelMedium,
                                                 color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                 maxLines = 1,
                                                 overflow = TextOverflow.Ellipsis
@@ -980,7 +1290,7 @@ private fun SingleNodeTimetableCard(
                                                 Text(
                                                     text = "${primary.startTime}-${primary.endTime}",
                                                     style = MaterialTheme.typography.labelSmall,
-                                                    color = accent,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     fontWeight = FontWeight.Medium,
                                                     maxLines = 1,
                                                     softWrap = false,
@@ -997,9 +1307,9 @@ private fun SingleNodeTimetableCard(
                                             val (stTxt, stCol) = when {
                                                 isOngoing -> "上课中" to MaterialTheme.colorScheme.primary
                                                 !activeWeek -> "非本周" to MaterialTheme.colorScheme.onSurfaceVariant
-                                                !primary.autoRecord -> "手动" to MaterialTheme.colorScheme.onSurfaceVariant
-                                                skipped -> "跳过" to WarningAmber
-                                                else -> "自动录" to SuccessGreen
+                                                !primary.autoRecord -> "手动录音" to MaterialTheme.colorScheme.onSurfaceVariant
+                                                skipped -> "跳过" to keJiColors.warning.onTint(0.10f)
+                                                else -> "自动录音" to MaterialTheme.colorScheme.primary
                                             }
                                             Text(
                                                 text = stTxt,
@@ -1023,7 +1333,7 @@ private fun SingleNodeTimetableCard(
                                             }
                                             if (hasNote) {
                                                 Text(
-                                                    text = "笔记",
+                                                    text = "有笔记",
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.primary,
                                                     maxLines = 1,
@@ -1035,6 +1345,27 @@ private fun SingleNodeTimetableCard(
                                 }
                             }
                         }
+                        if (isTodayCol && needleNodeOffset != null) {
+                            Row(
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .offset(y = NODE_HEIGHT * needleNodeOffset - 3.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Box(
+                                    modifier = Modifier
+                                        .size(7.dp)
+                                        .clip(CircleShape)
+                                        .background(MaterialTheme.colorScheme.primary)
+                                )
+                                Box(
+                                    modifier = Modifier
+                                        .weight(1f)
+                                        .height(1.5.dp)
+                                        .background(MaterialTheme.colorScheme.primary.copy(alpha = 0.85f))
+                                )
+                            }
+                        }
                     }
                 }
             }
@@ -1044,13 +1375,76 @@ private fun SingleNodeTimetableCard(
     }
 }
 
+internal fun resolveEffectiveScheduleSlots(
+    slots: List<PeriodSlot>,
+    courses: List<CourseItem>
+): List<PeriodSlot> {
+    val maxCourseNode = courses.maxOfOrNull {
+        (it.startNode + it.step - 1).coerceAtLeast(it.startNode)
+    } ?: 0
+    val targetCount = maxOf(slots.size, maxCourseNode, 1).coerceAtMost(20)
+    if (slots.size >= targetCount) return slots
+    val result = slots.toMutableList()
+    var lastEndMin = result.lastOrNull()?.endTime?.let {
+        runCatching { LocalTime.parse(it.trim()) }.getOrNull()?.let { t -> t.hour * 60 + t.minute }
+    } ?: (21 * 60 + 55)
+    for (node in (result.size + 1)..targetCount) {
+        val startMin = (lastEndMin + 10).coerceAtMost(23 * 60 + 40)
+        val endMin = (startMin + 45).coerceAtMost(23 * 60 + 59)
+        result.add(
+            PeriodSlot(
+                id = node.toString(),
+                label = "第 $node 节",
+                startTime = String.format(Locale.US, "%02d:%02d", startMin / 60, startMin % 60),
+                endTime = String.format(Locale.US, "%02d:%02d", endMin / 60, endMin % 60)
+            )
+        )
+        lastEndMin = endMin
+    }
+    return result
+}
+
+internal fun computeTimetableNeedleNodeOffset(
+    now: LocalTime,
+    slots: List<PeriodSlot>
+): Float? {
+    if (slots.isEmpty()) return null
+    val parsed = slots.mapNotNull { slot ->
+        val s = runCatching { LocalTime.parse(slot.startTime.trim()) }.getOrNull() ?: return@mapNotNull null
+        val e = runCatching { LocalTime.parse(slot.endTime.trim()) }.getOrNull() ?: return@mapNotNull null
+        val sMin = s.hour * 60 + s.minute
+        val eMin = e.hour * 60 + e.minute
+        if (eMin > sMin) sMin to eMin else null
+    }
+    if (parsed.size != slots.size) return null
+    val nowMin = now.hour * 60 + now.minute
+    val firstStart = parsed.first().first
+    val lastEnd = parsed.last().second
+    if (nowMin < firstStart - 20 || nowMin > lastEnd + 20) return null
+    if (nowMin < firstStart) return 0.04f
+    if (nowMin >= lastEnd) return (parsed.size - 0.04f).coerceAtLeast(0f)
+
+    for (i in parsed.indices) {
+        val (sMin, eMin) = parsed[i]
+        if (nowMin in sMin..eMin) {
+            val frac = (nowMin - sMin).toFloat() / (eMin - sMin).coerceAtLeast(1)
+            return (i + frac).coerceIn(0f, parsed.size.toFloat())
+        }
+        val nextStart = parsed.getOrNull(i + 1)?.first
+        if (nextStart != null && nowMin in (eMin + 1) until nextStart) {
+            return (i + 1).toFloat()
+        }
+    }
+    return null
+}
+
 @Composable
 private fun UnscheduledCoursesSection(
     list: List<com.kejipad.app.model.UnscheduledCourse>,
     onManualRecord: (com.kejipad.app.model.UnscheduledCourse) -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(18.dp),
+        shape = RoundedCornerShape(KeJiRadius.Container),
         color = MaterialTheme.colorScheme.surface,
         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
     ) {
@@ -1062,8 +1456,8 @@ private fun UnscheduledCoursesSection(
             ) {
                 Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                     Text("无固定排课时间实践课", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.Bold)
-                    Surface(shape = RoundedCornerShape(999.dp), color = WarningAmber.copy(alpha = 0.14f)) {
-                        Text("随时手动开录", style = MaterialTheme.typography.labelSmall, color = WarningAmber, modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
+                    Surface(shape = RoundedCornerShape(999.dp), color = keJiColors.warning.copy(alpha = 0.14f)) {
+                        Text("随时手动开录", style = MaterialTheme.typography.labelSmall, color = keJiColors.warning.onTint(0.14f), modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp))
                     }
                 }
                 Text("共 ${list.size} 门", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
@@ -1074,7 +1468,7 @@ private fun UnscheduledCoursesSection(
             } else {
                 list.forEach { u ->
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Card),
                         color = MaterialTheme.colorScheme.background,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
@@ -1095,7 +1489,7 @@ private fun UnscheduledCoursesSection(
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            Button(onClick = { onManualRecord(u) }, shape = RoundedCornerShape(10.dp)) {
+                            Button(onClick = { onManualRecord(u) }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("开录")
@@ -1109,12 +1503,57 @@ private fun UnscheduledCoursesSection(
 }
 
 @Composable
+private fun CoursePanel(onDismiss: () -> Unit, origin: Rect? = null, content: @Composable (close: () -> Unit) -> Unit) {
+    val entrance = remember { androidx.compose.animation.core.Animatable(0f) }
+    var closing by remember { mutableStateOf(false) }
+    val close = { closing = true }
+    LaunchedEffect(closing) {
+        if (closing) {
+            entrance.animateTo(0f, tween(135))
+            onDismiss()
+        } else entrance.animateTo(1f, tween(210))
+    }
+    Dialog(onDismissRequest = close, properties = DialogProperties(usePlatformDefaultWidth = false)) {
+        BoxWithConstraints(Modifier.fillMaxSize().imePadding()) {
+            val wide = maxWidth >= 760.dp
+            var panelBounds by remember { mutableStateOf<Rect?>(null) }
+            Box(Modifier.fillMaxSize().clickable(onClickLabel = "取消", onClick = close))
+            Surface(
+                modifier = Modifier.align(Alignment.CenterEnd)
+                    .width(if (wide) 480.dp else maxWidth).fillMaxHeight()
+                    .onGloballyPositioned { panelBounds = it.boundsInWindow() }
+                    .graphicsLayer {
+                        val remaining = 1f - entrance.value
+                        val box = panelBounds
+                        if (origin != null && box != null && box.width > 0 && box.height > 0) {
+                            val scale = (origin.width / box.width).coerceIn(.28f, .85f)
+                            scaleX = 1f - remaining * (1f - scale)
+                            scaleY = scaleX
+                            translationX = remaining * (origin.center.x - box.center.x)
+                            translationY = remaining * (origin.center.y - box.center.y)
+                        } else if (wide) translationX = remaining * 100.dp.toPx()
+                        alpha = 1f - remaining * remaining
+                    },
+                color = MaterialTheme.colorScheme.surface,
+                shape = RoundedCornerShape(topStart = if (wide) KeJiRadius.Container else 0.dp, bottomStart = if (wide) KeJiRadius.Container else 0.dp)
+            ) {
+                content(close)
+            }
+        }
+    }
+}
+
+@Composable
 private fun CourseDetailDialog(
+    origin: Rect?,
     slotCourses: List<CourseItem>,
     course: CourseItem,
     leadMinutes: Int,
     currentWeek: Int,
-    hasNotes: Boolean,
+    lessonNotes: List<com.kejipad.app.model.ClassNote>,
+    unlinked: List<com.kejipad.app.model.ClassNote>,
+    linkNote: (String) -> Unit,
+    openLesson: (String) -> Unit,
     onSelectCourse: (CourseItem) -> Unit,
     onDismiss: () -> Unit,
     onToggleAuto: (CourseItem) -> Unit,
@@ -1124,7 +1563,7 @@ private fun CourseDetailDialog(
     onStartRecordNow: (CourseItem) -> Unit,
     onViewNotes: (CourseItem) -> Unit
 ) {
-    val accent = CourseAccents[course.colorIndex % CourseAccents.size]
+    val accent = courseAccentColor(course.colorIndex)
     val skipped = course.isSkippedInWeek(currentWeek)
     val triggerText = remember(course.startTime, leadMinutes) {
         val parts = course.startTime.split(":")
@@ -1134,22 +1573,24 @@ private fun CourseDetailDialog(
         String.format(Locale.US, "%02d:%02d", total / 60, total % 60)
     }
 
-    Dialog(onDismissRequest = onDismiss) {
-        Surface(
-            shape = RoundedCornerShape(22.dp),
-            color = MaterialTheme.colorScheme.surface,
-            border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-            tonalElevation = 4.dp,
-            modifier = Modifier
-                .fillMaxWidth()
-                .widthIn(max = 460.dp)
-        ) {
-            Column(
-                modifier = Modifier
-                    .verticalScroll(rememberScrollState())
-                    .padding(18.dp),
-                verticalArrangement = Arrangement.spacedBy(14.dp)
-            ) {
+    var confirmDelete by remember(course.id) { mutableStateOf(false) }
+    if (confirmDelete) {
+        KeJiAlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text("从课表删除这门课？") },
+            text = { Text("《${course.name}》的所有上课周次都会从当前学期移除。已有笔记和录音会保留。") },
+            confirmButton = {
+                TextButton(onClick = { confirmDelete = false; onDelete(course) }, shape = RoundedCornerShape(KeJiRadius.Control)) {
+                    Text("删除课程", color = MaterialTheme.colorScheme.error)
+                }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") } }
+        )
+    }
+    CoursePanel(onDismiss, origin) { closePanel ->
+        Column(Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 18.dp)) {
+            Column(Modifier.weight(1f).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(18.dp)) {
                 if (slotCourses.size > 1) {
                     Row(
                         modifier = Modifier.horizontalScroll(rememberScrollState()),
@@ -1158,7 +1599,7 @@ private fun CourseDetailDialog(
                         slotCourses.forEach { candidate ->
                             val isCur = candidate.id == course.id
                             Surface(
-                                shape = RoundedCornerShape(999.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control),
                                 color = if (isCur) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.background,
                                 border = BorderStroke(1.dp, if (isCur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.clickable { onSelectCourse(candidate) }
@@ -1187,16 +1628,13 @@ private fun CourseDetailDialog(
                             horizontalArrangement = Arrangement.spacedBy(8.dp)
                         ) {
                             Box(modifier = Modifier.size(10.dp).clip(CircleShape).background(accent))
-                            Text(course.name, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
+                            Text(course.name, style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.Bold)
                         }
                         Row {
-                            IconButton(onClick = { onEdit(course) }, modifier = Modifier.size(32.dp)) {
+                            IconButton(onClick = { onEdit(course) }, modifier = Modifier.size(48.dp)) {
                                 Icon(Icons.Default.Edit, contentDescription = "编辑课程", modifier = Modifier.size(18.dp))
                             }
-                            IconButton(onClick = { onDelete(course) }, modifier = Modifier.size(32.dp)) {
-                                Icon(Icons.Default.Delete, contentDescription = "删除课程", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.error)
-                            }
-                            IconButton(onClick = onDismiss, modifier = Modifier.size(32.dp)) {
+                            IconButton(onClick = closePanel, modifier = Modifier.size(48.dp)) {
                                 Icon(Icons.Default.Close, contentDescription = "关闭", modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
                         }
@@ -1216,7 +1654,7 @@ private fun CourseDetailDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
 
                 Surface(
-                    shape = RoundedCornerShape(14.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Card),
                     color = MaterialTheme.colorScheme.background,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
@@ -1254,13 +1692,13 @@ private fun CourseDetailDialog(
                                     )
                                 }
                             }
-                            OutlinedButton(onClick = { onToggleSkipWeek(course) }, shape = RoundedCornerShape(8.dp)) {
+                            OutlinedButton(onClick = { onToggleSkipWeek(course) }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Text("设置跳过周")
                             }
                         }
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                         Text(
-                            text = "触发时刻：$triggerText（提前 $leadMinutes 分钟弹窗开录）",
+                            text = "课前 $leadMinutes 分钟提醒  ·  $triggerText",
                             style = MaterialTheme.typography.bodySmall,
                             color = MaterialTheme.colorScheme.primary
                         )
@@ -1271,20 +1709,41 @@ private fun CourseDetailDialog(
                     Button(
                         onClick = { onStartRecordNow(course) },
                         modifier = Modifier.fillMaxWidth(),
-                        shape = RoundedCornerShape(12.dp)
+                        shape = RoundedCornerShape(KeJiRadius.Control)
                     ) {
                         Icon(Icons.Default.Mic, contentDescription = null, modifier = Modifier.size(18.dp))
                         Spacer(Modifier.width(6.dp))
-                        Text("立即进入录音台录制本课")
+                        Text("开始录制本课")
                     }
-                    if (hasNotes) {
+                    lessonNotes.forEach { note ->
+                        Button(onClick = { openLesson(note.id) }, modifier = Modifier.fillMaxWidth()) {
+                            Text(if (lessonNotes.size == 1) "查看本节笔记" else note.title + " · " + note.createdAtText)
+                        }
+                    }
+                    if (unlinked.isNotEmpty() && course.isActiveInWeek(currentWeek) && !course.isSkippedInWeek(currentWeek)) {
+                        var picking by remember(course.id) { mutableStateOf(false) }
+                        Box {
+                            TextButton(onClick = { picking = true }) { Text("关联已有笔记") }
+                            androidx.compose.material3.DropdownMenu(expanded = picking, onDismissRequest = { picking = false }) {
+                                unlinked.forEach { note ->
+                                    androidx.compose.material3.DropdownMenuItem(text = { Text(note.title + " · " + note.createdAtText) },
+                                        onClick = { picking = false; linkNote(note.id) })
+                                }
+                            }
+                        }
+                    }
+                    run {
                         OutlinedButton(
                             onClick = { onViewNotes(course) },
                             modifier = Modifier.fillMaxWidth(),
-                            shape = RoundedCornerShape(12.dp)
-                        ) { Text("查看该课程 AI 课堂笔记 →") }
+                            shape = RoundedCornerShape(KeJiRadius.Control)
+                        ) { Text("查看本科目全部笔记") }
                     }
                 }
+            }
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            TextButton(onClick = { confirmDelete = true }, modifier = Modifier.align(Alignment.End), shape = RoundedCornerShape(KeJiRadius.Control)) {
+                Text("删除课程", color = MaterialTheme.colorScheme.error)
             }
         }
     }
@@ -1304,11 +1763,13 @@ private fun SemesterManagerDialog(
     val context = LocalContext.current
     var newName by remember { mutableStateOf("") }
     var newCode by remember { mutableStateOf("") }
+    var newStart by rememberSaveable { mutableStateOf("") }
+    val validMonday = runCatching { LocalDate.parse(newStart.trim()).dayOfWeek.value == 1 }.getOrDefault(false)
     var startDateDraft by remember(activeSemester.id, activeSemester.startDate) { mutableStateOf(activeSemester.startDate) }
     var renameTargetId by remember { mutableStateOf("") }
     var renameText by remember { mutableStateOf("") }
 
-    AlertDialog(
+    KeJiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("多学期管理与自动算周", fontWeight = FontWeight.Bold) },
         text = {
@@ -1317,7 +1778,7 @@ private fun SemesterManagerDialog(
                 semesters.forEach { sem ->
                     val isCur = sem.id == activeSemester.id
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Card),
                         color = if (isCur) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.background,
                         border = BorderStroke(1.dp, if (isCur) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.fillMaxWidth().clickable { onSwitch(sem.id) }
@@ -1347,8 +1808,8 @@ private fun SemesterManagerDialog(
 
                 if (renameTargetId.isNotBlank()) {
                     Row(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalAlignment = Alignment.CenterVertically) {
-                        OutlinedTextField(value = renameText, onValueChange = { renameText = it }, label = { Text("修改学期名") }, singleLine = true, modifier = Modifier.weight(1f))
-                        Button(onClick = { onRename(renameTargetId, renameText); renameTargetId = "" }) { Text("保存") }
+                        OutlinedTextField(value = renameText, onValueChange = { renameText = it }, label = { Text("修改学期名") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(KeJiRadius.Card))
+                        Button(onClick = { onRename(renameTargetId, renameText); renameTargetId = "" }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("保存") }
                     }
                 }
 
@@ -1360,18 +1821,19 @@ private fun SemesterManagerDialog(
                         onValueChange = { startDateDraft = it },
                         placeholder = { Text("yyyy-MM-dd") },
                         singleLine = true,
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(KeJiRadius.Card)
                     )
                     OutlinedButton(onClick = {
                         showWeekMondayDatePicker(context, startDateDraft) { pickedMonday ->
                             startDateDraft = pickedMonday
                         }
-                    }) {
+                    }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                         Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("日历")
                     }
-                    Button(onClick = { onUpdateStartDate(startDateDraft) }) { Text("应用") }
+                    Button(onClick = { onUpdateStartDate(startDateDraft) }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("应用") }
                 }
                 Text(
                     text = "按 $startDateDraft 推算本周为第 ${AppRepository.calculateWeekFromDate(startDateDraft)} 周",
@@ -1382,136 +1844,222 @@ private fun SemesterManagerDialog(
                 HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
                 Text("新建学期：", style = MaterialTheme.typography.labelMedium, fontWeight = FontWeight.SemiBold)
                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("名称（如 大三下）") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = newCode, onValueChange = { newCode = it }, label = { Text("代码（选填）") }, singleLine = true, modifier = Modifier.weight(1f))
+                    OutlinedTextField(value = newName, onValueChange = { newName = it }, label = { Text("名称（如 大三下）") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(KeJiRadius.Card))
+                    OutlinedTextField(value = newCode, onValueChange = { newCode = it }, label = { Text("代码（选填）") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(KeJiRadius.Card))
                 }
-                Button(enabled = newName.isNotBlank(), onClick = { onCreate(newName, newCode, "2027-03-01") }, modifier = Modifier.fillMaxWidth()) {
+                OutlinedTextField(value = newStart, onValueChange = { newStart = it },
+                    label = { Text("第一周周一（YYYY-MM-DD）") }, singleLine = true,
+                    isError = newStart.isNotBlank() && !validMonday,
+                    supportingText = { if (newStart.isNotBlank() && !validMonday) Text("请填写有效的周一日期，如 2026-09-07") },
+                    modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(KeJiRadius.Card))
+                Button(enabled = newName.isNotBlank() && validMonday, onClick = { onCreate(newName, newCode, newStart.trim()) }, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(KeJiRadius.Control)) {
                     Text("新建并切换至该学期")
                 }
             }
         },
-        confirmButton = { TextButton(onClick = onDismiss) { Text("关闭") } }
+        confirmButton = { TextButton(onClick = onDismiss, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("关闭") } }
     )
 }
 
+@OptIn(ExperimentalLayoutApi::class)
 @Composable
 private fun CourseEditDialog(
+    existingCourses: List<CourseItem>, currentWeek: Int,
     initial: CourseItem?,
+    newSlot: Pair<Int, Int>?,
     slots: List<PeriodSlot>,
     onDismiss: () -> Unit,
     onSave: (CourseItem) -> Unit
 ) {
-    var name by remember { mutableStateOf(initial?.name.orEmpty()) }
-    var teacher by remember { mutableStateOf(initial?.teacher.orEmpty()) }
-    var room by remember { mutableStateOf(initial?.room.orEmpty()) }
-    var dayIdx by remember { mutableIntStateOf(initial?.dayOfWeek ?: 0) }
-    var startNode by remember { mutableIntStateOf(initial?.startNode?.coerceIn(1, slots.size.coerceAtLeast(1)) ?: 1) }
-    var step by remember { mutableIntStateOf(initial?.step?.coerceIn(1, 8) ?: 2) }
-    var weeksText by remember { mutableStateOf(initial?.weeksText ?: "1-16周") }
+    var templateId by rememberSaveable { mutableStateOf<String?>(null) }
+    var name by rememberSaveable { mutableStateOf(initial?.name.orEmpty()) }
+    var teacher by rememberSaveable { mutableStateOf(initial?.teacher.orEmpty()) }
+    var room by rememberSaveable { mutableStateOf(initial?.room.orEmpty()) }
+    var dayIdx by rememberSaveable { mutableIntStateOf(initial?.dayOfWeek ?: newSlot?.first ?: 0) }
+    var startNode by rememberSaveable { mutableIntStateOf(initial?.startNode?.coerceIn(1, slots.size.coerceAtLeast(1)) ?: newSlot?.second ?: 1) }
+    var step by rememberSaveable { mutableIntStateOf(initial?.step?.coerceIn(1, 8) ?: minOf(2, (slots.size - startNode + 1).coerceAtLeast(1))) }
+    var weeksText by rememberSaveable { mutableStateOf(initial?.weeksText ?: "1-16周") }
 
     val startSlot = slots.find { it.id == startNode.toString() } ?: slots.firstOrNull()
     val endNode = (startNode + step - 1).coerceAtMost(slots.size.coerceAtLeast(1))
     val endSlot = slots.find { it.id == endNode.toString() } ?: startSlot
 
-    AlertDialog(
-        onDismissRequest = onDismiss,
-        title = { Text(if (initial == null) "添加新课程" else "编辑课程", fontWeight = FontWeight.Bold) },
-        text = {
-            Column(modifier = Modifier.verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
-                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("课程名称") }, singleLine = true, modifier = Modifier.fillMaxWidth())
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedTextField(value = teacher, onValueChange = { teacher = it }, label = { Text("教师") }, singleLine = true, modifier = Modifier.weight(1f))
-                    OutlinedTextField(value = room, onValueChange = { room = it }, label = { Text("教室") }, singleLine = true, modifier = Modifier.weight(1f))
+    var useOwnTime by rememberSaveable(initial?.id) {
+        val first = slots.find { it.id == initial?.startNode?.toString() }
+        val last = slots.find { it.id == initial?.let { c -> c.startNode + c.step - 1 }?.toString() }
+        mutableStateOf(initial != null && (initial.startTime != first?.startTime || initial.endTime != last?.endTime))
+    }
+    var ownStart by rememberSaveable(initial?.id) { mutableStateOf(initial?.startTime ?: startSlot?.startTime.orEmpty()) }
+    var ownEnd by rememberSaveable(initial?.id) { mutableStateOf(initial?.endTime ?: endSlot?.endTime.orEmpty()) }
+    val chosenStart = if (useOwnTime) ownStart.trim() else startSlot?.startTime.orEmpty()
+    val chosenEnd = if (useOwnTime) ownEnd.trim() else endSlot?.endTime.orEmpty()
+    val startClock = com.kejipad.app.model.parseScheduleClock(chosenStart)
+    val endClock = com.kejipad.app.model.parseScheduleClock(chosenEnd)
+    val timesValid = startClock != null && endClock != null && startClock != endClock &&
+        (endClock > startClock || initial?.let { it.startTime == chosenStart && it.endTime == chosenEnd } == true)
+    val activeWeeks = remember(weeksText) { ExcelScheduleCodec.parseActiveWeeks(weeksText) }
+    CoursePanel(onDismiss) { closePanel ->
+        Column(Modifier.fillMaxSize().navigationBarsPadding().padding(horizontal = 24.dp, vertical = 18.dp),
+            verticalArrangement = Arrangement.spacedBy(14.dp)) {
+            Text(if (initial == null) "添加课程" else "编辑课程",
+                style = MaterialTheme.typography.headlineSmall, fontWeight = FontWeight.Bold)
+            Text("${DAY_NAMES.getOrNull(dayIdx).orEmpty()}   ·   第${startNode}节起   ·   $chosenStart – $chosenEnd",
+                color = MaterialTheme.colorScheme.primary, style = MaterialTheme.typography.titleSmall)
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Column(modifier = Modifier.weight(1f).verticalScroll(rememberScrollState()), verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                if (initial == null && existingCourses.isNotEmpty()) {
+                    Text("从本学期导入", style = MaterialTheme.typography.labelLarge)
+                    Row(Modifier.fillMaxWidth().horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                        TextButton(onClick = {
+                            name = ""; teacher = ""; room = ""; weeksText = "1-16周"; templateId = null
+                            step = minOf(2, (slots.size-startNode+1).coerceAtLeast(1))
+                        }) { Text("＋ 独立新课") }
+                        existingCourses.distinctBy { it.name to it.teacher }.forEach { item ->
+                            androidx.compose.material3.FilterChip(selected = templateId == item.id, onClick = {
+                                templateId = item.id
+                                name = item.name; teacher = item.teacher; room = item.room
+                                step = item.step.coerceIn(1, minOf(8, slots.size-startNode+1).coerceAtLeast(1))
+                                weeksText = "${currentWeek}周"
+                            }, label = { Text(item.name) })
+                        }
+                    }
+                    Row {
+                        val last = maxOf(currentWeek, existingCourses.maxOf { it.endWeek })
+                        TextButton(onClick = { weeksText = "${currentWeek}周" }) { Text("仅第${currentWeek}周") }
+                        TextButton(onClick = { weeksText = "$currentWeek-${last}周" }) { Text("剩余周次") }
+                        TextButton(onClick = { weeksText = "1-${last}周" }) { Text("全学期") }
+                    }
                 }
-                Text("星期：", style = MaterialTheme.typography.labelMedium)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
+                OutlinedTextField(value = name, onValueChange = { name = it }, label = { Text("课程名称") }, singleLine = true, modifier = Modifier.fillMaxWidth(), shape = RoundedCornerShape(KeJiRadius.Card))
+                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                    OutlinedTextField(value = teacher, onValueChange = { teacher = it }, label = { Text("教师") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(KeJiRadius.Card))
+                    OutlinedTextField(value = room, onValueChange = { room = it }, label = { Text("教室") }, singleLine = true, modifier = Modifier.weight(1f), shape = RoundedCornerShape(KeJiRadius.Card))
+                }
+                Text("星期", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
                     DAY_NAMES.forEachIndexed { idx, label ->
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = if (dayIdx == idx) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.background,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier.clickable { dayIdx = idx }
                         ) {
-                            Text(label, style = MaterialTheme.typography.labelSmall, color = if (dayIdx == idx) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                            Text(label, style = MaterialTheme.typography.labelLarge, color = if (dayIdx == idx) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 10.dp, vertical = 11.dp))
                         }
                     }
                 }
-                Text("起始节次（共 ${slots.size} 节，当前时间：${startSlot?.startTime ?: "07:40"} - ${endSlot?.endTime ?: "09:20"}）：", style = MaterialTheme.typography.labelMedium)
-                Row(modifier = Modifier.horizontalScroll(rememberScrollState()), horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    (1..slots.size.coerceAtLeast(11)).forEach { n ->
+                if (initial != null && (dayIdx != initial.dayOfWeek || startNode != initial.startNode || step != initial.step)) {
+                    val before = DAY_NAMES.getOrNull(initial.dayOfWeek).orEmpty() + " " + initial.startTime + "–" + initial.endTime
+                    val after = DAY_NAMES.getOrNull(dayIdx).orEmpty() + " $chosenStart–$chosenEnd"
+                    androidx.compose.animation.Crossfade(after, animationSpec = tween(160), label = "timeChange") { target ->
+                        Text("$before  →  $target", style = MaterialTheme.typography.labelMedium, color = MaterialTheme.colorScheme.primary)
+                    }
+                }
+                Text("起始节次", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    (1..slots.size).forEach { n ->
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = if (startNode == n) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.background,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
-                            modifier = Modifier.clickable { startNode = n }
+                            modifier = Modifier.clickable { startNode = n; if (n + step - 1 > slots.size) step = 1 }
                         ) {
-                            Text("第${n}节", style = MaterialTheme.typography.labelSmall, color = if (startNode == n) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 9.dp, vertical = 6.dp))
+                            Text("第${n}节", style = MaterialTheme.typography.labelLarge, color = if (startNode == n) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 9.dp, vertical = 11.dp))
                         }
                     }
                 }
-                Text("连上节数：", style = MaterialTheme.typography.labelMedium)
-                Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
-                    listOf(1, 2, 3, 4, 8).forEach { st ->
+                Text("连续节数", style = MaterialTheme.typography.labelMedium)
+                FlowRow(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
+                    (1..minOf(8, slots.size - startNode + 1)).forEach { st ->
                         Surface(
-                            shape = RoundedCornerShape(8.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = if (step == st) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.background,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier.clickable { step = st }
                         ) {
-                            Text("${st}节", style = MaterialTheme.typography.labelSmall, color = if (step == st) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 10.dp, vertical = 6.dp))
+                            Text("${st}节", style = MaterialTheme.typography.labelLarge, color = if (step == st) MaterialTheme.colorScheme.onPrimary else MaterialTheme.colorScheme.onSurface, modifier = Modifier.padding(horizontal = 10.dp, vertical = 11.dp))
                         }
                     }
+                }
+                Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically,
+                    horizontalArrangement = Arrangement.SpaceBetween) {
+                    Text("自定上课时间", style = MaterialTheme.typography.bodyMedium)
+                    Switch(checked = useOwnTime, onCheckedChange = { custom ->
+                        if (custom && !useOwnTime) {
+                            ownStart = startSlot?.startTime.orEmpty()
+                            ownEnd = endSlot?.endTime.orEmpty()
+                        }
+                        useOwnTime = custom
+                    })
+                }
+                if (useOwnTime) {
+                    Text("节次决定课表位置；提醒和显示按实际时刻。", style = MaterialTheme.typography.bodySmall)
+                    Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                        OutlinedTextField(ownStart, { ownStart = it }, Modifier.weight(1f),
+                            label = { Text("开始（如 12:30）") }, singleLine = true, isError = !timesValid)
+                        OutlinedTextField(ownEnd, { ownEnd = it }, Modifier.weight(1f),
+                            label = { Text("结束") }, singleLine = true, isError = !timesValid)
+                    }
+                    if (!timesValid) Text("需填写有效的当日起止时刻，且结束晚于开始。",
+                        style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
                 }
                 OutlinedTextField(
                     value = weeksText,
                     onValueChange = { weeksText = it },
-                    label = { Text("上课周次（支持 1-5,7-10(周)）") },
+                    label = { Text("上课周次（如 1-5,7-10）") },
+                    isError = activeWeeks.isEmpty(),
+                    supportingText = { if (activeWeeks.isEmpty()) Text("请填写 1 至 30 周内的有效周次") },
                     singleLine = true,
-                    modifier = Modifier.fillMaxWidth()
+                    modifier = Modifier.fillMaxWidth(),
+                    shape = RoundedCornerShape(KeJiRadius.Card)
                 )
             }
-        },
-        confirmButton = {
-            Button(
-                enabled = name.isNotBlank(),
-                onClick = {
-                    val aw = ExcelScheduleCodec.parseActiveWeeks(weeksText)
-                    val (sw, ew, wt) = ExcelScheduleCodec.parseWeeksRange(weeksText)
-                    val item = (initial ?: CourseItem(
-                        id = "c_${UUID.randomUUID().toString().take(8)}",
-                        name = name,
-                        teacher = teacher,
-                        room = room,
-                        dayOfWeek = dayIdx,
-                        slotId = startNode.toString(),
-                        startNode = startNode,
-                        step = step,
-                        startTime = startSlot?.startTime ?: "07:40",
-                        endTime = endSlot?.endTime ?: "09:20",
-                        colorIndex = kotlin.math.abs(name.hashCode()) % 8
-                    )).copy(
-                        name = name.trim(),
-                        teacher = teacher.trim().ifBlank { "授课教师" },
-                        room = room.trim().ifBlank { "教室" },
-                        dayOfWeek = dayIdx,
-                        slotId = startNode.toString(),
-                        startNode = startNode,
-                        step = step,
-                        startTime = startSlot?.startTime ?: "07:40",
-                        endTime = endSlot?.endTime ?: "09:20",
-                        weeksText = weeksText.trim(),
-                        startWeek = sw,
-                        endWeek = ew,
-                        weekType = wt,
-                        activeWeeks = aw,
-                        spanSlots = step
-                    )
-                    onSave(item)
-                }
-            ) { Text("保存") }
-        },
-        dismissButton = { TextButton(onClick = onDismiss) { Text("取消") } }
-    )
+            HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+            Row(Modifier.fillMaxWidth(), horizontalArrangement = Arrangement.End, verticalAlignment = Alignment.CenterVertically) {
+                TextButton(onClick = closePanel, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
+                Spacer(Modifier.width(12.dp))
+                Button(
+                    enabled = timesValid && name.isNotBlank() && activeWeeks.isNotEmpty() && startSlot != null && startNode + step - 1 <= slots.size,
+                    onClick = {
+                        val aw = activeWeeks
+                        val (sw, ew, wt) = ExcelScheduleCodec.parseWeeksRange(weeksText)
+                        val item = (initial ?: CourseItem(
+                            id = "c_${UUID.randomUUID().toString().take(8)}",
+                            name = name,
+                            teacher = teacher,
+                            room = room,
+                            dayOfWeek = dayIdx,
+                            slotId = startNode.toString(),
+                            startNode = startNode,
+                            step = step,
+                            startTime = startSlot?.startTime ?: "07:40",
+                            endTime = endSlot?.endTime ?: "09:20",
+                            colorIndex = existingCourses.find { it.id == templateId }?.colorIndex ?: kotlin.math.abs(name.hashCode() % 8),
+                            keywords = existingCourses.find { it.id == templateId }?.keywords.orEmpty()
+                        )).copy(
+                            name = name.trim(),
+                            teacher = teacher.trim().ifBlank { "授课教师" },
+                            room = room.trim().ifBlank { "教室" },
+                            dayOfWeek = dayIdx,
+                            slotId = startNode.toString(),
+                            startNode = startNode,
+                            step = step,
+                            startTime = startClock?.let { com.kejipad.app.model.scheduleClockText(it) } ?: chosenStart,
+                            endTime = endClock?.let { com.kejipad.app.model.scheduleClockText(it) } ?: chosenEnd,
+                            weeksText = weeksText.trim(),
+                            startWeek = sw,
+                            endWeek = ew,
+                            weekType = wt,
+                            activeWeeks = aw,
+                            spanSlots = step
+                        )
+                        onSave(item)
+                    },
+                    shape = RoundedCornerShape(KeJiRadius.Control)
+                ) { Text("保存") }
+            }
+        }
+    }
 }
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -1530,7 +2078,7 @@ private fun MultiWeekSkipDialog(
     }
     var selectedWeeks by remember(course.id) { mutableStateOf(initial) }
 
-    AlertDialog(
+    KeJiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("跳过周次设置 · ${course.name}", fontWeight = FontWeight.Bold) },
         text = {
@@ -1573,13 +2121,13 @@ private fun MultiWeekSkipDialog(
         confirmButton = {
             Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                 if (selectedWeeks.isNotEmpty()) {
-                    TextButton(onClick = { selectedWeeks = emptySet() }) { Text("全部清空") }
+                    TextButton(onClick = { selectedWeeks = emptySet() }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("全部清空") }
                 }
-                Button(onClick = { onSave(selectedWeeks) }) { Text("保存设置") }
+                Button(onClick = { onSave(selectedWeeks) }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("保存设置") }
             }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
         }
     )
 }
@@ -1590,13 +2138,14 @@ private fun MultiSheetImportDialog(
     sheets: List<ExcelSheetSummary>,
     onDismiss: () -> Unit,
     onImportSinglePreview: (Int) -> Unit,
-    onBatchImport: (Set<Int>) -> Unit
+    onBatchImport: (Map<Int, String>) -> Unit
 ) {
+    val starts = remember(sheets) { androidx.compose.runtime.mutableStateMapOf<Int, String>() }
     var checkedIndices by remember(sheets) {
         mutableStateOf(sheets.filter { it.courseCount > 0 }.map { it.index }.toSet())
     }
 
-    AlertDialog(
+    KeJiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("检测到多工作表 Excel ($fileName)", fontWeight = FontWeight.Bold) },
         text = {
@@ -1612,7 +2161,7 @@ private fun MultiSheetImportDialog(
                 sheets.forEach { s ->
                     val checked = checkedIndices.contains(s.index)
                     Surface(
-                        shape = RoundedCornerShape(10.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.background,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
@@ -1637,23 +2186,25 @@ private fun MultiSheetImportDialog(
                                 Text(
                                     text = "约 ${s.courseCount} 门课程 · ${s.rowCount} 行数据",
                                     style = MaterialTheme.typography.labelSmall,
-                                    color = if (s.courseCount > 0) SuccessGreen else MaterialTheme.colorScheme.onSurfaceVariant
+                                    color = if (s.courseCount > 0) keJiColors.success else MaterialTheme.colorScheme.onSurfaceVariant
                                 )
                             }
-                            TextButton(onClick = { onImportSinglePreview(s.index) }) { Text("预览") }
+                            TextButton(onClick = { onImportSinglePreview(s.index) }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("预览") }
                         }
                     }
+                    if (checked) ImportWeekButton(starts[s.index].orEmpty()) { starts[s.index] = it }
                 }
             }
         },
         confirmButton = {
             Button(
-                enabled = checkedIndices.isNotEmpty(),
-                onClick = { onBatchImport(checkedIndices) }
+                enabled = checkedIndices.isNotEmpty() && checkedIndices.all { !starts[it].isNullOrBlank() },
+                onClick = { onBatchImport(checkedIndices.associateWith { starts.getValue(it) }) },
+                shape = RoundedCornerShape(KeJiRadius.Control)
             ) { Text("批量导入 (${checkedIndices.size})") }
         },
         dismissButton = {
-            TextButton(onClick = onDismiss) { Text("取消") }
+            TextButton(onClick = onDismiss, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
         }
     )
 }
@@ -1678,7 +2229,7 @@ private fun WeekCalibrationDialog(
         AppRepository.inferStartDateFromCurrentWeek(targetTodayWeek)
     }
 
-    AlertDialog(
+    KeJiAlertDialog(
         onDismissRequest = onDismiss,
         title = { Text("设置第 1 周周一与教学周", fontWeight = FontWeight.Bold) },
         text = {
@@ -1693,7 +2244,7 @@ private fun WeekCalibrationDialog(
                 )
 
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Card),
                     color = MaterialTheme.colorScheme.background,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
@@ -1705,13 +2256,14 @@ private fun WeekCalibrationDialog(
                                 onValueChange = { startDateDraft = it },
                                 placeholder = { Text("yyyy-MM-dd") },
                                 singleLine = true,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(KeJiRadius.Card)
                             )
                             OutlinedButton(onClick = {
                                 showWeekMondayDatePicker(context, startDateDraft) { pickedMonday ->
                                     startDateDraft = pickedMonday
                                 }
-                            }) {
+                            }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("日历")
@@ -1727,7 +2279,7 @@ private fun WeekCalibrationDialog(
                                 style = MaterialTheme.typography.labelMedium,
                                 color = MaterialTheme.colorScheme.primary
                             )
-                            Button(onClick = { onApplyStartDate(startDateDraft) }) {
+                            Button(onClick = { onApplyStartDate(startDateDraft) }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Text("按此周一算周")
                             }
                         }
@@ -1735,7 +2287,7 @@ private fun WeekCalibrationDialog(
                 }
 
                 Surface(
-                    shape = RoundedCornerShape(12.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Card),
                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.25f),
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f))
                 ) {
@@ -1749,7 +2301,7 @@ private fun WeekCalibrationDialog(
                             Row(verticalAlignment = Alignment.CenterVertically) {
                                 OutlinedButton(
                                     onClick = { targetTodayWeek = (targetTodayWeek - 1).coerceIn(1, 26) },
-                                    shape = RoundedCornerShape(8.dp)
+                                    shape = RoundedCornerShape(KeJiRadius.Control)
                                 ) { Text("-1") }
                                 Text(
                                     text = "第 $targetTodayWeek 周",
@@ -1759,10 +2311,10 @@ private fun WeekCalibrationDialog(
                                 )
                                 OutlinedButton(
                                     onClick = { targetTodayWeek = (targetTodayWeek + 1).coerceIn(1, 26) },
-                                    shape = RoundedCornerShape(8.dp)
+                                    shape = RoundedCornerShape(KeJiRadius.Control)
                                 ) { Text("+1") }
                             }
-                            Button(onClick = { onCalibrateWeekAsToday(targetTodayWeek) }) {
+                            Button(onClick = { onCalibrateWeekAsToday(targetTodayWeek) }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Text("校准本周")
                             }
                         }
@@ -1792,7 +2344,7 @@ private fun WeekCalibrationDialog(
             }
         },
         confirmButton = {
-            TextButton(onClick = onDismiss) { Text("关闭") }
+            TextButton(onClick = onDismiss, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("关闭") }
         }
     )
 }
@@ -1805,4 +2357,14 @@ private fun queryDisplayName(context: android.content.Context, uri: Uri): String
         }
     }
     return uri.lastPathSegment
+}
+
+@Composable
+internal fun ImportWeekButton(monday: String, select: (String) -> Unit) {
+    val ctx = androidx.compose.ui.platform.LocalContext.current
+    OutlinedButton(modifier = Modifier.fillMaxWidth(), onClick = {
+        com.kejipad.app.ui.components.showWeekMondayDatePicker(ctx, monday, select)
+    }, shape = RoundedCornerShape(KeJiRadius.Control)) {
+        Text(if (monday.isBlank()) "新学期 · 选择第一周周一" else "第一周周一 · $monday")
+    }
 }

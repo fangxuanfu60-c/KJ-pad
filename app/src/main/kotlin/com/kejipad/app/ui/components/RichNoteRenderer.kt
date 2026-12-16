@@ -1,7 +1,28 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.readableOn
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.KeJiRadius
+import com.kejipad.app.ui.theme.paperSageBg
+import com.kejipad.app.ui.theme.paperSageBorder
+import com.kejipad.app.ui.theme.paperSageSecondary
+import com.kejipad.app.ui.theme.paperSageStructuralAccent
+import com.kejipad.app.ui.theme.paperSageSubtle
+import com.kejipad.app.ui.theme.paperSageText
+import com.kejipad.app.ui.theme.paperWarmBg
+import com.kejipad.app.ui.theme.paperWarmBorder
+import com.kejipad.app.ui.theme.paperWarmSecondary
+import com.kejipad.app.ui.theme.paperWarmStructuralAccent
+import com.kejipad.app.ui.theme.paperWarmSubtle
+import com.kejipad.app.ui.theme.paperWarmText
+import android.graphics.BitmapFactory
+import androidx.compose.animation.animateColorAsState
+import androidx.compose.animation.core.Animatable
+import androidx.compose.animation.core.FastOutSlowInEasing
+import androidx.compose.animation.core.tween
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.Image
 import androidx.compose.foundation.background
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.horizontalScroll
@@ -17,15 +38,22 @@ import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxWidth
 import androidx.compose.foundation.layout.height
+import androidx.compose.foundation.layout.heightIn
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.layout.width
 import androidx.compose.foundation.layout.widthIn
+import androidx.compose.ui.draw.drawBehind
+import androidx.compose.ui.geometry.CornerRadius
+import androidx.compose.ui.geometry.Offset
+import androidx.compose.ui.geometry.Size
+import androidx.compose.ui.graphics.Path
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.lazy.LazyListState
 import androidx.compose.foundation.lazy.itemsIndexed
 import androidx.compose.foundation.lazy.rememberLazyListState
 import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuItem
 import androidx.compose.foundation.text.contextmenu.data.TextContextMenuKeys
@@ -74,10 +102,14 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.draw.clip
 import androidx.compose.ui.graphics.Color
+import androidx.compose.ui.graphics.ImageBitmap
+import androidx.compose.ui.graphics.asImageBitmap
 import androidx.compose.ui.graphics.drawscope.drawIntoCanvas
 import androidx.compose.ui.graphics.lerp
+import androidx.compose.ui.graphics.luminance
 import androidx.compose.ui.graphics.nativeCanvas
 import androidx.compose.ui.graphics.toArgb
+import androidx.compose.ui.layout.ContentScale
 import androidx.compose.ui.platform.LocalDensity
 import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
@@ -89,18 +121,28 @@ import androidx.compose.ui.text.buildAnnotatedString
 import androidx.compose.ui.text.font.FontFamily
 import androidx.compose.ui.text.font.FontStyle
 import androidx.compose.ui.text.font.FontWeight
+import androidx.compose.ui.text.style.TextDecoration
+import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.text.withLink
 import androidx.compose.ui.text.withStyle
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
+import androidx.compose.ui.window.Dialog
+import androidx.compose.ui.window.DialogProperties
 import com.kejipad.app.export.ChartCanvasRenderer
 import com.kejipad.app.export.ChartRenderPalette
 import com.kejipad.app.export.FrameworkCanvasRenderer
 import com.kejipad.app.export.InlineSpan
+import com.kejipad.app.export.LogicChainParser
+import com.kejipad.app.export.LogicChainStep
 import com.kejipad.app.export.MdBlock
 import com.kejipad.app.export.NoteExportEngine
+import com.kejipad.app.model.RecordedSpan
+import com.kejipad.app.model.SlideAttachment
+import com.kejipad.app.storage.RecordedSpanMapper
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.withContext
+import java.io.File
 
 private val REGEX_TIMESTAMP_CHIP = Regex("\\[(?:(\\d{1,2}):)?(\\d{1,3}):(\\d{2})]")
 
@@ -109,10 +151,45 @@ data class StudyReadingConfig(
     val revealedClozeKeys: Set<String> = emptySet(),
     val onToggleCloze: (String) -> Unit = {},
     val fontScale: Float = 1.0f,
+    val fontFamilyMode: String = "sans",
+    val lineHeightMode: String = "balanced",
+    val pageWidthMode: String = "standard",
+    val highlightStyle: String = "accent",
+    val paperTone: String = "system",
     val highlightColorHex: String = "",
     val onAskSnippet: ((String) -> Unit)? = null,
-    val selectable: Boolean = true
-)
+    val selectable: Boolean = true,
+    val slideAttachments: List<SlideAttachment> = emptyList(),
+    val recordedSpans: List<RecordedSpan> = emptyList(),
+    val onSlideClick: ((SlideAttachment) -> Unit)? = null,
+    val highlightQuote: String = "",
+    val highlightNonce: Int = 0,
+    val allowedTimestampSeconds: Set<Int>? = null
+) {
+    val resolvedFontFamily: FontFamily
+        get() = if (fontFamilyMode == "serif") bookFamily else FontFamily.Default
+
+    val lineHeightMultiplier: Float
+        get() = when (lineHeightMode) {
+            "compact" -> 0.88f
+            "relaxed" -> 1.18f
+            else -> 1.0f
+        }
+
+    val paragraphSpacingDp: Int
+        get() = when (lineHeightMode) {
+            "compact" -> 8
+            "relaxed" -> 15
+            else -> 11
+        }
+
+    val pageMaxWidthDp: Int
+        get() = when (pageWidthMode) {
+            "focused" -> 660
+            "wide" -> 980
+            else -> 760
+        }
+}
 
 private fun parseOptionalHexColor(hex: String): Color? {
     val clean = hex.trim().removePrefix("#")
@@ -128,18 +205,94 @@ data class PaperThemePalette(
     val secondaryText: Color,
     val subtleSurface: Color,
     val borderColor: Color,
-    val accentColor: Color
-)
+    /** 文档结构骨架色：始终锚定学院蓝（标题竖条/列表点/编号/引用线/表头/公式/时间戳），不随重点墨水变色 */
+    val structuralAccent: Color,
+    /** 重点批注墨水色：仅作用于加粗重点词与背诵挖空，随纸面色温与暗夜模式自动校准 */
+    val emphasisInk: Color
+) {
+    val accentColor: Color get() = structuralAccent
+}
 
 @Composable
-fun resolvePaperPalette(highlightColorHex: String = ""): PaperThemePalette = PaperThemePalette(
-    paperBg = MaterialTheme.colorScheme.surface,
-    textColor = MaterialTheme.colorScheme.onSurface,
-    secondaryText = MaterialTheme.colorScheme.onSurfaceVariant,
-    subtleSurface = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
-    borderColor = MaterialTheme.colorScheme.outlineVariant,
-    accentColor = parseOptionalHexColor(highlightColorHex) ?: MaterialTheme.colorScheme.primary
-)
+fun resolvePaperPalette(
+    highlightColorHex: String = "",
+    paperTone: String = "system"
+): PaperThemePalette {
+    val cs = MaterialTheme.colorScheme
+    val isDarkShell = cs.surface.luminance() < 0.2f
+    val effTone = if (isDarkShell) "system" else paperTone
+
+    val paperBg: Color
+    val textColor: Color
+    val secondaryText: Color
+    val subtleSurface: Color
+    val borderColor: Color
+    val structuralAccent: Color
+    when (effTone) {
+        "warm" -> {
+            paperBg = paperWarmBg
+            textColor = paperWarmText
+            secondaryText = paperWarmSecondary
+            subtleSurface = paperWarmSubtle
+            borderColor = paperWarmBorder
+            structuralAccent = cs.primary.readableOn(paperBg)
+        }
+        "sage" -> {
+            paperBg = paperSageBg
+            textColor = paperSageText
+            secondaryText = paperSageSecondary
+            subtleSurface = paperSageSubtle
+            borderColor = paperSageBorder
+            structuralAccent = cs.primary.readableOn(paperBg)
+        }
+        else -> {
+            paperBg = cs.surface
+            textColor = cs.onSurface
+            secondaryText = cs.onSurfaceVariant
+            subtleSurface = cs.surfaceVariant.copy(alpha = 0.45f)
+            borderColor = cs.outlineVariant
+            structuralAccent = cs.primary
+        }
+    }
+
+    val cleanHex = highlightColorHex.trim().uppercase()
+    val emphasisInk = when {
+        cleanHex.isEmpty() -> structuralAccent
+        cleanHex == "#315AC4" -> if (isDarkShell) Color(0xFF91B7FF) else Color(0xFF315AC4)
+        cleanHex == "#B45309" || cleanHex == "#D97706" -> when {
+            isDarkShell -> Color(0xFFF59E0B)
+            effTone == "warm" -> Color(0xFF9A4406)
+            else -> Color(0xFFB45309)
+        }
+        cleanHex == "#0F766E" || cleanHex == "#16A34A" -> when {
+            isDarkShell -> Color(0xFF2DD4BF)
+            effTone == "warm" -> Color(0xFF115E59)
+            else -> Color(0xFF0F766E)
+        }
+        cleanHex == "#BE123C" || cleanHex == "#E11D48" -> when {
+            isDarkShell -> Color(0xFFFB7185)
+            effTone == "warm" -> Color(0xFF9F1239)
+            else -> Color(0xFFBE123C)
+        }
+        else -> {
+            val parsed = parseOptionalHexColor(cleanHex)
+            when {
+                parsed == null -> structuralAccent
+                isDarkShell && parsed.luminance() < 0.04f -> Color(0xFFE2E8F0)
+                else -> parsed.readableOn(paperBg)
+            }
+        }
+    }
+    return PaperThemePalette(
+        paperBg = paperBg,
+        textColor = textColor,
+        secondaryText = secondaryText,
+        subtleSurface = subtleSurface,
+        borderColor = borderColor,
+        structuralAccent = structuralAccent,
+        emphasisInk = emphasisInk
+    )
+}
 
 internal fun extractTimestampMatches(text: String): List<Pair<String, Int>> {
     return REGEX_TIMESTAMP_CHIP.findAll(text).map { m ->
@@ -254,6 +407,7 @@ private fun QuotableSelectionContainer(
         return
     }
     val baseClipboard = LocalClipboard.current
+    val lookup = LocalTranscriptLookup.current
     val currentOnQuote by rememberUpdatedState(onQuote)
     val pendingQuoteRef = remember { mutableStateOf<((String) -> Unit)?>(null) }
     val density = LocalDensity.current
@@ -382,10 +536,10 @@ private fun QuotableSelectionContainer(
                     properties = PopupProperties(focusable = false)
                 ) {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.surface,
                         shadowElevation = 8.dp,
-                        tonalElevation = 3.dp,
+                        tonalElevation = 0.dp,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                     ) {
                         Row(
@@ -395,7 +549,7 @@ private fun QuotableSelectionContainer(
                         ) {
                             if (copyItem != null) {
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control),
                                     color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.72f),
                                     modifier = Modifier.clickable {
                                         pendingQuoteRef.value = { raw -> currentOnQuote(raw) }
@@ -411,6 +565,15 @@ private fun QuotableSelectionContainer(
                                         modifier = Modifier.padding(horizontal = 12.dp, vertical = 6.dp)
                                     )
                                 }
+                                if (lookup != null) Text(
+                                    "找原话",
+                                    style = MaterialTheme.typography.labelMedium,
+                                    modifier = Modifier.clickable {
+                                        pendingQuoteRef.value = lookup
+                                        copyItem.onClick(session)
+                                        session.close()
+                                    }.padding(horizontal = 10.dp, vertical = 6.dp)
+                                )
                                 Text(
                                     text = "复制",
                                     style = MaterialTheme.typography.labelMedium,
@@ -472,11 +635,11 @@ fun RichNoteContent(
     readingConfig: StudyReadingConfig = StudyReadingConfig()
 ) {
     val blocks = remember(markdown) { NoteExportEngine.parseMarkdownBlocks(markdown) }
-    val palette = resolvePaperPalette(readingConfig.highlightColorHex)
+    val palette = resolvePaperPalette(readingConfig.highlightColorHex, readingConfig.paperTone)
 
     Column(
         modifier = modifier.fillMaxWidth(),
-        verticalArrangement = Arrangement.spacedBy(10.dp)
+        verticalArrangement = Arrangement.spacedBy(readingConfig.paragraphSpacingDp.dp)
     ) {
         if (blocks.isEmpty()) {
             Text(
@@ -512,7 +675,12 @@ fun RichNoteLazyColumn(
     onBlocksReady: (List<MdBlock>) -> Unit = {},
     headerContent: (@Composable () -> Unit)? = null
 ) {
-    val palette = resolvePaperPalette(readingConfig.highlightColorHex)
+    val palette = resolvePaperPalette(readingConfig.highlightColorHex, readingConfig.paperTone)
+    val animatedPaperBg by animateColorAsState(
+        targetValue = palette.paperBg,
+        animationSpec = tween(200),
+        label = "paperBgAnim"
+    )
     val parsedState by produceState(
         initialValue = true to emptyList<MdBlock>(),
         key1 = markdown
@@ -536,16 +704,12 @@ fun RichNoteLazyColumn(
                     .padding(28.dp),
                 contentAlignment = Alignment.Center
             ) {
-                Row(
-                    horizontalArrangement = Arrangement.spacedBy(10.dp),
-                    verticalAlignment = Alignment.CenterVertically
-                ) {
-                    CircularProgressIndicator(modifier = Modifier.size(18.dp), strokeWidth = 2.dp, color = palette.accentColor)
-                    Text(
-                        text = "正在排版讲义结构...",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = palette.secondaryText
-                    )
+                Column(Modifier.fillMaxWidth(), verticalArrangement = Arrangement.spacedBy(12.dp)) {
+                    Text("正在排版讲义", style = MaterialTheme.typography.bodySmall, color = palette.secondaryText)
+                    listOf(.45f, .93f, .81f, .66f).forEach { fraction ->
+                        Box(Modifier.fillMaxWidth(fraction).height(12.dp)
+                            .background(palette.secondaryText.copy(alpha = .10f), RoundedCornerShape(6.dp)))
+                    }
                 }
             }
         }
@@ -566,24 +730,80 @@ fun RichNoteLazyColumn(
         }
 
         else -> {
+            val matchedBlockIdx = remember(blocks, readingConfig.highlightQuote) {
+                val needle = readingConfig.highlightQuote.trim()
+                if (needle.isEmpty()) -1 else {
+                    val keyProbe = needle.take(18)
+                    blocks.indexOfFirst { block ->
+                        val text = when (block) {
+                            is MdBlock.Heading -> block.spans.joinToString("") { it.text }
+                            is MdBlock.Paragraph -> block.spans.joinToString("") { it.text }
+                            is MdBlock.Bullet -> block.spans.joinToString("") { it.text }
+                            is MdBlock.Numbered -> block.spans.joinToString("") { it.text }
+                            is MdBlock.Quote -> block.spans.joinToString("") { it.text }
+                            is MdBlock.Table -> block.rows.flatten().flatten().joinToString("") { it.text }
+                            is MdBlock.LogicChain -> LogicChainParser.formatAsPlainText(block.steps)
+                            is MdBlock.CodeBlock -> block.code
+                            else -> ""
+                        }
+                        text.contains(keyProbe, ignoreCase = true) || text.contains(needle, ignoreCase = true)
+                    }
+                }
+            }
+            val sweepFraction = remember(readingConfig.highlightQuote, readingConfig.highlightNonce) {
+                Animatable(0f)
+            }
+            val sweepAlpha = remember(readingConfig.highlightQuote, readingConfig.highlightNonce) {
+                Animatable(0.32f)
+            }
+            LaunchedEffect(isParsing, matchedBlockIdx, readingConfig.highlightQuote, readingConfig.highlightNonce) {
+                if (!isParsing && matchedBlockIdx >= 0) {
+                    val scrollTarget = matchedBlockIdx + if (headerContent != null) 1 else 0
+                    kotlinx.coroutines.yield()
+                    runCatching { listState.animateScrollToItem((scrollTarget - 1).coerceAtLeast(0)) }
+                    sweepFraction.snapTo(0f)
+                    sweepAlpha.snapTo(0.34f)
+                    sweepFraction.animateTo(1f, animationSpec = tween(720, easing = FastOutSlowInEasing))
+                    kotlinx.coroutines.delay(500L)
+                    sweepAlpha.animateTo(0.08f, animationSpec = tween(650))
+                }
+            }
+            val sweepColor = keJiColors.warning
+
+            val maxPaperWidth = readingConfig.pageMaxWidthDp.dp
             LazyColumn(
                 state = listState,
                 modifier = modifier
                     .fillMaxWidth()
-                    .background(palette.paperBg),
+                    .background(animatedPaperBg),
                 contentPadding = contentPadding,
-                verticalArrangement = Arrangement.spacedBy(11.dp),
+                verticalArrangement = Arrangement.spacedBy(readingConfig.paragraphSpacingDp.dp),
                 horizontalAlignment = Alignment.CenterHorizontally
             ) {
                 if (headerContent != null) {
                     item(key = "__header__") {
-                        Box(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                        Box(modifier = Modifier.widthIn(max = maxPaperWidth).fillMaxWidth()) {
                             headerContent()
                         }
                     }
                 }
                 itemsIndexed(blocks, key = { idx, _ -> idx }) { idx, block ->
-                    Box(modifier = Modifier.widthIn(max = 760.dp).fillMaxWidth()) {
+                    val isMatched = idx == matchedBlockIdx && sweepFraction.value > 0f
+                    Box(
+                        modifier = Modifier
+                            .widthIn(max = maxPaperWidth)
+                            .fillMaxWidth()
+                            .drawBehind {
+                                if (isMatched) {
+                                    drawRoundRect(
+                                        color = sweepColor.copy(alpha = sweepAlpha.value),
+                                        size = Size(size.width * sweepFraction.value, size.height),
+                                        cornerRadius = CornerRadius(6.dp.toPx(), 6.dp.toPx())
+                                    )
+                                }
+                            }
+                            .then(if (isMatched) Modifier.padding(horizontal = 6.dp, vertical = 2.dp) else Modifier)
+                    ) {
                         RichNoteBlockItem(
                             blockIdx = idx,
                             block = block,
@@ -608,8 +828,10 @@ private fun RichNoteBlockItem(
     palette: PaperThemePalette
 ) {
     val scale = readingConfig.fontScale.coerceIn(0.85f, 1.3f)
+    val lineMult = readingConfig.lineHeightMultiplier
+    val bodyFontFamily = readingConfig.resolvedFontFamily
     val bodyFontSize = (14.5f * scale).sp
-    val bodyLineHeight = (23.5f * scale).sp
+    val bodyLineHeight = (23.5f * scale * lineMult).sp
 
     when (block) {
         is MdBlock.Heading -> {
@@ -625,7 +847,7 @@ private fun RichNoteBlockItem(
                         modifier = Modifier
                             .width(4.dp)
                             .height(if (isMajor) 22.dp else 17.dp)
-                            .clip(RoundedCornerShape(2.dp))
+                            .clip(RoundedCornerShape(KeJiRadius.Badge))
                             .background(palette.accentColor)
                     )
                     SafeSelectable(
@@ -643,8 +865,9 @@ private fun RichNoteBlockItem(
                                 palette = palette
                             ),
                             style = (if (isMajor) MaterialTheme.typography.titleMedium else MaterialTheme.typography.titleSmall).copy(
+                                fontFamily = bodyFontFamily,
                                 fontSize = ((if (isMajor) 17f else 15f) * scale).sp,
-                                lineHeight = ((if (isMajor) 25f else 22f) * scale).sp
+                                lineHeight = ((if (isMajor) 25f else 22f) * scale * lineMult).sp
                             ),
                             fontWeight = FontWeight.Bold,
                             color = palette.textColor
@@ -683,6 +906,7 @@ private fun RichNoteBlockItem(
                                 palette = palette
                             ),
                             style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = bodyFontFamily,
                                 fontSize = bodyFontSize,
                                 lineHeight = bodyLineHeight
                             ),
@@ -690,7 +914,7 @@ private fun RichNoteBlockItem(
                         )
                     }
                 }
-                TimestampChipsRow(plain, onTimestampClick, palette)
+                TimestampChipsRow(plain, onTimestampClick, palette, readingConfig.allowedTimestampSeconds)
             }
         }
 
@@ -706,7 +930,7 @@ private fun RichNoteBlockItem(
                         text = block.prefix,
                         color = palette.accentColor,
                         fontWeight = FontWeight.SemiBold,
-                        style = MaterialTheme.typography.bodyMedium.copy(fontSize = bodyFontSize)
+                        style = MaterialTheme.typography.bodyMedium.copy(fontFamily = bodyFontFamily, fontSize = bodyFontSize)
                     )
                     SafeSelectable(
                         enabled = readingConfig.selectable && !readingConfig.memorizeMode,
@@ -723,6 +947,7 @@ private fun RichNoteBlockItem(
                                 palette = palette
                             ),
                             style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = bodyFontFamily,
                                 fontSize = bodyFontSize,
                                 lineHeight = bodyLineHeight
                             ),
@@ -730,14 +955,14 @@ private fun RichNoteBlockItem(
                         )
                     }
                 }
-                TimestampChipsRow(plain, onTimestampClick, palette)
+                TimestampChipsRow(plain, onTimestampClick, palette, readingConfig.allowedTimestampSeconds)
             }
         }
 
         is MdBlock.Quote -> {
             val plain = remember(block) { block.spans.joinToString("") { it.text } }
             Surface(
-                shape = RoundedCornerShape(10.dp),
+                shape = RoundedCornerShape(KeJiRadius.Control),
                 color = palette.accentColor.copy(alpha = 0.08f),
                 border = BorderStroke(1.dp, palette.accentColor.copy(alpha = 0.25f)),
                 modifier = Modifier.fillMaxWidth()
@@ -762,6 +987,7 @@ private fun RichNoteBlockItem(
                                 palette = palette
                             ),
                             style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = bodyFontFamily,
                                 fontSize = bodyFontSize,
                                 lineHeight = bodyLineHeight
                             ),
@@ -773,6 +999,15 @@ private fun RichNoteBlockItem(
         }
 
         is MdBlock.Paragraph -> {
+            val singleCodeSpan = block.spans.singleOrNull()?.takeIf { it.code && it.text.contains('\n') }
+            if (singleCodeSpan != null) {
+                RichCodeBlock(
+                    language = "",
+                    code = singleCodeSpan.text,
+                    readingConfig = readingConfig,
+                    palette = palette
+                )
+            } else {
             val plain = remember(block) { block.spans.joinToString("") { it.text } }
             Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
                 Row(
@@ -795,24 +1030,40 @@ private fun RichNoteBlockItem(
                                 palette = palette
                             ),
                             style = MaterialTheme.typography.bodyMedium.copy(
+                                fontFamily = bodyFontFamily,
                                 fontSize = bodyFontSize,
-                                lineHeight = (24.5f * scale).sp
+                                lineHeight = (24.5f * scale * lineMult).sp
                             ),
                             color = palette.textColor
                         )
                     }
                 }
-                TimestampChipsRow(plain, onTimestampClick, palette)
+                TimestampChipsRow(plain, onTimestampClick, palette, readingConfig.allowedTimestampSeconds)
+            }
             }
         }
 
         is MdBlock.Formula -> {
+            val stages = remember(block.latex) { formulaStages(block.latex) }
+            var step by remember(block.latex) { mutableIntStateOf(0) }
+            Column(Modifier.fillMaxWidth()) {
+            if (stages.size > 1) Row(verticalAlignment = Alignment.CenterVertically) {
+                androidx.compose.material3.TextButton(onClick = { step = if (step == 0) 1 else 0 }) {
+                    Text(if (step == 0) "逐步看等式" else "显示完整等式")
+                }
+                if (step > 0) {
+                    androidx.compose.material3.TextButton({ step-- }, enabled = step > 1) { Text("上一步") }
+                    Text("$step / ${stages.size}")
+                    androidx.compose.material3.TextButton({ step++ }, enabled = step < stages.size) { Text("下一步") }
+                }
+            }
             LatexFormulaBlock(
-                latex = block.latex,
+                latex = if (step == 0) block.latex else stages[step - 1],
                 textColor = palette.textColor,
                 containerColor = palette.subtleSurface,
                 fontScale = scale
             )
+            }
         }
 
         is MdBlock.Chart -> {
@@ -841,7 +1092,7 @@ private fun RichNoteBlockItem(
                 }
             } else {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Control),
                     color = palette.subtleSurface,
                     border = BorderStroke(1.dp, palette.borderColor),
                     modifier = Modifier.fillMaxWidth()
@@ -884,7 +1135,7 @@ private fun RichNoteBlockItem(
                 }
             } else {
                 Surface(
-                    shape = RoundedCornerShape(10.dp),
+                    shape = RoundedCornerShape(KeJiRadius.Control),
                     color = palette.subtleSurface,
                     border = BorderStroke(1.dp, palette.borderColor),
                     modifier = Modifier.fillMaxWidth()
@@ -903,7 +1154,7 @@ private fun RichNoteBlockItem(
         is MdBlock.GeoGebra -> {
             var showGgbDialog by remember { mutableStateOf(false) }
             Surface(
-                shape = RoundedCornerShape(12.dp),
+                shape = RoundedCornerShape(KeJiRadius.Card),
                 color = palette.subtleSurface,
                 border = BorderStroke(1.dp, palette.accentColor.copy(alpha = 0.35f)),
                 modifier = Modifier.fillMaxWidth()
@@ -924,7 +1175,7 @@ private fun RichNoteBlockItem(
                             )
                         }
                         Surface(
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = palette.accentColor,
                             modifier = Modifier.clickable { showGgbDialog = true }
                         ) {
@@ -932,7 +1183,7 @@ private fun RichNoteBlockItem(
                                 text = "交互打开",
                                 style = MaterialTheme.typography.labelSmall,
                                 fontWeight = FontWeight.SemiBold,
-                                color = Color.White,
+                                color = MaterialTheme.colorScheme.onPrimary.readableOn(palette.accentColor),
                                 modifier = Modifier.padding(horizontal = 10.dp, vertical = 4.dp)
                             )
                         }
@@ -956,6 +1207,169 @@ private fun RichNoteBlockItem(
             }
         }
 
+        is MdBlock.SlideImage -> {
+            val att = remember(block.slideId, readingConfig.slideAttachments) {
+                readingConfig.slideAttachments.firstOrNull { it.id == block.slideId }
+            }
+            if (att != null) {
+                var expandedAnalysis by remember(att.id) { mutableStateOf(false) }
+                var showZoomPreview by remember(att.id) { mutableStateOf(false) }
+                val bmp by produceState<ImageBitmap?>(initialValue = null, key1 = att.imagePath) {
+                    value = withContext(Dispatchers.IO) {
+                        runCatching {
+                            val file = File(att.imagePath)
+                            if (!file.exists() || file.length() <= 0L) return@runCatching null
+                            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                            BitmapFactory.decodeFile(file.absolutePath, bounds)
+                            var sample = 1
+                            while ((bounds.outWidth / sample) > 1280 || (bounds.outHeight / sample) > 1280) {
+                                sample *= 2
+                            }
+                            BitmapFactory.decodeFile(
+                                file.absolutePath,
+                                BitmapFactory.Options().apply { inSampleSize = sample }
+                            )?.asImageBitmap()
+                        }.getOrNull()
+                    }
+                }
+                val tsLabel = RecordedSpanMapper.formatDualTimestamp(att.timeSec, readingConfig.recordedSpans)
+                val displayTitle = block.caption.ifBlank { att.caption }.ifBlank { "课堂图片" }
+                Surface(
+                    shape = RoundedCornerShape(KeJiRadius.Card),
+                    color = palette.subtleSurface,
+                    border = BorderStroke(1.dp, palette.accentColor.copy(alpha = 0.28f)),
+                    modifier = Modifier.fillMaxWidth()
+                ) {
+                    Column(
+                        modifier = Modifier.fillMaxWidth().padding(12.dp),
+                        verticalArrangement = Arrangement.spacedBy(8.dp)
+                    ) {
+                        Row(
+                            modifier = Modifier.fillMaxWidth(),
+                            horizontalArrangement = Arrangement.SpaceBetween,
+                            verticalAlignment = Alignment.CenterVertically
+                        ) {
+                            Row(
+                                modifier = Modifier.weight(1f),
+                                horizontalArrangement = Arrangement.spacedBy(6.dp),
+                                verticalAlignment = Alignment.CenterVertically
+                            ) {
+                                Text(
+                                    text = "🖼️ $displayTitle",
+                                    style = MaterialTheme.typography.labelLarge,
+                                    fontWeight = FontWeight.Bold,
+                                    color = palette.accentColor,
+                                    maxLines = 1,
+                                    overflow = TextOverflow.Ellipsis,
+                                    modifier = Modifier.weight(1f, fill = false)
+                                )
+                                if (att.timeSourceTag.isNotBlank()) {
+                                    Surface(
+                                        shape = RoundedCornerShape(KeJiRadius.Control),
+                                        color = palette.paperBg,
+                                        border = BorderStroke(1.dp, palette.borderColor)
+                                    ) {
+                                        Text(
+                                            text = att.timeSourceTag,
+                                            style = MaterialTheme.typography.labelSmall,
+                                            color = palette.secondaryText,
+                                            modifier = Modifier.padding(horizontal = 7.dp, vertical = 2.dp)
+                                        )
+                                    }
+                                }
+                            }
+                            Surface(
+                                shape = RoundedCornerShape(KeJiRadius.Control),
+                                color = palette.accentColor.copy(alpha = 0.14f),
+                                border = BorderStroke(1.dp, palette.accentColor.copy(alpha = 0.32f)),
+                                modifier = Modifier.clickable { onTimestampClick(att.timeSec) }
+                            ) {
+                                Text(
+                                    text = "▶ $tsLabel",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    fontFamily = FontFamily.Monospace,
+                                    fontWeight = FontWeight.SemiBold,
+                                    color = palette.accentColor,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        if (bmp != null) {
+                            Image(
+                                bitmap = bmp!!,
+                                contentDescription = displayTitle,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier
+                                    .fillMaxWidth()
+                                    .heightIn(min = 120.dp, max = 260.dp)
+                                    .clip(RoundedCornerShape(KeJiRadius.Control))
+                                    .background(palette.paperBg)
+                                    .clickable {
+                                        val cb = readingConfig.onSlideClick
+                                        if (cb != null) cb(att) else showZoomPreview = true
+                                    }
+                            )
+                        }
+                        if (att.visionAnalysis.isNotBlank()) {
+                            Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
+                                val preview = remember(att.visionAnalysis) { NoteExportEngine.analysisPreview(att.visionAnalysis) }
+                                Text(if (expandedAnalysis) "图片解读   收起" else "图片解读   展开",
+                                    color = MaterialTheme.colorScheme.primary,
+                                    modifier = Modifier.clickable { expandedAnalysis = !expandedAnalysis })
+                                if (expandedAnalysis) {
+                                    RichNoteContent(NoteExportEngine.analysisMarkdown(att.visionAnalysis), onTimestampClick,
+                                        readingConfig = readingConfig.copy(slideAttachments = emptyList(), memorizeMode = false))
+                                } else Text(preview, maxLines = 3, overflow = TextOverflow.Ellipsis,
+                                    color = palette.secondaryText, style = MaterialTheme.typography.bodySmall,
+                                    modifier = Modifier.clickable { expandedAnalysis = true })
+                            }
+                        }
+                    }
+                }
+                if (showZoomPreview && bmp != null) {
+                    Dialog(
+                        onDismissRequest = { showZoomPreview = false },
+                        properties = DialogProperties(usePlatformDefaultWidth = false)
+                    ) {
+                        Box(
+                            modifier = Modifier
+                                .fillMaxWidth()
+                                .padding(20.dp)
+                                .clip(RoundedCornerShape(KeJiRadius.Container))
+                                .background(Color.Black.copy(alpha = 0.92f))
+                                .clickable { showZoomPreview = false }
+                                .padding(16.dp),
+                            contentAlignment = Alignment.Center
+                        ) {
+                            Image(
+                                bitmap = bmp!!,
+                                contentDescription = displayTitle,
+                                contentScale = ContentScale.Fit,
+                                modifier = Modifier.fillMaxWidth().heightIn(max = 560.dp)
+                            )
+                        }
+                    }
+                }
+            }
+        }
+
+        is MdBlock.LogicChain -> {
+            RichLogicChainBlock(
+                steps = block.steps,
+                readingConfig = readingConfig,
+                palette = palette
+            )
+        }
+
+        is MdBlock.CodeBlock -> {
+            RichCodeBlock(
+                language = block.language,
+                code = block.code,
+                readingConfig = readingConfig,
+                palette = palette
+            )
+        }
+
         is MdBlock.Table -> {
             RichNoteTable(
                 blockIdx = blockIdx,
@@ -968,8 +1382,260 @@ private fun RichNoteBlockItem(
 }
 
 @Composable
+private fun RichLogicChainBlock(
+    steps: List<LogicChainStep>,
+    readingConfig: StudyReadingConfig,
+    palette: PaperThemePalette
+) {
+    val scale = readingConfig.fontScale.coerceIn(0.85f, 1.3f)
+    val lineMult = readingConfig.lineHeightMultiplier
+    val bodyFontFamily = readingConfig.resolvedFontFamily
+    val titleFontSize = (14.5f * scale).sp
+    val titleLineHeight = (21.5f * scale * lineMult).sp
+    val bodyFontSize = (13.8f * scale).sp
+    val bodyLineHeight = (22f * scale * lineMult).sp
+    val connectorColor = palette.accentColor.copy(alpha = 0.48f)
+
+    var showPath by remember(steps) { mutableStateOf(false) }
+    Column(modifier = Modifier.fillMaxWidth()) {
+        if (steps.size > 1) {
+            androidx.compose.material3.TextButton(onClick = { showPath = !showPath }) {
+                Text(if (showPath) "查看完整卡片" else "分步看逻辑关系")
+            }
+        }
+        if (showPath) {
+            LogicPath(steps, readingConfig.onAskSnippet)
+            return@Column
+        }
+        steps.forEachIndexed { idx, step ->
+            val isLeadContext = idx == 0 && step.items.isEmpty() && steps.size >= 2
+            Surface(
+                shape = RoundedCornerShape(KeJiRadius.Card),
+                color = if (isLeadContext) palette.accentColor.copy(alpha = 0.055f) else palette.subtleSurface,
+                border = BorderStroke(
+                    1.dp,
+                    if (isLeadContext) palette.accentColor.copy(alpha = 0.24f) else palette.borderColor.copy(alpha = 0.85f)
+                ),
+                modifier = Modifier.fillMaxWidth()
+            ) {
+                Column(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .padding(horizontal = 14.dp, vertical = if (step.items.isEmpty()) 11.dp else 12.dp),
+                    verticalArrangement = Arrangement.spacedBy(8.dp)
+                ) {
+                    Row(
+                        modifier = Modifier.fillMaxWidth(),
+                        verticalAlignment = Alignment.CenterVertically,
+                        horizontalArrangement = Arrangement.spacedBy(9.dp)
+                    ) {
+                        if (step.badge.isNotBlank()) {
+                            Surface(
+                                shape = RoundedCornerShape(KeJiRadius.Badge),
+                                color = palette.accentColor.copy(alpha = 0.13f)
+                            ) {
+                                Text(
+                                    text = step.badge,
+                                    style = MaterialTheme.typography.labelSmall.copy(
+                                        fontSize = (11.5f * scale).sp,
+                                        fontWeight = FontWeight.SemiBold
+                                    ),
+                                    color = palette.accentColor,
+                                    maxLines = 1,
+                                    modifier = Modifier.padding(horizontal = 8.dp, vertical = 3.dp)
+                                )
+                            }
+                        }
+                        SafeSelectable(
+                            enabled = readingConfig.selectable && !readingConfig.memorizeMode,
+                            contentKey = "lc_title_${idx}_${step.title}",
+                            onQuote = readingConfig.onAskSnippet,
+                            modifier = Modifier.weight(1f)
+                        ) {
+                            Text(
+                                text = step.title,
+                                style = MaterialTheme.typography.titleSmall.copy(
+                                    fontFamily = bodyFontFamily,
+                                    fontSize = titleFontSize,
+                                    lineHeight = titleLineHeight,
+                                    fontWeight = if (isLeadContext) FontWeight.Medium else FontWeight.Bold
+                                ),
+                                color = palette.textColor
+                            )
+                        }
+                    }
+
+                    if (step.items.isNotEmpty()) {
+                        HorizontalDivider(color = palette.borderColor.copy(alpha = 0.55f))
+                        Column(
+                            modifier = Modifier.fillMaxWidth(),
+                            verticalArrangement = Arrangement.spacedBy(6.dp)
+                        ) {
+                            step.items.forEachIndexed { itemIdx, item ->
+                                val indentDp = (item.depth * 18).dp
+                                Row(
+                                    modifier = Modifier
+                                        .fillMaxWidth()
+                                        .padding(start = indentDp)
+                                        .then(
+                                            if (item.depth > 0) {
+                                                Modifier
+                                                    .drawBehind {
+                                                        drawLine(
+                                                            color = palette.borderColor.copy(alpha = 0.85f),
+                                                            start = Offset(2.dp.toPx(), 2.dp.toPx()),
+                                                            end = Offset(2.dp.toPx(), size.height - 2.dp.toPx()),
+                                                            strokeWidth = 1.5.dp.toPx()
+                                                        )
+                                                    }
+                                                    .padding(start = 10.dp)
+                                            } else Modifier
+                                        ),
+                                    verticalAlignment = Alignment.Top,
+                                    horizontalArrangement = Arrangement.spacedBy(8.dp)
+                                ) {
+                                    Box(
+                                        modifier = Modifier
+                                            .padding(top = (8f * scale).dp)
+                                            .size(if (item.depth == 0) 5.dp else 4.dp)
+                                            .clip(CircleShape)
+                                            .background(
+                                                if (item.depth == 0) palette.accentColor.copy(alpha = 0.72f)
+                                                else palette.secondaryText.copy(alpha = 0.65f)
+                                            )
+                                    )
+                                    SafeSelectable(
+                                        enabled = readingConfig.selectable && !readingConfig.memorizeMode,
+                                        contentKey = "lc_item_${idx}_${itemIdx}_${item.text}",
+                                        onQuote = readingConfig.onAskSnippet,
+                                        modifier = Modifier.weight(1f)
+                                    ) {
+                                        val annotated = remember(item, palette.accentColor, palette.textColor) {
+                                            buildAnnotatedString {
+                                                if (item.leadLabel.isNotBlank()) {
+                                                    withStyle(
+                                                        SpanStyle(
+                                                            color = palette.accentColor,
+                                                            fontWeight = FontWeight.SemiBold
+                                                        )
+                                                    ) {
+                                                        append("${item.leadLabel}：")
+                                                    }
+                                                }
+                                                append(item.text)
+                                            }
+                                        }
+                                        Text(
+                                            text = annotated,
+                                            style = MaterialTheme.typography.bodyMedium.copy(
+                                                fontFamily = bodyFontFamily,
+                                                fontSize = bodyFontSize,
+                                                lineHeight = bodyLineHeight
+                                            ),
+                                            color = if (item.depth == 0) palette.textColor else palette.secondaryText
+                                        )
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+
+            if (idx < steps.lastIndex) {
+                Box(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .height(18.dp)
+                        .padding(start = 26.dp),
+                    contentAlignment = Alignment.CenterStart
+                ) {
+                    Canvas(modifier = Modifier.width(12.dp).fillMaxHeight()) {
+                        val cx = size.width / 2f
+                        val arrowH = 4.5.dp.toPx()
+                        val arrowW = 4.dp.toPx()
+                        drawLine(
+                            color = connectorColor,
+                            start = Offset(cx, 0f),
+                            end = Offset(cx, size.height - arrowH),
+                            strokeWidth = 1.5.dp.toPx()
+                        )
+                        val tri = Path().apply {
+                            moveTo(cx - arrowW, size.height - arrowH)
+                            lineTo(cx + arrowW, size.height - arrowH)
+                            lineTo(cx, size.height - 1.dp.toPx())
+                            close()
+                        }
+                        drawPath(tri, color = connectorColor)
+                    }
+                }
+            }
+        }
+    }
+}
+
+@Composable
+private fun RichCodeBlock(
+    language: String,
+    code: String,
+    readingConfig: StudyReadingConfig,
+    palette: PaperThemePalette
+) {
+    val scale = readingConfig.fontScale.coerceIn(0.85f, 1.3f)
+    Surface(
+        shape = RoundedCornerShape(KeJiRadius.Control),
+        color = palette.subtleSurface,
+        border = BorderStroke(1.dp, palette.borderColor),
+        modifier = Modifier.fillMaxWidth()
+    ) {
+        Column(modifier = Modifier.fillMaxWidth()) {
+            if (language.isNotBlank()) {
+                Row(
+                    modifier = Modifier
+                        .fillMaxWidth()
+                        .background(palette.borderColor.copy(alpha = 0.28f))
+                        .padding(horizontal = 12.dp, vertical = 4.dp),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Text(
+                        text = language,
+                        style = MaterialTheme.typography.labelSmall,
+                        fontFamily = FontFamily.Monospace,
+                        color = palette.secondaryText
+                    )
+                }
+            }
+            Box(
+                modifier = Modifier
+                    .fillMaxWidth()
+                    .horizontalScroll(rememberScrollState())
+                    .padding(horizontal = 12.dp, vertical = 10.dp)
+            ) {
+                SafeSelectable(
+                    enabled = readingConfig.selectable && !readingConfig.memorizeMode,
+                    contentKey = "code_${code.hashCode()}",
+                    onQuote = readingConfig.onAskSnippet
+                ) {
+                    Text(
+                        text = code,
+                        style = MaterialTheme.typography.bodySmall.copy(
+                            fontFamily = FontFamily.Monospace,
+                            fontSize = (12.8f * scale).sp,
+                            lineHeight = (19.5f * scale).sp
+                        ),
+                        color = palette.textColor
+                    )
+                }
+            }
+        }
+    }
+}
+
+@Composable
 private fun rememberThemeChartPalette(palette: PaperThemePalette): ChartRenderPalette {
-    return remember(palette) {
+    val tones = keJiColors
+    val error = MaterialTheme.colorScheme.error
+    return remember(palette, tones, error) {
         ChartRenderPalette(
             backgroundColor = palette.subtleSurface.toArgb(),
             borderColor = palette.borderColor.toArgb(),
@@ -979,10 +1645,10 @@ private fun rememberThemeChartPalette(palette: PaperThemePalette): ChartRenderPa
             mutedTextColor = palette.secondaryText.toArgb(),
             seriesColors = listOf(
                 palette.accentColor.toArgb(),
-                Color(0xFFD97706).toArgb(),
-                Color(0xFF059669).toArgb(),
-                Color(0xFFDC2626).toArgb(),
-                Color(0xFF7C3AED).toArgb()
+                tones.warning.toArgb(),
+                tones.success.toArgb(),
+                error.toArgb(),
+                tones.accentPurple.toArgb()
             )
         )
     }
@@ -1002,6 +1668,8 @@ private fun RichNoteTable(
     val altRowBg = palette.subtleSurface
     val borderColor = palette.borderColor
     val scale = readingConfig.fontScale.coerceIn(0.85f, 1.3f)
+    val lineMult = readingConfig.lineHeightMultiplier
+    val cellFontFamily = readingConfig.resolvedFontFamily
 
     @Composable
     fun TableRowContent(cells: List<List<InlineSpan>>, isHeader: Boolean, isAlt: Boolean, rowIdx: Int) {
@@ -1045,8 +1713,9 @@ private fun RichNoteTable(
                             ),
                             style = (if (isHeader) MaterialTheme.typography.labelLarge else MaterialTheme.typography.bodySmall)
                                 .copy(
+                                    fontFamily = cellFontFamily,
                                     fontSize = ((if (isHeader) 13.5f else 12.5f) * scale).sp,
-                                    lineHeight = (19.5f * scale).sp
+                                    lineHeight = (19.5f * scale * lineMult).sp
                                 ),
                             fontWeight = if (isHeader) FontWeight.Bold else FontWeight.Normal,
                             color = if (isHeader) palette.accentColor else palette.textColor
@@ -1061,7 +1730,7 @@ private fun RichNoteTable(
     }
 
     Surface(
-        shape = RoundedCornerShape(12.dp),
+        shape = RoundedCornerShape(KeJiRadius.Card),
         color = palette.paperBg,
         border = BorderStroke(1.dp, borderColor),
         modifier = Modifier.fillMaxWidth()
@@ -1086,9 +1755,12 @@ private fun RichNoteTable(
 private fun TimestampChipsRow(
     text: String,
     onTimestampClick: (Int) -> Unit,
-    palette: PaperThemePalette
+    palette: PaperThemePalette,
+    allowedSeconds: Set<Int>?
 ) {
-    val matches = remember(text) { extractTimestampMatches(text) }
+    val matches = remember(text, allowedSeconds) { extractTimestampMatches(text).filter { (_, seconds) ->
+        allowedSeconds == null || seconds in allowedSeconds
+    } }
     if (matches.isEmpty()) return
     FlowRow(
         horizontalArrangement = Arrangement.spacedBy(8.dp),
@@ -1097,7 +1769,7 @@ private fun TimestampChipsRow(
     ) {
         matches.forEach { (label, sec) ->
             Surface(
-                shape = RoundedCornerShape(8.dp),
+                shape = RoundedCornerShape(KeJiRadius.Control),
                 color = palette.accentColor.copy(alpha = 0.14f),
                 modifier = Modifier.clickable { onTimestampClick(sec) }
             ) {
@@ -1121,11 +1793,13 @@ private fun buildRichAnnotated(
     readingConfig: StudyReadingConfig = StudyReadingConfig(),
     palette: PaperThemePalette = resolvePaperPalette()
 ): AnnotatedString {
-    val primaryColor = palette.accentColor
+    val structuralColor = palette.structuralAccent
+    val emphasisColor = palette.emphasisInk
     val codeBg = palette.subtleSurface
-    val haptic = LocalHapticFeedback.current
     // 实心不透明混合遮罩 + Transparent 前景文字，彻底杜绝半透明叠加导致文字依然清晰可见
-    val clozeMaskBg = lerp(palette.paperBg, primaryColor, 0.28f)
+    val clozeMaskBg = lerp(palette.paperBg, emphasisColor, 0.28f)
+    val clozeRevealedBg = emphasisColor.copy(alpha = 0.12f)
+    val clozeRevealedSoft = emphasisColor.copy(alpha = 0.06f)
 
     return buildAnnotatedString {
         spans.forEachIndexed { sIdx, s ->
@@ -1135,16 +1809,16 @@ private fun buildRichAnnotated(
                         fontFamily = FontFamily.Monospace,
                         background = codeBg,
                         fontWeight = FontWeight.Medium,
-                        color = primaryColor
+                        color = structuralColor
                     )
                 ) { append(" ${s.text} ") }
 
                 s.math -> withStyle(
                     SpanStyle(
-                        fontFamily = FontFamily.Serif,
+                        fontFamily = bookFamily,
                         fontStyle = FontStyle.Italic,
                         background = codeBg.copy(alpha = 0.7f),
-                        color = primaryColor
+                        color = structuralColor
                     )
                 ) { append(" ${s.text} ") }
 
@@ -1154,8 +1828,8 @@ private fun buildRichAnnotated(
                     val style = if (isRevealed) {
                         SpanStyle(
                             fontWeight = FontWeight.Bold,
-                            color = primaryColor,
-                            background = primaryColor.copy(alpha = 0.12f)
+                            color = emphasisColor,
+                            background = clozeRevealedBg
                         )
                     } else {
                         SpanStyle(
@@ -1168,24 +1842,45 @@ private fun buildRichAnnotated(
                         tag = "cloze_$key",
                         styles = TextLinkStyles(style = style),
                         linkInteractionListener = {
-                            haptic.performHapticFeedback(HapticFeedbackType.TextHandleMove)
                             readingConfig.onToggleCloze(key)
                         }
                     )
                     withLink(link) {
-                        append(" ${s.text} ")
+                        if (isRevealed) {
+                            withStyle(SpanStyle(background = clozeRevealedSoft)) {
+                                append(" ${s.text} ")
+                            }
+                        } else {
+                            append(" ${s.text} ")
+                        }
                     }
                 }
 
-                s.bold && !isHeading -> withStyle(
-                    SpanStyle(
-                        fontWeight = FontWeight.Bold,
-                        color = primaryColor
-                    )
-                ) { append(s.text) }
+                s.bold && !isHeading -> {
+                    val isDarkPaper = palette.paperBg.luminance() < 0.2f
+                    val style = when (readingConfig.highlightStyle) {
+                        "marker" -> SpanStyle(
+                            fontWeight = FontWeight.SemiBold,
+                            color = palette.textColor,
+                            background = emphasisColor.copy(alpha = if (isDarkPaper) 0.28f else 0.16f)
+                        )
+                        "underline" -> SpanStyle(
+                            fontWeight = FontWeight.Bold,
+                            color = emphasisColor,
+                            textDecoration = TextDecoration.Underline
+                        )
+                        else -> SpanStyle(
+                            fontWeight = FontWeight.Bold,
+                            color = emphasisColor
+                        )
+                    }
+                    withStyle(style) { append(s.text) }
+                }
 
                 else -> append(s.text)
             }
         }
     }
 }
+
+internal val bookFamily = FontFamily(androidx.compose.ui.text.font.Font(com.kejipad.app.R.font.noto_serif_sc))

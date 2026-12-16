@@ -1,5 +1,7 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.KeJiRadius
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -69,7 +71,7 @@ import kotlinx.coroutines.withContext
 import java.io.File
 
 @Composable
-private fun rememberDecodedImageBitmap(path: String, sampleSize: Int): ImageBitmap? {
+internal fun rememberDecodedImageBitmap(path: String, sampleSize: Int): ImageBitmap? {
     val bmp by produceState<ImageBitmap?>(initialValue = null, key1 = path, key2 = sampleSize) {
         value = withContext(Dispatchers.IO) {
             runCatching {
@@ -123,7 +125,7 @@ fun SlideAttachmentsStrip(
             Row(horizontalArrangement = Arrangement.spacedBy(6.dp)) {
                 if (onBatchAnalyzeSlides != null && pendingVisionCount > 0) {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.secondaryContainer.copy(alpha = 0.75f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.secondary.copy(alpha = 0.35f)),
                         modifier = Modifier.clickable(enabled = !isBatchAnalyzing, onClick = onBatchAnalyzeSlides)
@@ -148,7 +150,7 @@ fun SlideAttachmentsStrip(
                 }
                 if (onAddFromGallery != null) {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.primary.copy(alpha = 0.1f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                         modifier = Modifier.clickable(onClick = onAddFromGallery)
@@ -165,7 +167,7 @@ fun SlideAttachmentsStrip(
                 }
                 if (onAddFromCamera != null) {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.7f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier.clickable(onClick = onAddFromCamera)
@@ -182,7 +184,7 @@ fun SlideAttachmentsStrip(
                 }
                 if (onAddFromRemoteCamera != null) {
                     Surface(
-                        shape = RoundedCornerShape(999.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         color = MaterialTheme.colorScheme.tertiaryContainer.copy(alpha = 0.7f),
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.tertiary.copy(alpha = 0.4f)),
                         modifier = Modifier.clickable(onClick = onAddFromRemoteCamera)
@@ -212,7 +214,7 @@ fun SlideAttachmentsStrip(
                     val isBusy = analyzingSlideIds.contains(att.id)
                     val timeLabel = RecordedSpanMapper.formatDualTimestamp(att.timeSec, recordedSpans)
                     Surface(
-                        shape = RoundedCornerShape(12.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Card),
                         color = MaterialTheme.colorScheme.surface,
                         border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                         modifier = Modifier
@@ -239,8 +241,8 @@ fun SlideAttachmentsStrip(
                                 }
                                 if (att.visionAnalysis.isNotBlank() || att.capturedDuringPause) {
                                     Surface(
-                                        shape = RoundedCornerShape(6.dp),
-                                        color = if (att.visionAnalysis.isNotBlank()) Color(0xCC16A34A) else Color(0xCCD97706),
+                                        shape = RoundedCornerShape(KeJiRadius.Badge),
+                                        color = if (att.visionAnalysis.isNotBlank()) keJiColors.success else keJiColors.warning,
                                         modifier = Modifier
                                             .align(Alignment.TopEnd)
                                             .padding(5.dp)
@@ -248,13 +250,13 @@ fun SlideAttachmentsStrip(
                                         Text(
                                             text = if (att.visionAnalysis.isNotBlank()) "已识图" else "课间",
                                             style = MaterialTheme.typography.labelSmall,
-                                            color = Color.White,
+                                            color = if (att.visionAnalysis.isNotBlank()) keJiColors.onSuccess else keJiColors.onWarning,
                                             modifier = Modifier.padding(horizontal = 5.dp, vertical = 1.dp)
                                         )
                                     }
                                 }
                                 Surface(
-                                    shape = RoundedCornerShape(6.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Badge),
                                     color = Color.Black.copy(alpha = 0.65f),
                                     modifier = Modifier
                                         .align(Alignment.BottomStart)
@@ -340,7 +342,7 @@ fun SlideAttachmentsStrip(
 }
 
 @Composable
-private fun SlideImageLightboxDialog(
+internal fun SlideImageLightboxDialog(
     attachment: SlideAttachment,
     recordedSpans: List<RecordedSpan>,
     isAnalyzing: Boolean,
@@ -490,7 +492,7 @@ private fun SlideImageLightboxDialog(
                 if (attachment.visionAnalysis.isNotBlank()) {
                     Surface(
                         color = MaterialTheme.colorScheme.surface,
-                        shape = RoundedCornerShape(topStart = 18.dp, topEnd = 18.dp),
+                        shape = RoundedCornerShape(topStart = KeJiRadius.Container, topEnd = KeJiRadius.Container),
                         modifier = Modifier
                             .fillMaxWidth()
                             .height(235.dp)
@@ -514,13 +516,13 @@ private fun SlideImageLightboxDialog(
                                 )
                                 Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
                                     if (onAskWithSlide != null) {
-                                        OutlinedButton(onClick = onAskWithSlide, shape = RoundedCornerShape(8.dp)) {
+                                        OutlinedButton(onClick = onAskWithSlide, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                             Text("带此图问 AI", style = MaterialTheme.typography.labelSmall)
                                         }
                                     }
                                     if (onAppendToSummary != null) {
-                                        OutlinedButton(onClick = onAppendToSummary, shape = RoundedCornerShape(8.dp)) {
-                                            Text("并入背诵提纲", style = MaterialTheme.typography.labelSmall)
+                                        OutlinedButton(onClick = onAppendToSummary, shape = RoundedCornerShape(KeJiRadius.Control)) {
+                                            Text("并入课程讲义", style = MaterialTheme.typography.labelSmall)
                                         }
                                     }
                                 }
@@ -552,11 +554,12 @@ private fun SlideImageLightboxDialog(
                                 onValueChange = { captionDraft = it },
                                 placeholder = { Text("给这张板书/PPT 写一句备注…", color = Color.White.copy(alpha = 0.5f)) },
                                 singleLine = true,
-                                modifier = Modifier.weight(1f)
+                                modifier = Modifier.weight(1f),
+                                shape = RoundedCornerShape(KeJiRadius.Card)
                             )
                             OutlinedButton(
                                 onClick = { onSaveCaption(captionDraft.trim()) },
-                                shape = RoundedCornerShape(10.dp)
+                                shape = RoundedCornerShape(KeJiRadius.Control)
                             ) {
                                 Text("存备注", color = Color.White)
                             }

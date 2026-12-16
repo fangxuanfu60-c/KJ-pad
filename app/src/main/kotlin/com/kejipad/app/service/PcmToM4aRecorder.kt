@@ -8,7 +8,6 @@ import android.media.MediaCodecInfo
 import android.media.MediaFormat
 import android.media.MediaMuxer
 import android.media.MediaRecorder
-import java.io.ByteArrayOutputStream
 import java.io.File
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
@@ -25,6 +24,7 @@ class PcmToM4aRecorder(
     private val audioEnhanceEnabledProvider: () -> Boolean = { true },
     private val bitRateBps: Int = 64_000,
     private val onPcmFrame: ((pcmBytes: ByteArray, length: Int) -> Unit)? = null,
+    private val onAudioLevelPeak: ((peakAbs: Int) -> Unit)? = null,
     private val onChunkReady: (wavFile: File, chunkStartSec: Int) -> Unit,
     private val onManualCutReady: ((wavFile: File?, chunkStartSec: Int) -> Unit)? = null,
     private val onError: (Throwable) -> Unit = {}
@@ -57,6 +57,7 @@ class PcmToM4aRecorder(
     private var muxer: MediaMuxer? = null
     private var trackIndex = -1
     private var muxerStarted = false
+    private val rescue = AudioRescue(outM4aFile)
 
     @Volatile
     private var running = false
@@ -173,9 +174,10 @@ class PcmToM4aRecorder(
 
     fun stop() {
         running = false
+        // Stop the capture first so a blocking read can return and the encoder can wrap up.
+        runCatching { audioRecord?.stop() }
         runCatching { workerThread?.join(4000L) }
         workerThread = null
-        runCatching { audioRecord?.stop() }
         runCatching { audioRecord?.release() }
         audioRecord = null
     }
@@ -183,10 +185,8 @@ class PcmToM4aRecorder(
     private fun encodeLoop(rec: AudioRecord, mc: MediaCodec, mx: MediaMuxer) {
         val readBuf = ByteArray(2048)
         val bufferInfo = MediaCodec.BufferInfo()
-        val chunkStream = ByteArrayOutputStream()
+        val pendingPcm = PendingLivePcm(sampleRate)
         val audioProcessor = ClassroomAudioProcessor(sampleRateHz = sampleRate, cutoffHz = 90f)
-        var chunkPeak = 0
-        var chunkStartSec = 0
         var consecutiveQuietFrames = 0
         var consecutiveReadErrors = 0
         var totalSamplesEncoded = 0L
@@ -194,6 +194,7 @@ class PcmToM4aRecorder(
         try {
             while (running) {
                 val readBytes = rec.read(readBuf, 0, readBuf.size)
+                if (!running) break
                 if (readBytes < 0) {
                     consecutiveReadErrors++
                     if (consecutiveReadErrors >= 10) {
@@ -211,15 +212,11 @@ class PcmToM4aRecorder(
                 if (paused) {
                     if (manualCutRequested) {
                         manualCutRequested = false
-                        val pcm = chunkStream.toByteArray()
-                        val minManualBytes = sampleRate * 2
-                        val hadVoice = pcm.size >= minManualBytes && chunkPeak > 220
-                        val emitStart = chunkStartSec
-                        chunkStream.reset()
-                        chunkPeak = 0
+                        val emitStart = pendingPcm.startSec ?: (totalSamplesEncoded / sampleRate).toInt()
+                        val slice = pendingPcm.take(minBytes = sampleRate * 2, voiceThreshold = 220)
+                        pendingPcm.clear()
                         consecutiveQuietFrames = 0
-                        chunkStartSec = (totalSamplesEncoded / sampleRate).toInt()
-                        val wav = if (hadVoice) writeTempWav(pcm, prefix = "manual_") else null
+                        val wav = slice?.let { writeTempWav(it.bytes, prefix = "manual_") }
                         onManualCutReady?.invoke(wav, emitStart)
                     }
                     Thread.sleep(20L)
@@ -240,7 +237,7 @@ class PcmToM4aRecorder(
                     }
                     peak
                 }
-                if (localPeak > chunkPeak) chunkPeak = localPeak
+                onAudioLevelPeak?.invoke(localPeak)
 
                 // 送入 AAC 编码器（经端侧 90Hz 去底噪与 AGC 增强后编码，回放更清晰）
                 val ptsUs = totalSamplesEncoded * 1_000_000L / sampleRate
@@ -252,35 +249,22 @@ class PcmToM4aRecorder(
                 if (liveEnabledProvider()) {
                     onPcmFrame?.invoke(readBuf, readBytes)
                     if (chunkFallbackEnabledProvider()) {
-                        chunkStream.write(readBuf, 0, readBytes)
+                        pendingPcm.append(readBuf, readBytes, totalSamplesEncoded - sampleCount, localPeak)
                         if (manualCutRequested) {
                             manualCutRequested = false
-                            val pcm = chunkStream.toByteArray()
-                            val minManualBytes = sampleRate * 2 // 至少 1 秒有效采样
-                            val hadVoice = pcm.size >= minManualBytes && chunkPeak > if (enhanceActive) 220 else 180
-                            val emitStart = chunkStartSec
-                            if (hadVoice) {
-                                chunkStream.reset()
-                                chunkPeak = 0
-                                consecutiveQuietFrames = 0
-                                chunkStartSec = (totalSamplesEncoded / sampleRate).toInt()
-                                val wav = writeTempWav(pcm, prefix = "manual_")
-                                onManualCutReady?.invoke(wav, emitStart)
-                            } else {
-                                if (pcm.size >= minManualBytes) {
-                                    chunkStream.reset()
-                                    chunkPeak = 0
-                                    consecutiveQuietFrames = 0
-                                    chunkStartSec = (totalSamplesEncoded / sampleRate).toInt()
-                                }
-                                onManualCutReady?.invoke(null, emitStart)
-                            }
+                            val emitStart = pendingPcm.startSec ?: (totalSamplesEncoded / sampleRate).toInt()
+                            val slice = pendingPcm.take(
+                                minBytes = sampleRate * 2, voiceThreshold = if (enhanceActive) 220 else 180
+                            )
+                            if (pendingPcm.size == 0) consecutiveQuietFrames = 0
+                            val wav = slice?.let { writeTempWav(it.bytes, prefix = "manual_") }
+                            onManualCutReady?.invoke(wav, emitStart)
                         } else {
                             val targetSec = chunkDurationSecProvider().coerceIn(15, 180)
                             val targetBytes = targetSec * sampleRate * 2
                             val maxBytes = (targetSec + 6) * sampleRate * 2
 
-                            if (chunkStream.size() >= targetBytes) {
+                            if (pendingPcm.size >= targetBytes) {
                                 val quietFloor = if (enhanceActive) 300 else 220
                                 if (localPeak < quietFloor) {
                                     consecutiveQuietFrames++
@@ -288,43 +272,40 @@ class PcmToM4aRecorder(
                                     consecutiveQuietFrames = 0
                                 }
                                 val foundNaturalPause = consecutiveQuietFrames >= 5 // 约 320ms 语音停顿
-                                val reachedHardLimit = chunkStream.size() >= maxBytes
+                                val reachedHardLimit = pendingPcm.size >= maxBytes
                                 if (foundNaturalPause || reachedHardLimit) {
-                                    val pcm = chunkStream.toByteArray()
-                                    val hadVoice = chunkPeak > if (enhanceActive) 300 else 240
-                                    val emitStart = chunkStartSec
-                                    chunkStream.reset()
-                                    chunkPeak = 0
+                                    val slice = pendingPcm.take(voiceThreshold = liveVoiceThreshold(enhanceActive))
                                     consecutiveQuietFrames = 0
-                                    chunkStartSec = (totalSamplesEncoded / sampleRate).toInt()
-                                    if (hadVoice) {
-                                        writeTempWav(pcm)?.let { wav -> onChunkReady(wav, emitStart) }
-                                    }
+                                    slice?.let { part -> writeTempWav(part.bytes)?.let { onChunkReady(it, part.startSec) } }
                                 }
                             } else {
                                 consecutiveQuietFrames = 0
                             }
                         }
                     } else {
-                        if (chunkStream.size() > 0) {
-                            chunkStream.reset()
-                            chunkPeak = 0
-                            consecutiveQuietFrames = 0
-                        }
+                        pendingPcm.clear()
+                        consecutiveQuietFrames = 0
                         if (manualCutRequested) {
                             manualCutRequested = false
-                            onManualCutReady?.invoke(null, chunkStartSec)
+                            onManualCutReady?.invoke(null, (totalSamplesEncoded / sampleRate).toInt())
                         }
                     }
                 } else {
-                    if (chunkStream.size() > 0) {
-                        chunkStream.reset()
-                        chunkPeak = 0
-                        consecutiveQuietFrames = 0
-                    }
+                    pendingPcm.clear()
+                    consecutiveQuietFrames = 0
                     if (manualCutRequested) {
                         manualCutRequested = false
-                        onManualCutReady?.invoke(null, chunkStartSec)
+                        onManualCutReady?.invoke(null, (totalSamplesEncoded / sampleRate).toInt())
+                    }
+                }
+            }
+
+            // Hand off the final voiced samples before the service starts draining the channel.
+            // A WAV/queue failure must not interrupt finalization of the primary M4A.
+            if (liveEnabledProvider() && chunkFallbackEnabledProvider()) {
+                runCatching {
+                    pendingPcm.take(voiceThreshold = liveVoiceThreshold(audioEnhanceEnabledProvider()))?.let { part ->
+                        writeTempWav(part.bytes)?.let { onChunkReady(it, part.startSec) }
                     }
                 }
             }
@@ -341,11 +322,12 @@ class PcmToM4aRecorder(
         } finally {
             if (manualCutRequested) {
                 manualCutRequested = false
-                onManualCutReady?.invoke(null, chunkStartSec)
+                onManualCutReady?.invoke(null, pendingPcm.startSec ?: (totalSamplesEncoded / sampleRate).toInt())
             }
             runCatching { mc.stop() }
             runCatching { mc.release() }
-            runCatching { if (muxerStarted) mx.stop() }
+            val sealedAudio = muxerStarted && runCatching { mx.stop() }.isSuccess
+            rescue.finish(sealedAudio)
             runCatching { mx.release() }
             codec = null
             muxer = null
@@ -408,7 +390,9 @@ class PcmToM4aRecorder(
                     if (outBuf != null && info.size > 0 && (info.flags and MediaCodec.BUFFER_FLAG_CODEC_CONFIG) == 0 && muxerStarted) {
                         outBuf.position(info.offset)
                         outBuf.limit(info.offset + info.size)
+                        val copy = outBuf.duplicate()
                         mx.writeSampleData(trackIndex, outBuf, info)
+                        rescue.append(copy)
                     }
                     val eos = (info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0
                     mc.releaseOutputBuffer(outIdx, false)

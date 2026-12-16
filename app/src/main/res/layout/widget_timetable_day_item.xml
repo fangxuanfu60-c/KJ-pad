@@ -3,7 +3,7 @@
     android:id="@+id/widget_day_row"
     android:layout_width="match_parent"
     android:layout_height="wrap_content"
-    android:background="@drawable/widget_card_bg"
+    android:background="@android:color/transparent"
     android:gravity="center_vertical"
     android:orientation="horizontal"
     android:paddingLeft="10dp"
@@ -13,11 +13,11 @@
 
     <TextView
         android:id="@+id/widget_day_label"
-        android:layout_width="56dp"
+        android:layout_width="48dp"
         android:layout_height="wrap_content"
         android:text="@string/widget_day_placeholder"
         android:textColor="#1E293B"
-        android:textSize="12sp"
+        android:textSize="13sp"
         android:textStyle="bold" />
 
     <TextView
@@ -27,9 +27,9 @@
         android:layout_marginStart="8dp"
         android:layout_weight="1"
         android:ellipsize="end"
-        android:lineSpacingExtra="2dp"
+        android:lineSpacingExtra="4dp"
         android:maxLines="4"
         android:text="@string/widget_courses_placeholder"
         android:textColor="#334155"
-        android:textSize="12sp" />
+        android:textSize="13sp" />
 </LinearLayout>

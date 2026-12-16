@@ -1,5 +1,6 @@
 package com.kejipad.app
 
+import com.kejipad.app.export.ExportDocumentTarget
 import com.kejipad.app.export.LatexMathEngine
 import com.kejipad.app.export.MathNode
 import com.kejipad.app.export.MdBlock
@@ -8,6 +9,7 @@ import com.kejipad.app.model.AiStudySession
 import com.kejipad.app.model.BookmarkAnchor
 import com.kejipad.app.model.ClassNote
 import com.kejipad.app.model.InClassQaEntry
+import com.kejipad.app.model.SlideAttachment
 import com.kejipad.app.model.TranscriptSegment
 import com.kejipad.app.ui.components.collectAllClozeKeys
 import com.kejipad.app.ui.components.extractHeadingToc
@@ -463,5 +465,79 @@ class NoteExportEngineTest {
         val defaultXml = readDocXml("invalid-hex")
         assertTrue(defaultXml.contains("w:val=\"1D4ED8\""))
         assertTrue(defaultXml.contains("w:val=\"1E3A8A\""))
+    }
+
+    @Test
+    fun parseMarkdownBlocksAndExportSeparateLectureRecordVsSummaryOutlineWithSlides() {
+        val note = ClassNote(
+            id = "n_record_slides",
+            courseName = "土地资源学",
+            title = "地籍调查",
+            createdAtText = "2026-12-11 08:00",
+            room = "2-135",
+            summaryMarkdown = "# 核心概念\n\n**权属调查** 包括界址认定。\n\n![误插提纲图](slide://att_1)",
+            lectureRecordMarkdown = "# 课堂过程\n\n[03:20] 老师展示地籍权属图。\n\n![权属图示例](slide://att_1)\n\n[03:45] 接着讲解界址点精度要求。",
+            attachments = listOf(
+                SlideAttachment(
+                    id = "att_1",
+                    timeSec = 200,
+                    imagePath = "",
+                    caption = "地籍权属界址示意图",
+                    timeSourceTag = "问答拍照归档",
+                    visionAnalysis = "展示了宗地编号、界址点与邻宗关系。"
+                )
+            )
+        )
+
+        val blocks = NoteExportEngine.parseMarkdownBlocks(note.lectureRecordMarkdown)
+        assertTrue(blocks.any { it is MdBlock.SlideImage && it.slideId == "att_1" && it.caption == "权属图示例" })
+
+        // 背诵提纲导出：不包含任何图片标签与图片解读
+        val outlineTxt = NoteExportEngine.toCleanPlainText(note, target = ExportDocumentTarget.SUMMARY_OUTLINE)
+        assertTrue(outlineTxt.contains("权属调查"))
+        assertFalse(outlineTxt.contains("课堂过程"))
+        assertFalse(outlineTxt.contains("图片标签"))
+        assertFalse(outlineTxt.contains("展示了宗地编号"))
+        assertFalse(outlineTxt.contains("slide://att_1"))
+
+        val outlineMdOut = ByteArrayOutputStream()
+        NoteExportEngine.exportToMarkdown(outlineMdOut, note, target = ExportDocumentTarget.SUMMARY_OUTLINE)
+        val outlineMd = outlineMdOut.toString(Charsets.UTF_8.name())
+        assertFalse(outlineMd.contains("slide://att_1"))
+        assertFalse(outlineMd.contains("图片解读"))
+
+        // 课堂记录单独导出：保留时间戳，并附带图片标签与图片解读
+        val recordTxt = NoteExportEngine.toCleanPlainText(
+            note,
+            includeTimestampsInBody = true,
+            target = ExportDocumentTarget.LECTURE_RECORD
+        )
+        assertTrue(recordTxt.contains("课堂过程"))
+        assertTrue(recordTxt.contains("[03:20]"))
+        assertTrue(recordTxt.contains("[图片标签]"))
+        assertTrue(recordTxt.contains("权属图示例"))
+        assertTrue(recordTxt.contains("展示了宗地编号、界址点与邻宗关系"))
+        assertFalse(recordTxt.contains("核心概念"))
+
+        val recordDocx = ByteArrayOutputStream()
+        NoteExportEngine.exportToDocx(
+            recordDocx,
+            note,
+            includeTimestampsInBody = true,
+            target = ExportDocumentTarget.LECTURE_RECORD
+        )
+        var docXml = ""
+        ZipInputStream(ByteArrayInputStream(recordDocx.toByteArray())).use { zis ->
+            while (true) {
+                val entry = zis.nextEntry ?: break
+                if (entry.name == "word/document.xml") {
+                    docXml = zis.readBytes().toString(Charsets.UTF_8)
+                    break
+                }
+            }
+        }
+        assertTrue(docXml.contains("课堂记录"))
+        assertTrue(docXml.contains("图片标签"))
+        assertTrue(docXml.contains("展示了宗地编号"))
     }
 }

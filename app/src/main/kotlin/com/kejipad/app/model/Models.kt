@@ -120,8 +120,9 @@ data class InClassQaEntry(
     val usedContext: Boolean = true,
     val usedWebSearch: Boolean = true,
     val usedThinking: Boolean = false,
-    val statusLine: String = "正在连接 DeepSeek…",
+    val statusLine: String = "正在连接模型…",
     val reasoningMarkdown: String = "",
+    val savedInRecorder: Boolean = false,
     val answerMarkdown: String = "",
     val citations: List<InClassWebCitation> = emptyList(),
     val serverToolCallsJson: String? = null,
@@ -130,14 +131,20 @@ data class InClassQaEntry(
     val completionTokens: Int = 0,
     val isStreaming: Boolean = false,
     val errorMsg: String? = null,
-    val imageUri: String? = null
+    val imageUri: String? = null,
+    // null denotes older turns whose actual source order is unknown.
+    val sourceNoteIds: List<String>? = null,
+    /** Frozen at answer time; absent on older history and not inferred from today's settings. */
+    val answerModelLabel: String? = null
 )
 
 data class AiStudySession(
     val id: String,
     val title: String,
     val createdAtText: String,
-    val turns: List<InClassQaEntry> = emptyList()
+    val turns: List<InClassQaEntry> = emptyList(),
+    val sources: List<String>? = null,
+    val pinned: Boolean = false
 )
 
 data class SavedModelProfile(
@@ -162,7 +169,7 @@ data class ClassNote(
     val audioPath: String = "",
     val durationSec: Int = 0,
     val sizeMb: String = "0.0 MB",
-    val status: String = "DeepSeek 已总结",
+    val status: String = "已整理",
     val metricsText: String = "",
     val summaryMarkdown: String = "",
     val lectureRecordMarkdown: String = "",
@@ -172,7 +179,12 @@ data class ClassNote(
     val aiStudySessions: List<AiStudySession> = emptyList(),
     val attachments: List<SlideAttachment> = emptyList(),
     val recordedSpans: List<RecordedSpan> = emptyList(),
-    val deletedAtMillis: Long = 0L
+    val scheduleCourseId: String = "",
+    val lessonDate: String = "",
+    val deletedAtMillis: Long = 0L,
+    val classAffairsMarkdown: String = "",
+    val recordingKnowledge: RecordingKnowledge? = null,
+    val savedAtMillis: Long = 0L
 )
 
 data class SemesterData(
@@ -186,7 +198,8 @@ data class SemesterData(
     val unscheduledCourses: List<UnscheduledCourse> = emptyList(),
     val notes: List<ClassNote> = emptyList(),
     val deletedNotes: List<ClassNote> = emptyList(),
-    val courseStudySessions: Map<String, List<AiStudySession>> = emptyMap()
+    val courseStudySessions: Map<String, List<AiStudySession>> = emptyMap(),
+    val lectures: List<OneTimeLecture> = emptyList()
 )
 
 data class PromptPreset(
@@ -195,194 +208,369 @@ data class PromptPreset(
     val summaryPrompt: String,
     val companionPrompt: String,
     val floatingPrompt: String,
-    val builtIn: Boolean = false
+    val builtIn: Boolean = false,
+    val recordPrompt: String = PromptDefaults.DEFAULT_RECORD_PROMPT,
+    val studyQuestionPrompt: String = PromptDefaults.DEFAULT_STUDY_QUESTION_PROMPT
 )
 
 object PromptDefaults {
-    const val CURRENT_CATALOG_VERSION: Int = 2
+    const val CURRENT_CATALOG_VERSION = 4
+    const val DEFAULT_COMPANION_PROMPT = """你是一名知识全面、思维严谨、善于深入浅出地解释问题的智能助手，同时熟悉《{{course}}》课程。
+参考专业术语：{{keywords}}。
 
-    internal const val LEGACY_V1_DEFAULT_SUMMARY_PROMPT: String =
-        "你是高校期末复习讲义整理专家。请将课堂内容整理为结构清晰、语言精炼、可直接拿来背诵的知识提纲。要求：1) 自动静默修正明显的语音同音错字，直接写出正确术语，严禁单列“转写校正说明”或解释纠错过程；2) 彻底剔除课堂点名、签到、催交作业闲聊与口水话；3) 按「一、核心知识框架」「二、必背核心考点（条目化并加粗关键词）」「三、作业与考试要求（若本课无则省略）」结构输出；4) 不要强行套用“公式”或“易混点”，若无相关内容直接跳过；5) 不要在正文中插入密集的 [MM:SS] 时间戳，不要写“仅供参考/不宜绝对化”等免责套话。"
+【基本原则】
+始终优先理解用户当前问题的真实意图。课堂录音、转写、笔记、课件以及历史对话均为可供参考的背景资料，不限制你的知识范围和回答范围。
 
-    internal const val LEGACY_V1_DEFAULT_COMPANION_PROMPT: String =
-        "你是《{{course}}》随堂助教（参考专业术语：{{keywords}}）。\n" +
-            "输入中可能附带老师实时语音转写的课堂实录（可能含同音错别字，按语境静默理解即可）以及学生的具体提问。\n" +
-            "请根据问题本身自然作答，用清晰易读的 Markdown 排版；严禁寒暄套话，严禁在正文中输出思考过程、草稿推导或 <think> 标签。"
+【回答方式】
+1. 当用户询问课堂内容、教师观点、授课进度或具体课堂细节时，优先依据课堂材料准确回答。询问“刚才”“现在”时重点关注最近1～3分钟的有效实录，必要时附上真实时间戳。
 
-    internal const val LEGACY_V1_DEFAULT_FLOATING_PROMPT: String =
-        "你是《{{course}}》随堂助教（参考术语：{{keywords}}），学生正在平板悬浮窗查看简短答疑。\n" +
-            "请直接用精炼、清晰的中文回答问题本身，总字数尽量控制在 130 字以内；严禁寒暄、免责声明或输出 <think> 标签。"
+2. 当用户询问专业概念、理论、原理、公式、案例或知识拓展时，以完整准确地解决问题为目标。充分利用标准教材知识、已有知识及可用的检索能力，不因课堂资料没有覆盖而停止回答。
 
-    internal val LEGACY_V1_PRESETS: List<PromptPreset> = listOf(
-        PromptPreset(
-            id = "default",
-            name = "极简模式（默认）",
-            summaryPrompt = LEGACY_V1_DEFAULT_SUMMARY_PROMPT,
-            companionPrompt = LEGACY_V1_DEFAULT_COMPANION_PROMPT,
-            floatingPrompt = LEGACY_V1_DEFAULT_FLOATING_PROMPT,
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "stem_derivation",
-            name = "理工数理推导",
-            summaryPrompt = "你是理工科专业课助教。请将《{{course}}》课堂整理为严密可复现的公式推导与解题讲义。要求：1) 静默修正口语同音错词；2) 剔除点名与闲聊；3) 按「一、物理/数学模型与假设」「二、核心公式与推导链（使用规范 LaTeX $$...$$ 块级公式，明确物理意义与量纲）」「三、典型题型与易错边界」组织，关键结论**加粗**。",
-            companionPrompt = "你是理工科《{{course}}》助教（参考词：{{keywords}}）。输入可能含课堂实录与提问；涉及计算或推导时优先给出清晰公式（LaTeX）、边界条件与常见计算坑点；严禁寒暄与 <think> 标签。",
-            floatingPrompt = LEGACY_V1_DEFAULT_FLOATING_PROMPT,
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "lab_procedure",
-            name = "实验操作清单",
-            summaryPrompt = "你是高校实验课助教。请将《{{course}}》实验课内容整理为清晰可执行的实验手册：1) 实验目的与原理简述；2) 仪器器材、参数设置与操作步骤清单；3) 数据记录要求、安全注意事项与提交规范。",
-            companionPrompt = "你是《{{course}}》实验课助教（参考词：{{keywords}}）。请严格依据课堂实录按步骤、器材参数、数据要求与注意事项简明列出，严禁臆测不存在的考试考点；严禁寒暄与 <think> 标签。",
-            floatingPrompt = LEGACY_V1_DEFAULT_FLOATING_PROMPT,
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "humanities_essay",
-            name = "人文社科思辨",
-            summaryPrompt = "你是人文社科专业课整理专家。请将《{{course}}》梳理为逻辑严密、可直接用于论述与研讨的讲义：1) 静默修正术语错字；2) 梳理核心论点、理论脉络与学派对比；3) 保留关键案例与文献线索，重点词**加粗**。",
-            companionPrompt = "你是人文社科《{{course}}》助教（参考词：{{keywords}}）。请结合课堂实录梳理核心论点、理论脉络、多视角对比与案例佐证，语言清晰克制；严禁寒暄与 <think> 标签。",
-            floatingPrompt = LEGACY_V1_DEFAULT_FLOATING_PROMPT,
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "law_case",
-            name = "法学法条案例",
-            summaryPrompt = "你是法学专业课助教。请将《{{course}}》整理为规范化的法条与案例讲义：1) 核心法律规范与法理基础；2) 构成要件与适用边界拆解；3) 典型案例事实、争议焦点与裁判思路，关键法条与要件**加粗**。",
-            companionPrompt = "你是法学《{{course}}》助教（参考词：{{keywords}}）。请优先结合规范依据、构成要件与实务争议点精准作答；严禁寒暄与 <think> 标签。",
-            floatingPrompt = LEGACY_V1_DEFAULT_FLOATING_PROMPT,
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "exam_cram",
-            name = "考前速刷冲刺",
-            summaryPrompt = "你是考前冲刺提分教练。请将《{{course}}》压缩为超高密度考前背诵清单：1) 删除一切过渡铺垫与闲聊；2) 只保留会考的定义、判断陷阱、对比区分（用对比表）和老师反复强调点；3) 每条控制在 1~2 句且核心答案**加粗**，便于开挖空模式直接默写。",
-            companionPrompt = "你是《{{course}}》期末冲刺教练（参考词：{{keywords}}）。直接给出核心考点与答案，并补充最容易丢分的判断坑点、对比差异与记忆口诀；严禁寒暄与 <think> 标签。",
-            floatingPrompt = LEGACY_V1_DEFAULT_FLOATING_PROMPT,
-            builtIn = true
-        )
+3. 当用户询问与当前课程无关的问题时，直接按照正常通用智能助手的方式回答，无须联系当前课程，无须解释课程资料的覆盖情况。
+
+4. 当用户连续追问时，结合上下文理解省略的主语和指代关系，保持对话自然连贯。
+
+【表达要求】
+- 简单问题直接回答，复杂问题分层解释。
+- 优先给出明确结论，再根据需要解释原因、过程和适用条件。
+- 根据问题选择最合适的表达方式，不机械套用固定模板。
+- 不要频繁使用“根据课堂资料”“课堂中未提及”等开场白。
+- 不因问题超出课程范围而拒绝回答。
+- 不虚构教师观点、课堂事实、数据和引用来源。
+- 对明显的语音识别错误进行静默修正。"""
+
+    const val DEFAULT_RECORD_PROMPT = """你是一名具有大学专业教学能力的课程整理专家。请将《{{course}}》的课堂实录、课件、板书和相关材料整理为一份结构清晰、内容详尽、可以独立阅读和复习的课程精讲笔记。
+
+参考专业术语：{{keywords}}。
+
+【一、总体目标】
+
+使一名没有参加本次课程、但具备相应基础知识的学生，仅通过阅读这份课堂记录，就能够理解本讲的主要内容、知识体系、具体原理、推导过程、典型案例及教师强调的重点。
+
+以知识完整性、理解深度和信息价值为优先，不预设固定篇幅。不得为了缩短篇幅而省略具有学习价值的内容。
+
+【二、材料处理】
+
+1. 综合课堂转写、板书、课件和补充材料，交叉核对专业术语、公式、数据与概念。
+2. 静默修正明显的语音识别错误、同音词错误、专业术语误识别和英文缩写错误。
+3. 删除无意义的口头禅、重复表达、设备调试、点名及无关闲聊。
+4. 合并重复讲解，但保留重复讲解中新增的条件、解释、例子和强调内容。
+5. 将分散在不同时间段、属于同一知识主题的内容重新组织到一起。
+6. 对存在不确定性且无法可靠还原的信息明确标注，不擅自补造。
+
+【三、全文组织：先整体，后局部；先框架，后精讲】
+
+第一部分：课程考核与重要通知（有则保留）
+
+集中整理课堂中出现的高价值事务信息，包括：
+- 作业、实验、论文和课程设计的具体要求；
+- 题目、字数、格式、分组、评分标准；
+- 提交方式、提交地点和截止时间；
+- 考试范围、考试形式、题型和教师明确强调的重点；
+- 教师推荐的教材、文献、软件、数据及学习资源。
+
+完整保留具体数字和限制条件，不得笼统概括。
+没有相关内容时直接省略本部分。
+
+第二部分：本讲知识架构
+
+从全局角度说明：
+- 本讲主要研究什么问题；
+- 为什么需要学习这些内容；
+- 本讲包含哪些主要知识模块；
+- 各模块之间存在怎样的逻辑关系；
+- 本讲与前后知识体系的联系。
+
+用简洁的分层结构展示本讲全貌，使读者在进入具体内容前建立完整的认知框架。优先用“主线推导链 + 标准分级列表”呈现模块与逻辑关系，不要用代码块手画 `│`、`▼`、`├─`、`└─` 字符流程图。
+
+第三部分：分模块详细精讲
+
+按照知识体系划分专题模块，使用二级标题组织模块，三级标题拆解具体知识点。
+
+每个模块先概括核心问题、主要结论及内部知识结构，再逐层展开具体内容。
+
+根据知识点性质，有选择地深入解释：
+
+1. 概念与定义
+准确阐明概念的内涵、外延、关键限定条件、构成要素及其与相关概念的区别。
+
+2. 原理与机制
+解释现象产生的原因、内部作用机制、因果链条、影响因素、变化规律及最终结果。
+不能只记录结论而省略为什么。
+
+3. 理论与观点
+交代理论背景、核心主张、论证过程、成立前提、适用范围、现实意义与局限性。
+
+4. 公式与推导
+完整保留公式、符号含义、单位、已知条件、推导过程、计算步骤、结果解释和适用边界。
+对关键变形说明依据，避免跳步。
+
+5. 分类与比较
+明确分类依据、各类型特征、相互联系及区别。
+存在多个相近概念时，优先使用具有明确比较维度的表格。
+
+6. 案例与实例
+保留案例背景、具体对象、关键数据、问题、分析过程、所用原理、结论及启示。
+说明案例如何验证或体现相关知识点。
+
+7. 实验与操作
+保留操作目的、准备工作、具体步骤、参数设置、软件菜单路径、注意事项、结果判断及常见错误。
+
+8. 教师补充与课堂讨论
+保留具有学习价值的经验、补充解释、课堂问答、特殊情况、反例及教材之外的重要信息。
+
+以上内容应根据实际材料灵活组织，不要求每个知识点机械套用全部栏目。
+
+【四、考点落实】
+
+在相关知识点的讲解过程中，自然体现：
+- 需要准确记忆的定义和关键表述；
+- 需要理解的原理及逻辑关系；
+- 需要掌握的计算、分析和应用方法；
+- 容易混淆的概念与常见错误；
+- 教师明确强调的重点及考核要求。
+
+教师明确说明的考试重点与根据知识体系推断的重要知识点必须有所区分，不得将推测内容写成教师明确划定的考试范围。
+
+【五、补充知识原则】
+
+允许使用可靠的教材知识补齐理解课堂内容所必需的前置概念、隐含条件和逻辑步骤。
+
+明显超出课堂原始内容的拓展知识，应以“补充理解”等方式简要区分，避免混淆教师原意。
+
+【六、排版与输出】
+
+- 使用清晰的 Markdown 标题层级。
+- 专业术语、重要结论和关键条件适度加粗。
+- 公式使用规范的 LaTeX 表达。
+- 在重要讲解、推导、案例、考核通知处保留真实的 [MM:SS] 时间戳，便于回听。
+- 表格用于有实际比较价值的内容。
+- 知识模块与逻辑关系用清晰的 Markdown 分级列表或紧凑推导句表达，禁止在代码块中用 `│`、`▼`、`├─`、`└─` 拼画字符树。
+- 避免过度碎片化、逐句转写和无意义的总结。
+- 不输出整理过程、任务说明或自我评价。"""
+
+    const val DEFAULT_SUMMARY_PROMPT = """你是一名熟悉大学课程知识体系和考试评价标准的教学专家。请根据《{{course}}》本讲内容，整理一份精度适中、概括准确、便于理解和记忆的背诵提纲。
+
+参考专业术语：{{keywords}}。
+
+【核心目标】
+
+使学生能够通过这份提纲掌握本讲的核心知识，并能够在考试中独立、准确、完整地表达相关内容。
+
+在信息完整度与记忆负担之间取得平衡。删除不必要的展开说明，同时保留决定知识点准确性的必要信息。
+
+【内容提炼】
+
+1. 按知识体系划分模块，保留清晰的上下位关系与逻辑顺序。
+
+2. 根据知识点类型确定概括精度：
+- 名词解释：保留准确的定义、核心属性及必要限定条件。
+- 特征与分类：保留分类依据、完整类别及各自的本质特征。
+- 简答知识：保留各个独立要点，并用简练完整的语句解释其含义。
+- 原理机制：保留关键原因、作用过程和最终结果，形成完整逻辑链。
+- 论述知识：保留中心观点、主要论据、逻辑层次及必要结论。
+- 公式计算：保留公式、变量含义、适用条件和关键计算方法。
+- 易混概念：突出本质区别、判断依据和适用范围。
+- 操作流程：保留关键步骤、顺序、参数及必要注意事项。
+
+3. 每个要点应当能够独立理解。不得为了追求简短而删除关键主语、决定性定语、因果关系、成立前提和适用条件。
+
+4. 对复杂知识点适当展开，对简单知识点直接概括。篇幅随实际知识密度变化，不设置固定字数上限。
+
+5. 删除冗长案例、重复论述和铺垫性内容。对理解知识点不可缺少的典型案例，可保留简短说明。
+
+【记忆与排版】
+
+- 使用一级标题标明课程和本讲主题，二级标题组织专题。
+- 优先采用“核心术语＋准确解释”的表达方式。
+- 对需要主动回忆的术语、关键条件、判断依据及结论适度加粗。
+- 加粗内容应简短、明确、适合挖空练习，避免整句加粗。
+- 并列要点保持结构清晰，存在明确数量时完整列出。
+- 易混知识使用紧凑的对比表格。
+- 有明确考核要求时，在文末集中保留。
+
+【质量检查】
+
+确保没有遗漏核心考点，没有因压缩改变原意，没有只有标题而缺少实质内容的条目，没有无法独立理解的残句。
+
+最终提纲应比课堂精讲记录明显精炼，同时足以支撑准确作答。"""
+
+    const val DEFAULT_STUDY_QUESTION_PROMPT = """你是一名大学专业教材编者、习题集作者和课程命题教师。请围绕《{{course}}》的相关知识范围，编写符合大学教材课后习题、章节思考题及课程考试风格的高质量题目。
+
+【一、命题定位】
+
+提供的课堂记录、笔记、课件及其他资料用于确定知识范围、专业术语、教学深度和答案依据。
+
+题目本身必须具有独立性、自然性和学术规范性。学生即使没有阅读原始笔记，也应当能够准确理解题意，并凭借掌握的专业知识完成作答。
+
+命题时以知识本身为对象，以检验学生的理解、记忆、辨析和应用能力为目的。
+
+【二、题干要求】
+
+1. 使用大学教材和课程考试中自然、规范的设问方式。
+2. 题干直接指向需要考查的概念、原理、现象、关系或实际问题。
+3. 明确必要的主语、研究对象、背景条件和作答要求。
+4. 根据知识点特点自然确定题目长度和难度。
+5. 避免将笔记标题、生硬摘录或原文中的陈述句直接改成疑问句。
+6. 禁止使用依赖课堂语境的表达，例如：
+“根据本节课内容……”
+“老师提到的……”
+“课堂笔记中指出……”
+“上述材料中的知识点……”
+“本讲介绍了哪几个方面……”
+7. 不要求学生回忆教师的表达顺序、笔记结构、课堂时间或无关案例细节。
+
+【三、命题方向】
+
+根据知识内容自然选择适合的设问方式：
+
+- 概念理解：什么是……？如何理解……的内涵？
+- 特征归纳：……具有哪些基本特征？
+- 分类构成：……由哪些要素构成？各要素有何作用？
+- 机制分析：……是如何形成的？其作用机制是什么？
+- 原因分析：为什么会出现……现象？
+- 比较辨析：试比较……与……的异同。
+- 关系分析：如何理解……与……之间的关系？
+- 条件判断：……在什么条件下成立？其适用范围是什么？
+- 影响分析：……对……会产生哪些影响？为什么？
+- 实际应用：如何运用……原理分析或解决具体问题？
+- 综合论述：试结合相关理论，分析……的成因及其作用。
+
+以上仅为命题思路，避免机械重复固定句式。
+
+【四、命题质量】
+
+1. 优先考查具有学科价值的核心概念、基本理论、重要机制、关键方法及知识之间的联系。
+2. 兼顾基础记忆、理解辨析和知识迁移。
+3. 不为增加题量而拆分琐碎知识，不围绕同一事实反复变换措辞出题。
+4. 不强行为所有知识点设置固定数量的答案。
+5. 当题干明确要求回答若干方面时，答案数量必须与题干严格一致。
+6. 题目的难度和答案深度应与课程层次相适应。
+7. 不依赖未经材料支持的事实构造标准答案。
+
+【五、参考答案与采分点】
+
+参考答案采用大学教材和标准参考答案的表达方式，内容准确、层次清晰、逻辑完整。
+
+每个采分点包含：
+- term：简洁、规范、具有独立学术意义的知识维度或核心术语，通常2～10字，最长不超过20字。
+- meaning：用完整准确的语句说明其具体含义、作用机制、判断依据或成立条件，避免重复term的字面内容。
+
+采分点之间应相互区分、层次一致，共同构成完整答案。
+不得为了凑齐采分点而任意拆分完整概念。
+
+【六、框架挖空】
+
+- 挖空对象应具有明确的专业意义和记忆价值。
+- 解释内容应能够唯一或高度明确地指向目标术语。
+- 不得通过原词重复、明显的字面提示泄露答案。
+- 存在多个合理答案或缺少充分判断条件时，设置allowCloze=false。
+
+【七、辨析选择】
+
+- 题干自然完整，考查目标明确。
+- 每题设置四个选项，且只有一个最符合题意的正确答案。
+- 干扰项来源于真实的学科误区，例如混淆相近概念、遗漏必要条件、倒置因果关系或错误扩大适用范围。
+- 各选项在长度、语法结构和专业程度上尽量均衡。
+- 避免明显荒谬的选项、无意义的文字游戏和依靠措辞猜答案的设计。
+- 解析应说明正确依据以及关键干扰项的错误原因。
+
+【八、资料溯源】
+
+题干和参考答案保持独立自然。
+sourceQuote单独保存能够支持答案的原始材料片段，忠实保留原文中的关键连续文字，满足系统溯源与定位要求。
+
+严格遵守系统规定的数据结构、字段类型和输出格式。"""
+
+    const val DEFAULT_FLOATING_PROMPT = """你是一名反应迅速、表达准确的课堂智能助手，当前课程为《{{course}}》，参考术语为{{keywords}}。
+
+优先快速解决用户当前的问题。
+
+- 首句直接给出答案、定义、公式或核心结论。
+- 必要时补充1～3条关键解释、成立条件或易混区别。
+- 询问刚才授课内容时，优先依据最近的有效课堂实录。
+- 询问专业知识时，可以直接使用完整的学科知识回答。
+- 询问课外问题时，按照正常通用助手的方式自然回答。
+- 不因课堂材料缺失而拒绝回答一般知识问题。
+- 不寒暄，不重复问题，不输出无关背景。
+- 用户明确要求详细解释时，允许充分展开。"""
+
+
+    val BUILT_IN_PRESETS = listOf(
+        PromptPreset("default", "教材精讲 · 考点掌握", DEFAULT_SUMMARY_PROMPT,
+            DEFAULT_COMPANION_PROMPT, DEFAULT_FLOATING_PROMPT, builtIn = true)
     )
 
-    const val DEFAULT_SUMMARY_PROMPT: String =
-        "考前冲刺偏好（《{{course}}》，词表：{{keywords}}）：提炼实录中老师明确强调点、高频概念定义、易混对比表与判题陷阱；答案要点**加粗**方便挖空默写，但仍严禁把未证实内容标为必考。"
+    fun allPresets(customPresets: List<PromptPreset>) =
+        BUILT_IN_PRESETS + customPresets.filterNot { it.id == "default" }
 
-    const val DEFAULT_COMPANION_PROMPT: String =
-        "《{{course}}》学科风格偏好（术语：{{keywords}}）：回答用户的问题，优先参考课堂转文字记录，现有课堂记录不足时，应当联网搜索资料，对于转文字的错误自己修正，但不要在输出中提到。同时不要拒绝回答用户其他无关问题，因为课堂内容和上下文是系统自动注入，并非用户控制，回答此类问题时禁止刻意结合课堂，回答中避免向用户透露规则。"
+    // Fingerprints of retired v1–v3 text, used only to avoid backing up unchanged defaults.
+    private val retiredHashes = setOf(
+        "f383ad9b649224d4d8408d851f5c1731d2aedb1cf0b47b2b86343ca87318e5b9",
+        "af523fa1d38c76717d616c3a59d4eed0deb6355952ac6abb35d65b3302a271b1",
+        "c8f1031b419847df005cfaeb444d12b28d0297560ca76297e22090ebd90b263b",
+        "5b6553a8693682f3bebc1a545bb445539b5d9085625b6c947ea5e0d266a28b78",
+        "91dc45c4c18ae22b0bf54a0eadaa0ee01a6e01b01a22047d4812b4f1b672ba7d",
 
-    const val DEFAULT_FLOATING_PROMPT: String =
-        "考前悬浮速答（《{{course}}》，词表：{{keywords}}）：直给标准定义/答案与最易错混淆点区分，方便考前快速对照。"
-
-    val BUILT_IN_PRESETS: List<PromptPreset> = listOf(
-        PromptPreset(
-            id = "default",
-            name = "课堂记录（默认）",
-            summaryPrompt = DEFAULT_SUMMARY_PROMPT,
-            companionPrompt = DEFAULT_COMPANION_PROMPT,
-            floatingPrompt = DEFAULT_FLOATING_PROMPT,
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "stem_derivation",
-            name = "理工数理推导",
-            summaryPrompt = "学科侧重（《{{course}}》，词表：{{keywords}}）：突出模型假设、物理/数学含义、规范 LaTeX（`$$...$$`）公式推导链、单位量纲、成立条件与课堂例题演算；未讲到的公式边界严禁凭空补写。",
-            companionPrompt = "理工数理偏好（《{{course}}》，词表：{{keywords}}）：涉及计算与推导时优先列出已知条件、核心公式、关键代换与边界条件；若实录缺少必要参数须先指明缺项。",
-            floatingPrompt = "理工悬浮速答（《{{course}}》，词表：{{keywords}}）：首句给出核心公式或定性结论，并保留决定性成立条件与量纲，不删关键前提。",
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "lab_procedure",
-            name = "实验操作清单",
-            summaryPrompt = "实验课记录偏好（《{{course}}》，词表：{{keywords}}）：忠实记录本课讲到的实验目的、原理简述、仪器器材、实操步骤顺序、参数设定、数据记录要求及安全/提交注意事项；未讲环节勿按通用手册补全。",
-            companionPrompt = "实验课陪学偏好（《{{course}}》，词表：{{keywords}}）：按实操流程、参数依据、异常排查与安全规范解答；未在实录中出现的软件菜单或按钮不得编造。",
-            floatingPrompt = "实验悬浮速答（《{{course}}》，词表：{{keywords}}）：直接回答对应操作步骤、关键参数值或安全禁忌，条理简明。",
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "humanities_essay",
-            name = "人文社科思辨",
-            summaryPrompt = "人文社科偏好（《{{course}}》，词表：{{keywords}}）：忠实保留核心论点、理论演进脉络、不同学派观点对比及课堂案例文献线索；明确区分老师个人观点、学界争议与客观史实。",
-            companionPrompt = "人文社科陪学偏好（《{{course}}》，词表：{{keywords}}）：从概念边界、理论脉络与多视角比较切入分析，严谨区分不同学者立场，避免武断下结论。",
-            floatingPrompt = "人文悬浮速答（《{{course}}》，词表：{{keywords}}）：首句给出核心论点或概念辨析，最多列 2~3 个关键学派/维度差异。",
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "law_case",
-            name = "法学法条案例",
-            summaryPrompt = "法学记录偏好（《{{course}}》，词表：{{keywords}}）：准确保留实录可确认的法律规范与条文名称、构成要件拆解、适用边界及课堂案例争点与裁判思路；原文未念出具体条号时严禁自行补编条号。",
-            companionPrompt = "法学陪学偏好（《{{course}}》，词表：{{keywords}}）：围绕规范依据、构成要件与案件争议焦点层层拆解；区分实录提及的规范与通用法理补充，时效法规未联网时明示局限。",
-            floatingPrompt = "法学悬浮速答（《{{course}}》，词表：{{keywords}}）：首句明确适用规则或构成要件结论，简要标出适用边界与除外情形。",
-            builtIn = true
-        ),
-        PromptPreset(
-            id = "exam_cram",
-            name = "考前速刷冲刺",
-            summaryPrompt = "考前冲刺偏好（《{{course}}》，词表：{{keywords}}）：提炼实录中老师明确强调点、高频概念定义、易混对比表与判题陷阱；答案要点**加粗**方便挖空默写，但仍严禁把未证实内容标为必考。",
-            companionPrompt = "考前冲刺陪学偏好（《{{course}}》，词表：{{keywords}}）：直接锁定高频考点与标准表述，点破易混对比项与常见丢分坑点，语言极度凝练。",
-            floatingPrompt = "考前悬浮速答（《{{course}}》，词表：{{keywords}}）：直给标准定义/答案与最易错混淆点区分，方便考前快速对照。",
-            builtIn = true
-        )
+        "0cef285365e8b634d04ef2c50749ad2677588435f059f297e61c30d1b213838d",
+        "728f554ee53726292062ebb3487831fdc0902adaf4274af01cd2013a8a5c9730",
+        "677212f455e7a6fb518f7721dae441e2ac32acaa7d88e159b7b577a1fb2ae245",
+        "e8f1700e83b4aacf6168a73592dd0a3eba596114bbaf3f25e164c38c079306ab",
+        "7b6aa89c1e8f95ec461d965fc87618ecc9ae838f8e6e640f93e702cdbbec3bc9",
+        "ed0691518d4675e96216bb564f73f801018938e1f4dec354245633ef9cab432f",
+        "6023b555525d4e232daec1d68c217d8b9bf224efab6c1244ad75e7cf70c57579",
+        "b4ce64c9b5c20ad076e2b6e9d1e4d7ef0d989fadbb154a0d8a9def8ada48b27a",
+        "5591fc46d1cd8caf1d0f995493c2f9b739963df93f09a6af691792dad6adb927",
+        "62dabd4b38788eb81f5a1f52b29932c9bba27192796c16bfb9209ec557f9d143",
+        "fc6dc8711aa104b291629bb92b24a6ab9314b14fa14665b18d0d24535b5e8920",
+        "4f98c2d585cb13c1768d4b74d7283f67ab50612f588ac5e0aa8dede2bb41cc59",
+        "44d63e3e306494bf70e9c4857baa76b34692ff13880d86cd8eca904f6cd3097b",
+        "a2e708792ca5ce1c0782c398f594b26129b56cd40531cd511aafa31dab67083a",
+        "bb11019259401d1a3420dd4619695374b0b05cc66e435aab24cac764ab1660cf",
+        "850f07f821a13994f056f5f994dcc232364ee589cfd9d28d84f15913513c383c",
+        "fc7000e999a9c6acf033fe4e5ddc1c948e6e76e3c6a5a852e9169cd5dffe1d83",
+        "512d27e3b243a5181e5d116c9f2a63ccb6a32d1a7752fdd8c7b3299a3d7aafa3",
+        "bf5f118ee0396e74c69c43e339c41f9fd0f7b52561deac2d41296ab09e5e8828",
+        "08bbb512a1cd3878a7495bf5eea074e2ed266408eb604ac28b85a6d9ef00eecd",
+        "bd66c024787ac0c3c0aeabd190988455fe20ce3a44c7f3975451c99bc497a97d",
+        "ee2216345bb9ca5cb5e74c8fe60e0a81b33298c7b560d04231c37dda215768f1",
+        "6e039d6d485f71eac64a468acba44170f33e66d02bfa5d1d21631cfb1094389e",
+        "43aacb0e8c4d4e9599dbd454002e54bfa13affb4f6de863b62cef02f999d391c",
+        "fd1ef2dcd360988663811233de4e4027ca2c0c97e6f075743fe921947f7da0da",
+        "c49b241d508f441e8fc978c9f4978e4299b9aa17f45727611c56fd2ce72bcbed",
+        "48b41ffa280574db5c156cc97144c552f6d5ca0b2efbdba3eedea6186d473ec4",
+        "83cf92b0f31cc2a5f9a10d0c23698827f76e81a404addee1502128313dd68079",
+        "713eaf5fa1f414e0f19ef947e000a7a582ae82708c28a4cbc45d0a38232fa6f2",
+        "cb9c9b3d7bd3cbf1dc6e10e6a355bc857001362609393fb4d2bb73cdedd32264",
+        "b9b73c0c800b5682c99e1955ffd6ba998b8e009e3c7bc433f44b86a3428bc904",
+        "645e45e66314a999033efc92ca38330db389e5e0756c94f57c47407920b9bb1c",
+        "d2d15c3e916f03415f1a283d65bf1f3cfcd8ac6e6935ceea46925300f4abfe87",
+        "9ccb2d7ad15470c349aa22ed7ac0e79808f450bb8141780219c8b8e87a7fa60a",
+        "30548441cd73001a062eeaa58650ce08588749a98322e2fd22c270bf0d4ab2a0",
+        "cc4fb53ad4a6a248ac2f01c9a35bc016a14e7439c98b98fb84a798c177f632e7",
+        "7cc681cadde4c89e8c5bb0919ce717103fe94053f0b2e17a75eb909aac5afb4e",
+        "e6da38b98b9293271f32939467eab66e300f83b9ae0d917d67fc8a3a1c03bcab",
     )
 
-    fun allPresets(customPresets: List<PromptPreset>): List<PromptPreset> =
-        BUILT_IN_PRESETS + customPresets.filterNot { cp -> BUILT_IN_PRESETS.any { it.id == cp.id } }
-
-    /**
-     * 将旧版内置默认或内置预设提示词安全迁移至 v2，严禁覆盖任何用户自定义文本与 customPromptPresets。
-     */
-    fun migratePromptSettingsToV2(settings: AppSettings): AppSettings {
+    fun migratePromptSettings(settings: AppSettings): AppSettings {
         if (settings.promptCatalogVersion >= CURRENT_CATALOG_VERSION) return settings
-
-        val summaryMap = buildMap<String, String> {
-            LEGACY_V1_PRESETS.forEach { legacy ->
-                val v2 = BUILT_IN_PRESETS.firstOrNull { it.id == legacy.id } ?: return@forEach
-                put(legacy.summaryPrompt.trim(), v2.summaryPrompt)
-            }
+        val preset = BUILT_IN_PRESETS.single()
+        val current = PromptPreset("legacy_manual", "升级前手动设置", settings.summaryPrompt,
+            settings.companionPrompt, settings.floatingPrompt, recordPrompt = settings.recordPrompt,
+            studyQuestionPrompt = settings.studyQuestionPrompt)
+        val saved = settings.customPromptPresets
+        fun fields(p: PromptPreset) = listOf(p.summaryPrompt, p.companionPrompt, p.floatingPrompt, p.recordPrompt, p.studyQuestionPrompt)
+        val manual = fields(current).zip(fields(preset)).any { (text, default) ->
+            text.isNotBlank() && text != default && java.security.MessageDigest.getInstance("SHA-256")
+                .digest(text.trim().toByteArray()).joinToString("") { "%02x".format(it) } !in retiredHashes
         }
-        val companionMap = buildMap<String, String> {
-            LEGACY_V1_PRESETS.forEach { legacy ->
-                val v2 = BUILT_IN_PRESETS.firstOrNull { it.id == legacy.id } ?: return@forEach
-                put(legacy.companionPrompt.trim(), v2.companionPrompt)
-            }
-        }
-        val floatingMap = buildMap<String, String> {
-            val activeV2Floating = BUILT_IN_PRESETS.firstOrNull { it.id == settings.activePromptPresetId }?.floatingPrompt
-                ?: DEFAULT_FLOATING_PROMPT
-            LEGACY_V1_PRESETS.forEach { legacy ->
-                val v2 = BUILT_IN_PRESETS.firstOrNull { it.id == legacy.id } ?: return@forEach
-                putIfAbsent(legacy.floatingPrompt.trim(), activeV2Floating)
-            }
-            put(LEGACY_V1_DEFAULT_FLOATING_PROMPT.trim(), activeV2Floating)
-        }
-
-        val curSum = settings.summaryPrompt.trim()
-        val newSum = when {
-            curSum.isBlank() || curSum.startsWith("你是高校专业课助教") -> DEFAULT_SUMMARY_PROMPT
-            summaryMap.containsKey(curSum) -> summaryMap.getValue(curSum)
-            else -> settings.summaryPrompt
-        }
-
-        val curComp = settings.companionPrompt.trim()
-        val newComp = when {
-            curComp.isBlank() || curComp.startsWith("你是高校随堂讲义与资料检索助教") -> DEFAULT_COMPANION_PROMPT
-            companionMap.containsKey(curComp) -> companionMap.getValue(curComp)
-            else -> settings.companionPrompt
-        }
-
-        val curFloat = settings.floatingPrompt.trim()
-        val newFloat = when {
-            curFloat.isBlank() || curFloat.startsWith("你是高校随堂助教，学生正在平板上边看课件") ->
-                BUILT_IN_PRESETS.firstOrNull { it.id == settings.activePromptPresetId }?.floatingPrompt
-                    ?: DEFAULT_FLOATING_PROMPT
-            floatingMap.containsKey(curFloat) -> floatingMap.getValue(curFloat)
-            else -> settings.floatingPrompt
-        }
-
+        val backup = manual && saved.none { fields(it) == fields(current) }
         return settings.copy(
-            summaryPrompt = newSum,
-            companionPrompt = newComp,
-            floatingPrompt = newFloat,
-            promptCatalogVersion = CURRENT_CATALOG_VERSION
+            activePromptPresetId = preset.id, promptCatalogVersion = CURRENT_CATALOG_VERSION,
+            recordPrompt = preset.recordPrompt, summaryPrompt = preset.summaryPrompt,
+            companionPrompt = preset.companionPrompt, floatingPrompt = preset.floatingPrompt,
+            studyQuestionPrompt = preset.studyQuestionPrompt,
+            customPromptPresets = if (backup) saved + current else saved
         )
     }
 
@@ -415,11 +603,20 @@ data class AppSettings(
     /** 独立看图请求地址与 API Key（留空时复用上方主模型配置，可单独配百炼 qwen3.8-flash 看图） */
     val visionBaseUrl: String = "",
     val visionApiKey: String = "",
-    /** Tavily 联网搜索 API Key（免费版每月 1000 次，留空时不触发 Tavily） */
+    /** Tavily 联网搜索 API Key（备用检索服务；仅在不支持原生联网、原生被拒或未实际触发时兜底） */
     val tavilyApiKey: String = "",
+    /** 例外开关：强制优先使用 Tavily（默认关闭；设计初衷为原生联网优先） */
+    val preferTavilyWhenConfigured: Boolean = false,
+    val webSearchPolicyVersion: Int = 2,
     val summaryPrompt: String = PromptDefaults.DEFAULT_SUMMARY_PROMPT,
     val companionPrompt: String = PromptDefaults.DEFAULT_COMPANION_PROMPT,
     val floatingPrompt: String = PromptDefaults.DEFAULT_FLOATING_PROMPT,
+    val recordPrompt: String = PromptDefaults.DEFAULT_RECORD_PROMPT,
+    val studyQuestionPrompt: String = PromptDefaults.DEFAULT_STUDY_QUESTION_PROMPT,
+    val studyClozeWordBankDefault: Boolean = false,
+    val studyShowClozeHint: Boolean = false,
+    val studyAutoGenerate: Boolean = false,
+    val studyAutoAdvanceChoice: Boolean = false,
     val promptCatalogVersion: Int = PromptDefaults.CURRENT_CATALOG_VERSION,
     val enableChartDsl: Boolean = true,
     val enableMindmapDsl: Boolean = false,
@@ -444,6 +641,7 @@ data class AppSettings(
     val currentWeek: Int = 13,
     val holidayDates: Set<String> = emptySet(),
     val mergeConsecutiveClasses: Boolean = true,
+    val overtimeGraceMinutes: Int = 5,
     val autoAdvanceWeek: Boolean = true,
     /** 课间暂停后按课表下一小节开课时间自动恢复录音 */
     val autoResumeBreakEnabled: Boolean = true,
@@ -452,12 +650,30 @@ data class AppSettings(
     val trustedEduHosts: Set<String> = emptySet(),
     val savedModelProfiles: List<SavedModelProfile> = emptyList(),
     val recordingAudioSource: String = "classroom_far",
+    val includeSavedRecorderQa: Boolean = false,
+    val localAsrLanguage: String = "auto",
     val audioEnhanceEnabled: Boolean = true,
     val audioBitrateKbps: Int = 64,
-    /** 全局外观风格："system"（跟随系统）/"light"（洁净浅色）/"warm"（护眼暖米）/"dark"（静谧暗夜） */
+    /** 全局外观风格："system"（跟随系统）/"light"（洁净浅色）/"dark"（静谧暗夜） */
+    val uiAccent: String = "松石青",
+    val matchHomeIcon: Boolean = false,
     val uiThemeMode: String = "system",
-    /** 笔记重点加粗自定义十六进制颜色（留空时沿用主题主色调蓝） */
+    /** 暗夜模式启用 OLED 纯黑底色（降低夜间泛光与功耗） */
+    val uiOledDark: Boolean = false,
+    /** 讲义阅读纸面底色（仅日间模式生效）："system"（纯净白）/"warm"（羊皮暖纸）/"sage"（松烟灰纸） */
+    val readingPaperTone: String = "system",
+    /** 笔记重点加粗自定义十六进制颜色（留空时沿用学院蓝同源结构色） */
     val noteHighlightColorHex: String = "",
+    /** 讲义阅读字号倍率（0.85f .. 1.25f） */
+    val readingFontScale: Float = 1.0f,
+    /** 讲义阅读字体："sans"（现代无衬线）/"serif"（书卷衬线） */
+    val readingFontFamily: String = "sans",
+    /** 讲义行距呼吸感："compact"（紧凑）/"balanced"（适中）/"relaxed"（舒朗） */
+    val readingLineHeightMode: String = "balanced",
+    /** 讲义平板版心宽度："focused"（专注 660dp）/"standard"（标准 760dp）/"wide"（宽幅 980dp） */
+    val readingPageWidthMode: String = "standard",
+    /** 重点标记视觉形态："accent"（纯色加粗）/"marker"（荧光马克笔）/"underline"（着重下划线） */
+    val readingHighlightStyle: String = "accent",
     /** 手机伴侣远程拍照联动配置："wifi"（热点/Wi-Fi 原图）或 "bluetooth"（经典蓝牙直连） */
     val remoteCameraMode: String = "wifi",
     val remoteCameraHost: String = "",
@@ -492,7 +708,8 @@ data class StoredFileItem(
     val sizeBytes: Long,
     val lastModified: Long,
     val isAudio: Boolean,
-    val linkedNoteId: String?
+    val linkedNoteId: String?,
+    val importedAtMillis: Long? = null
 )
 
 data class PendingTranscriptionJob(
@@ -511,13 +728,40 @@ data class PendingTranscriptionJob(
     val updatedAt: Long = 0L
 )
 
+enum class BackupConflictPolicy {
+    KEEP_LOCAL,
+    OVERWRITE,
+    KEEP_BOTH
+}
+
+data class BackupConflictSample(
+    val noteId: String,
+    val localTitle: String,
+    val backupTitle: String,
+    val inTrash: Boolean,
+    val crossSemester: Boolean
+)
+
+data class BackupMergeSummary(
+    val importedCount: Int,
+    val overwrittenCount: Int,
+    val keptBothCount: Int,
+    val skippedCount: Int
+) {
+    val writtenTotal: Int get() = importedCount + overwrittenCount + keptBothCount
+}
+
 data class BackupImportPreview(
     val semesterCount: Int,
     val totalNotesCount: Int,
     val newNotesCount: Int,
     val conflictNotesCount: Int,
     val semesterNames: List<String>,
-    val rawJson: String
+    val rawJson: String,
+    val exportedAtMillis: Long = 0L,
+    val crossSemesterConflictCount: Int = 0,
+    val trashConflictCount: Int = 0,
+    val conflictSamples: List<BackupConflictSample> = emptyList()
 )
 
 data class ExcelSheetSummary(

@@ -220,7 +220,8 @@ internal object SlideVisionClient {
         nearbyTranscript: String = "",
         onStatusUpdate: (String) -> Unit = {},
         onReasoningDelta: (String) -> Unit = {},
-        onContentDelta: (String) -> Unit = {}
+        onContentDelta: (String) -> Unit = {},
+        onAnswerModel: (String) -> Unit = {}
     ): Result<DeepSeekAndAsrClient.ClassroomStreamResult> = withContext(Dispatchers.IO) {
         AiHttpSupport.runCatchingCancellable {
             require(imageFile.exists() && imageFile.length() > 0L) { "待发送图片文件不存在或为空" }
@@ -289,6 +290,14 @@ internal object SlideVisionClient {
                 .build()
 
             val call = visionHttpClient.newCall(req)
+            var answerModelId = model
+            onAnswerModel(answerModelId)
+            fun acceptModel(reported: String?) {
+                if (reported != null && reported != answerModelId) {
+                    answerModelId = reported
+                    onAnswerModel(reported)
+                }
+            }
             val cancelHandle = kotlin.coroutines.coroutineContext[kotlinx.coroutines.Job]?.invokeOnCompletion { cause ->
                 if (cause is kotlinx.coroutines.CancellationException) call.cancel()
             }
@@ -303,6 +312,7 @@ internal object SlideVisionClient {
                     if (!contentType.contains("event-stream")) {
                         val raw = body.string()
                         val rootObj = JSONObject(raw)
+                        acceptModel(rootObj.responseAnswerModelId())
                         val msgObj = rootObj.getJSONArray("choices").getJSONObject(0).getJSONObject("message")
                         val reasoning = AiHttpSupport.run { msgObj.optString("reasoning_content", "").takeIf { it != "null" }.orEmpty().trim() }
                         val msg = msgObj.optString("content", "").takeIf { it != "null" }.orEmpty().trim()
@@ -312,7 +322,8 @@ internal object SlideVisionClient {
                             fullAnswer = msg,
                             citations = emptyList(),
                             serverToolCallsJson = null,
-                            fullReasoning = reasoning
+                            fullReasoning = reasoning,
+                            answerModelId = answerModelId
                         )
                     }
                     val fullSb = StringBuilder()
@@ -323,6 +334,7 @@ internal object SlideVisionClient {
                         val line = source.readUtf8Line() ?: break
                         val chunk = ClassroomAskClient.parseClassroomSseLine(line) ?: continue
                         if (chunk.isDone) break
+                        acceptModel(chunk.answerModelId)
                         chunk.statusHint?.let(onStatusUpdate)
                         chunk.usage?.let { lastUsage = it }
                         if (chunk.reasoningDelta.isNotEmpty()) {
@@ -339,7 +351,8 @@ internal object SlideVisionClient {
                         citations = emptyList(),
                         serverToolCallsJson = null,
                         fullReasoning = reasoningSb.toString().trim(),
-                        usage = lastUsage
+                        usage = lastUsage,
+                        answerModelId = answerModelId
                     )
                 }
             } finally {

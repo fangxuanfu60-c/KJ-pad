@@ -28,6 +28,10 @@ import com.kejipad.app.data.AppRepository
 import com.kejipad.app.model.AiStudySession
 import com.kejipad.app.model.AppSettings
 import com.kejipad.app.model.ClassNote
+import com.kejipad.app.model.LECTURE_ID_PREFIX
+import com.kejipad.app.model.RecordingKnowledge
+import com.kejipad.app.model.isKnowledgeNote
+import com.kejipad.app.model.knowledgeSummary
 import com.kejipad.app.model.LiveFeedType
 import com.kejipad.app.model.PendingTranscriptionJob
 import com.kejipad.app.model.RecordedSpan
@@ -38,6 +42,7 @@ import com.kejipad.app.work.TranscribeAndSummarizeWorker
 import kotlinx.coroutines.CoroutineScope
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.Job
+import kotlinx.coroutines.flow.*
 import kotlinx.coroutines.SupervisorJob
 import kotlinx.coroutines.cancel
 import kotlinx.coroutines.channels.Channel
@@ -65,7 +70,7 @@ class ClassRecordingService : Service() {
     private var fallbackMediaRecorder: MediaRecorder? = null
     private var wakeLock: PowerManager.WakeLock? = null
     private var tickerJob: Job? = null
-    private var pendingQuestionJob: Job? = null
+
     private var liveChunkConsumerJob: Job? = null
     private var liveChunkChannel: Channel<LiveChunkTask>? = null
     private var realtimeStream: DashScopeRealtimeAsrStream? = null
@@ -78,6 +83,14 @@ class ClassRecordingService : Service() {
     private var recordingWeek: Int = 13
     @Volatile
     private var isStopping = false
+
+    override fun onCreate() {
+        super.onCreate()
+        scope.launch(Dispatchers.IO) {
+            RecordingSessionManager.state.map { Triple(it.isRecording, it.isPaused, it.courseName) }
+                .distinctUntilChanged().collect { com.kejipad.app.widget.RecorderWidget.refresh(this@ClassRecordingService) }
+        }
+    }
 
     override fun onBind(intent: Intent?): IBinder? = null
 
@@ -94,6 +107,13 @@ class ClassRecordingService : Service() {
                 startForegroundAndRecord(courseId, courseName, teacher, room, endTime, scheduleDesc)
             }
             ACTION_PAUSE_RESUME -> togglePauseResume()
+            ACTION_SET_WIDGET_PAUSED -> {
+                val current = RecordingSessionManager.state.value
+                if (!isStopping && com.kejipad.app.widget.allowRecordingWidgetAction(
+                    current.isRecording, current.sessionNoteId, intent.getStringExtra(EXTRA_WIDGET_SESSION),
+                    current.isPaused, intent.getBooleanExtra(EXTRA_WIDGET_PAUSE, false)
+                )) togglePauseResume()
+            }
             ACTION_AUTO_RESUME_FROM_BREAK -> performAutoResumeFromBreak()
             ACTION_CANCEL_AUTO_RESUME -> cancelAutoResumeForPause()
             ACTION_BOOKMARK -> RecordingSessionManager.addBookmark()
@@ -118,6 +138,11 @@ class ClassRecordingService : Service() {
             }
             ACTION_MANUAL_CUT_QUESTION -> handleManualCutQuestion()
             ACTION_STOP_AND_PROCESS -> scope.launch { stopRecordingAndProcess() }
+            else -> {
+                if (!RecordingSessionManager.state.value.isRecording) {
+                    stopSelf()
+                }
+            }
         }
         return START_NOT_STICKY
     }
@@ -170,8 +195,7 @@ class ClassRecordingService : Service() {
     ) {
         if (RecordingSessionManager.state.value.isRecording || isStopping) return
 
-        // 新录音开始前先回收上次被杀遗留的实时分片
-        recoverOrphanedLiveChunks()
+
 
         val hasMicPermission = ContextCompat.checkSelfPermission(
             this,
@@ -185,21 +209,30 @@ class ClassRecordingService : Service() {
 
         createNotificationChannel()
         val notification = buildNotification(courseName, "00:00 · 准备中")
-        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
-            startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
-        } else {
-            startForeground(NOTIFICATION_ID, notification)
+        try {
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                startForeground(NOTIFICATION_ID, notification, ServiceInfo.FOREGROUND_SERVICE_TYPE_MICROPHONE)
+            } else {
+                startForeground(NOTIFICATION_ID, notification)
+            }
+        } catch (e: RuntimeException) {
+            if (e !is SecurityException && e !is IllegalStateException) throw e
+            recordingDenied(this)
+            stopSelf()
+            return
         }
+        recoverOrphanedLiveChunks()
 
         val sem = AppRepository.activeSemester.value
+        val effectiveWeek = AppRepository.resolveEffectiveWeek(sem)
         recordingSemesterId = sem.id
         recordingSemesterName = sem.name
-        recordingWeek = sem.currentWeek
+        recordingWeek = effectiveWeek
         val file = CourseStorageManager.createRecordingFile(
             context = this,
             semesterName = sem.name,
             courseName = courseName,
-            week = sem.currentWeek
+            week = effectiveWeek
         )
         currentFile = file
 
@@ -234,27 +267,41 @@ class ClassRecordingService : Service() {
             startRealtimeStream()
         }
 
-        acquireWakeLock(3 * 60 * 60 * 1000L)
+        acquireWakeLock(6 * 60 * 60 * 1000L)
 
-        val effectiveEndTime = if (course != null) {
+        val oneTimeLecture = courseId.startsWith(LECTURE_ID_PREFIX)
+        val effectiveEndTime = if (oneTimeLecture) "" else if (course != null) {
             ClassAlarmScheduler.resolveMergedEndTime(
                 course = course,
                 allCourses = AppRepository.courses.value,
-                currentWeek = sem.currentWeek,
+                currentWeek = effectiveWeek,
                 mergeEnabled = settings.mergeConsecutiveClasses
             )
         } else {
             endTime
         }
-        val stopAtMillis = if (effectiveEndTime.isNotBlank()) {
+        val baseStopAtMillis = if (effectiveEndTime.isNotBlank()) {
             ClassAlarmScheduler.computeCourseEndMillis(effectiveEndTime)
         } else {
-            System.currentTimeMillis() + 50 * 60_000L
+            0L
         }
-        val plannedSec = ((stopAtMillis - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(60)
-        if (endTime.isNotBlank()) {
-            ClassAlarmScheduler.scheduleAutoStop(this, stopAtMillis)
+        val stopAtMillis = if (effectiveEndTime.isNotBlank()) {
+            val todayDayIdx = course?.dayOfWeek ?: ((java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK) + 5) % 7)
+            ClassAlarmScheduler.computeAutoStopWithOvertimeGraceMillis(
+                baseStopAtMillis = baseStopAtMillis,
+                graceMinutes = settings.overtimeGraceMinutes,
+                currentDayOfWeek = todayDayIdx,
+                allCourses = AppRepository.courses.value,
+                currentWeek = effectiveWeek,
+                excludeCourseId = course?.id.orEmpty()
+            )
+        } else {
+            baseStopAtMillis
         }
+        val plannedSec = if (stopAtMillis > 0L)
+            ((stopAtMillis - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(60) else 0
+        if (stopAtMillis > 0L) ClassAlarmScheduler.scheduleAutoStop(this, stopAtMillis)
+        else ClassAlarmScheduler.cancelAutoStop(this)
 
         val useWs = shouldUseRealtimeWsStream(settings)
         val liveHint = when {
@@ -267,12 +314,12 @@ class ClassRecordingService : Service() {
         }
 
         val nowMs = System.currentTimeMillis()
-        val resumeAnchors = RecordedSpanMapper.computeSessionResumeAnchors(
+        val resumeAnchors = if (oneTimeLecture || stopAtMillis == 0L) emptyList() else RecordedSpanMapper.computeSessionResumeAnchors(
             courseId = courseId,
             courseName = courseName,
             allCourses = AppRepository.courses.value,
             slots = AppRepository.slots.value,
-            currentWeek = sem.currentWeek,
+            currentWeek = effectiveWeek,
             mergeEnabled = settings.mergeConsecutiveClasses,
             plannedStopAtMillis = stopAtMillis,
             sessionStartWallMs = nowMs
@@ -292,6 +339,9 @@ class ClassRecordingService : Service() {
             resumeAnchors = resumeAnchors
         )
 
+        if (oneTimeLecture) RecordingRecovery.clear(this)
+        else RecordingRecovery.begin(this,courseId,courseName,teacher,room,endTime,scheduleDesc,
+            if (stopAtMillis == 0L) Long.MAX_VALUE else stopAtMillis)
         startLoops(courseName)
     }
 
@@ -309,6 +359,9 @@ class ClassRecordingService : Service() {
             bitRateBps = initialSettings.audioBitrateKbps.coerceIn(32, 128) * 1000,
             onPcmFrame = { pcmBytes, length ->
                 realtimeStream?.offerPcmFrame(pcmBytes, length)
+            },
+            onAudioLevelPeak = { peak ->
+                RecordingSessionManager.reportPcmPeak(peak)
             },
             onChunkReady = { wavFile, chunkStartSec ->
                 handleLiveChunk(wavFile, chunkStartSec, courseName, keywords)
@@ -340,73 +393,16 @@ class ClassRecordingService : Service() {
 
     private fun startRealtimeStream() {
         if (realtimeStream != null) return
-        val sentenceSplitter = Regex("(?<=[。！？?!])\\s*")
+
         val stream = DashScopeRealtimeAsrStream(
             settingsProvider = { AppRepository.settings.value },
             elapsedSecProvider = { RecordingSessionManager.state.value.elapsedSec },
             onPartialSentence = { timeSec, text ->
-                if (text.trim().length >= 6) {
-                    // 老师在 3.5 秒内紧接着继续开口讲解，说明上一句疑问是讲课设问，直接静默核销
-                    pendingQuestionJob?.cancel()
-                    pendingQuestionJob = null
-                }
+
                 RecordingSessionManager.updateLivePartial(timeSec, text)
             },
             onFinalSentence = { timeSec, text ->
-                pendingQuestionJob?.cancel()
-                pendingQuestionJob = null
-
-                val sentences = text.trim()
-                    .split(sentenceSplitter)
-                    .map { it.trim() }
-                    .filter { it.isNotBlank() }
-                val immediateAnchors = mutableListOf<ExtractedKeyAnchor>()
-                var pendingMaybeQuestion: String? = null
-
-                val hasDirectInUtterance = sentences.any {
-                    LiveLectureAnalyzer.classifyQuestionConfidence(it) == QuestionConfidence.DIRECT_INTERACTION
-                }
-                if (hasDirectInUtterance && sentences.size > 1) {
-                    val substantiveParts = sentences.filterNot { LiveLectureAnalyzer.isGenericInteractionLeadOnly(it) }
-                    val combinedQuestion = substantiveParts.ifEmpty { sentences }.joinToString("")
-                    immediateAnchors.add(ExtractedKeyAnchor(timeSec, combinedQuestion, LiveFeedType.QUESTION))
-                    sentences.forEach { s ->
-                        if (LiveLectureAnalyzer.classifySegment(s) == LiveFeedType.HIGHLIGHT) {
-                            immediateAnchors.add(ExtractedKeyAnchor(timeSec, s, LiveFeedType.HIGHLIGHT))
-                        }
-                    }
-                } else {
-                    for (s in sentences) {
-                        when (LiveLectureAnalyzer.classifyQuestionConfidence(s)) {
-                            QuestionConfidence.DIRECT_INTERACTION -> {
-                                immediateAnchors.add(ExtractedKeyAnchor(timeSec, s, LiveFeedType.QUESTION))
-                            }
-                            QuestionConfidence.MAYBE_QUESTION -> {
-                                pendingMaybeQuestion = s
-                            }
-                            QuestionConfidence.NONE -> {
-                                if (LiveLectureAnalyzer.classifySegment(s) == LiveFeedType.HIGHLIGHT) {
-                                    immediateAnchors.add(ExtractedKeyAnchor(timeSec, s, LiveFeedType.HIGHLIGHT))
-                                }
-                            }
-                        }
-                    }
-                }
-
-                RecordingSessionManager.pushLiveChunkResult(
-                    chunkStartSec = timeSec,
-                    paragraphText = text,
-                    keyAnchors = immediateAnchors
-                )
-                pendingMaybeQuestion?.let { candidateQ ->
-                    pendingQuestionJob = scope.launch {
-                        delay(3500L)
-                        val st = RecordingSessionManager.state.value
-                        if (isActive && st.isRecording && !st.isPaused) {
-                            RecordingSessionManager.promoteDelayedQuestion(timeSec, candidateQ)
-                        }
-                    }
-                }
+                RecordingSessionManager.pushLiveChunkResult(timeSec, text, emptyList())
                 RecordingSessionManager.setLiveStatusHint("极速流式听讲中（最近更新于 ${formatDuration(timeSec)}）")
             },
             onStatusHint = { hint ->
@@ -418,8 +414,7 @@ class ClassRecordingService : Service() {
     }
 
     private fun stopRealtimeStream() {
-        pendingQuestionJob?.cancel()
-        pendingQuestionJob = null
+
         val s = realtimeStream
         realtimeStream = null
         s?.stop()
@@ -429,7 +424,7 @@ class ClassRecordingService : Service() {
         abortLiveChunkConsumer()
         // 新一轮录音前复位排空闸门，避免上一轮 SEALED 状态把本次分片全部丢弃
         RecordingSessionManager.resetDrainGate()
-        val ch = Channel<LiveChunkTask>(Channel.UNLIMITED)
+        val ch = boundedLiveChunks<LiveChunkTask> { dropped -> runCatching { dropped.wavFile.delete() } }
         liveChunkChannel = ch
         liveChunkConsumerJob = scope.launch(Dispatchers.IO) {
             for (task in ch) {
@@ -520,7 +515,7 @@ class ClassRecordingService : Service() {
             val res = DeepSeekAndAsrClient.transcribeAudio(task.wavFile, curSettings, "${task.courseName}, ${task.keywords}")
             res.onSuccess { segs ->
                 val mergedParagraph = segs.joinToString("") { it.text.trim() }.trim()
-                val keyAnchors = LiveLectureAnalyzer.extractKeyAnchors(segs, task.chunkStartSec)
+                val keyAnchors = emptyList<ExtractedKeyAnchor>()
                 if (mergedParagraph.isNotBlank() || keyAnchors.isNotEmpty()) {
                     RecordingSessionManager.pushLiveChunkResult(
                         chunkStartSec = task.chunkStartSec,
@@ -572,6 +567,7 @@ class ClassRecordingService : Service() {
         val cur = RecordingSessionManager.state.value
         if (!cur.isRecording) return
         val nextPaused = !cur.isPaused
+        RecordingRecovery.touch(this,nextPaused)
         val nowMs = System.currentTimeMillis()
         val settings = AppRepository.settings.value
         if (nextPaused) {
@@ -605,6 +601,7 @@ class ClassRecordingService : Service() {
         pcmRecorder?.setPaused(false)
         fallbackMediaRecorder?.let { mr -> runCatching { mr.resume() } }
         RecordingSessionManager.setPaused(false, nowMs, settings.autoResumeBreakEnabled)
+        RecordingRecovery.touch(this,false)
         val hhmm = RecordedSpanMapper.formatWallClockHHmm(nowMs)
         RecordingSessionManager.addBookmark("⏰ $hhmm 课间结束自动续录")
         if (settings.autoResumeVibrate) {
@@ -692,11 +689,16 @@ class ClassRecordingService : Service() {
                 if (!st.isPaused) {
                     RecordingSessionManager.tickSecond(nowMs)
                     val sec = st.elapsedSec + 1
+                    if (sec % 15 == 0) RecordingRecovery.touch(this@ClassRecordingService,false)
                     nm.notify(
                         NOTIFICATION_ID,
                         buildNotification(
                             courseName = courseName,
-                            contentText = "${formatDuration(sec)} · 正在录音",
+                            contentText = "${formatDuration(sec)} · " + when {
+                                st.plannedStopAtMillis > 0L -> "正在录音"
+                                sec >= 3600 -> "已录超过 1 小时 · 不需要时请手动结束"
+                                else -> "手动结束"
+                            },
                             isPaused = false,
                             autoResumeArmed = false
                         )
@@ -729,6 +731,7 @@ class ClassRecordingService : Service() {
                 stopSelf()
                 return
             }
+            RecordingRecovery.clear(this)
             isStopping = true
             currentFile = null
             lockedSemId = recordingSemesterId
@@ -739,7 +742,7 @@ class ClassRecordingService : Service() {
         }
 
         tickerJob?.cancel()
-        pendingQuestionJob?.cancel()
+
         RecordingSessionManager.dismissManualCutDialog()
         stopRealtimeStream()
         FloatingCaptionService.stop(this)
@@ -748,12 +751,14 @@ class ClassRecordingService : Service() {
 
         // P0：先停录制器（此后不再产生新分片），再完整排空 liveChunkChannel，
         // 保证最后一段实时语音不被 closeLiveChunkConsumer() 当作残留直接删除。
-        pcmRecorder?.stop()
-        pcmRecorder = null
-
-        runCatching { fallbackMediaRecorder?.stop() }
-        runCatching { fallbackMediaRecorder?.release() }
-        fallbackMediaRecorder = null
+        val stopWallMs = System.currentTimeMillis()
+        val pcm = pcmRecorder.also { pcmRecorder = null }
+        val fallback = fallbackMediaRecorder.also { fallbackMediaRecorder = null }
+        withContext(Dispatchers.IO) {
+            pcm?.stop()
+            runCatching { fallback?.stop() }
+            runCatching { fallback?.release() }
+        }
 
         // 排空在 IO 线程进行，避免 ASR 网络回调阻塞主线程；带超时兜底，绝不阻塞停录。
         val drainedCompletely = try {
@@ -772,7 +777,6 @@ class ClassRecordingService : Service() {
             RecordingSessionManager.setLiveStatusHint("实时尾段排队超时，已安全丢弃剩余分片（完整录音不受影响）")
         }
 
-        val stopWallMs = System.currentTimeMillis()
         val finalSpans = RecordingSessionManager.finalizeSpansSnapshot(stopWallMs)
         val snapshot = RecordingSessionManager.state.value
         RecordingSessionManager.markRecordingStopped()
@@ -840,7 +844,7 @@ class ClassRecordingService : Service() {
         val activeSem = AppRepository.activeSemester.value
         val semKey = targetSemesterId.ifBlank { targetSemesterName.ifBlank { activeSem.id } }
         val semName = targetSemesterName.ifBlank { activeSem.name }
-        val semWeek = if (targetWeek > 0) targetWeek else activeSem.currentWeek
+        val semWeek = if (targetWeek > 0) targetWeek else AppRepository.resolveEffectiveWeek(activeSem)
         CourseStorageManager.syncToPublicDocuments(
             context = this,
             sourceFile = audioFile,
@@ -891,10 +895,29 @@ class ClassRecordingService : Service() {
         // P0：上次录音被系统杀进程时遗留的实时分片恢复结果，本次停录落盘时补写进笔记
         val orphanRecoveryMarkdown = RecordingSessionManager.consumeOrphanRecoveryMarkdown()
 
+        val matchedCourse = if (courseId.startsWith(LECTURE_ID_PREFIX)) null else
+            AppRepository.courses.value.firstOrNull { it.id == courseId }
+                ?: AppRepository.courses.value.firstOrNull { it.name.trim() == courseName.trim() }
+        val effectiveSpans = recordedSpans.ifEmpty { prevNote?.recordedSpans.orEmpty() }
+        val consecutiveAnchors = if (matchedCourse != null) {
+            ClassAlarmScheduler.computeConsecutiveBoundaryAnchors(
+                course = matchedCourse,
+                allCourses = AppRepository.courses.value,
+                currentWeek = semWeek,
+                mergeEnabled = AppRepository.settings.value.mergeConsecutiveClasses,
+                recordedSpans = effectiveSpans
+            )
+        } else emptyList()
+        val mergedAnchors = (bookmarks + consecutiveAnchors)
+            .distinctBy { it.timeSec to it.label }
+            .sortedBy { it.timeSec }
+
         val placeholderNote = ClassNote(
+            scheduleCourseId = courseId,
+            lessonDate = com.kejipad.app.model.lessonDay(sessionStartWall),
             id = noteId,
             courseName = courseName,
-            title = "第 $semWeek 周 · $courseName 课堂笔记",
+            title = prevNote?.title ?: "第 $semWeek 周 · $courseName 课堂笔记",
             createdAtText = prevNote?.createdAtText?.ifBlank { createdAt } ?: createdAt,
             room = room,
             audioPath = audioFile.absolutePath,
@@ -902,17 +925,25 @@ class ClassRecordingService : Service() {
             sizeMb = sizeMb,
             status = "后台队列转写中…",
             metricsText = "录音已保存（$sizeMb）· 已交给 WorkManager 持久化队列处理",
-            summaryMarkdown = "### 录音已安全保存，正在后台转写与整理…\n\n完整课堂录音（$sizeMb）已同步保存到文件库，并交由系统后台持久化队列处理（即使息屏或切出应用也不会中断）。" + orphanRecoveryMarkdown,
-            anchors = bookmarks,
-            transcript = liveSegments,
+            summaryMarkdown = listOfNotNull(prevNote?.knowledgeSummary(), orphanRecoveryMarkdown)
+                .filter { it.isNotBlank() }.joinToString("\n\n"),
+            lectureRecordMarkdown = prevNote?.lectureRecordMarkdown.orEmpty(),
+            classAffairsMarkdown = prevNote?.classAffairsMarkdown.orEmpty(),
+            anchors = (prevNote?.anchors.orEmpty() + mergedAnchors).distinct().sortedBy { it.timeSec },
+            transcript = liveSegments.ifEmpty { prevNote?.transcript.orEmpty() },
             aiQaRecords = prevNote?.aiQaRecords.orEmpty(),
             aiStudySessions = mergedSessions,
             attachments = (prevNote?.attachments.orEmpty() + RecordingSessionManager.state.value.attachments).distinctBy { it.id },
-            recordedSpans = recordedSpans.ifEmpty { prevNote?.recordedSpans.orEmpty() }
+            recordedSpans = effectiveSpans,
+            // Explicit in-class archives and existing edits must stay visible independently of ASR.
+            recordingKnowledge = prevNote?.recordingKnowledge
+                ?: if (prevNote?.isKnowledgeNote() == true) RecordingKnowledge.MANUAL else RecordingKnowledge.PENDING,
+            savedAtMillis = prevNote?.savedAtMillis ?: 0L
         )
-        AppRepository.addOrUpdateNoteInSemester(this, semKey, placeholderNote)
-        AppRepository.upsertPendingJob(
+        val persisted = AppRepository.persistRecordedTranscription(
             this,
+            semKey,
+            placeholderNote,
             PendingTranscriptionJob(
                 noteId = noteId,
                 semesterId = activeSem.id.takeIf { targetSemesterId.isBlank() } ?: targetSemesterId,
@@ -927,6 +958,7 @@ class ClassRecordingService : Service() {
                 updatedAt = System.currentTimeMillis()
             )
         )
+        if (!persisted) return
         RecordingSessionManager.updatePipeline("已入后台持久化队列，即使切出或锁屏也能稳妥完成总结", 0.35f)
         TranscribeAndSummarizeWorker.enqueue(this, noteId)
     }
@@ -1023,13 +1055,20 @@ class ClassRecordingService : Service() {
         else -> "$sec 秒"
     }
 
+    override fun onTaskRemoved(rootIntent: Intent?) {
+        if (RecordingSessionManager.state.value.isRecording && !isStopping) {
+            runCatching { RecordingRecovery.touch(this, false) }
+        }
+        super.onTaskRemoved(rootIntent)
+    }
+
     override fun onDestroy() {
         isStopping = true
         currentFile = null
         recordingSemesterId = ""
         recordingSemesterName = ""
         tickerJob?.cancel()
-        pendingQuestionJob?.cancel()
+
         RecordingSessionManager.dismissManualCutDialog()
         // 进程被系统回收：不排空，直接放弃并清理残留临时 wav（完整 .m4a 不受影响）
         abortLiveChunkConsumer()
@@ -1053,6 +1092,7 @@ class ClassRecordingService : Service() {
             RecordingSessionManager.updatePipeline(null, 0f)
         }
         releaseWakeLock()
+        com.kejipad.app.widget.RecorderWidget.refresh(this)
         super.onDestroy()
     }
 
@@ -1061,6 +1101,9 @@ class ClassRecordingService : Service() {
         private const val NOTIFICATION_ID = 20261
         const val ACTION_START = "com.kejipad.app.REC_START"
         const val ACTION_PAUSE_RESUME = "com.kejipad.app.REC_PAUSE_RESUME"
+        private const val ACTION_SET_WIDGET_PAUSED = "com.kejipad.app.REC_WIDGET_SET_PAUSED"
+        private const val EXTRA_WIDGET_SESSION = "extra_widget_session"
+        private const val EXTRA_WIDGET_PAUSE = "extra_widget_pause"
         const val ACTION_AUTO_RESUME_FROM_BREAK = "com.kejipad.app.REC_AUTO_RESUME_BREAK"
         const val ACTION_CANCEL_AUTO_RESUME = "com.kejipad.app.REC_CANCEL_AUTO_RESUME"
         const val ACTION_BOOKMARK = "com.kejipad.app.REC_BOOKMARK"
@@ -1075,6 +1118,13 @@ class ClassRecordingService : Service() {
         const val EXTRA_END_TIME = "extra_end_time"
         const val EXTRA_SCHEDULE_DESC = "extra_schedule_desc"
 
+        private fun recordingDenied(context: Context) {
+            if (RecordingSessionManager.state.value.isRecording) return
+            val message = "系统未允许启动麦克风，尚未录音。请解锁并在录音台点击开始。"
+            RecordingSessionManager.setError(message)
+            android.widget.Toast.makeText(context, message, android.widget.Toast.LENGTH_LONG).show()
+        }
+
         fun startRecording(
             context: Context,
             courseId: String,
@@ -1083,7 +1133,9 @@ class ClassRecordingService : Service() {
             room: String,
             endTime: String,
             scheduleDesc: String
-        ) {
+        ): Boolean {
+            if (RecordingSessionManager.state.value.isRecording) return false
+            RecordingSessionManager.setError(null)
             val intent = Intent(context, ClassRecordingService::class.java).apply {
                 action = ACTION_START
                 putExtra(EXTRA_COURSE_ID, courseId)
@@ -1093,7 +1145,28 @@ class ClassRecordingService : Service() {
                 putExtra(EXTRA_END_TIME, endTime)
                 putExtra(EXTRA_SCHEDULE_DESC, scheduleDesc)
             }
-            ContextCompat.startForegroundService(context, intent)
+            return try {
+                ContextCompat.startForegroundService(context, intent)
+                true
+            } catch (e: RuntimeException) {
+                if (e !is SecurityException && e !is IllegalStateException) throw e
+                recordingDenied(context)
+                false
+            }
+        }
+
+        internal fun setWidgetPaused(context: Context, sessionId: String?, pause: Boolean): Boolean {
+            val current = RecordingSessionManager.state.value
+            if (!com.kejipad.app.widget.allowRecordingWidgetAction(
+                current.isRecording, current.sessionNoteId, sessionId, current.isPaused, pause
+            )) return false
+            return runCatching {
+                context.startService(Intent(context, ClassRecordingService::class.java).apply {
+                    action = ACTION_SET_WIDGET_PAUSED
+                    putExtra(EXTRA_WIDGET_SESSION, sessionId)
+                    putExtra(EXTRA_WIDGET_PAUSE, pause)
+                }) != null
+            }.getOrDefault(false)
         }
 
         fun togglePause(context: Context) {

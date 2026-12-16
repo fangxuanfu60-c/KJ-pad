@@ -28,7 +28,7 @@ import okhttp3.Request
 import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
 import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
 import java.io.BufferedInputStream
-import java.io.ByteArrayOutputStream
+import kotlinx.coroutines.ensureActive
 import java.io.File
 import java.io.FileInputStream
 import java.io.FileOutputStream
@@ -439,17 +439,17 @@ object LocalSherpaAsrEngine {
         }
     }
 
-    private fun getOrCreateRecognizer(files: OfflineModelReadyFiles): OfflineRecognizer {
+    private fun getOrCreateRecognizer(files: OfflineModelReadyFiles, language: String): OfflineRecognizer {
         synchronized(recognizerLock) {
             val existing = cachedRecognizer
-            if (existing != null && cachedModelPath == files.modelFile.absolutePath) {
+            if (existing != null && cachedModelPath == files.modelFile.absolutePath + "|" + language) {
                 return existing
             }
             runCatching { existing?.release() }
             val threads = (Runtime.getRuntime().availableProcessors() / 2).coerceIn(2, 4)
             val senseVoice = OfflineSenseVoiceModelConfig(
                 model = files.modelFile.absolutePath,
-                language = "auto",
+                language = language,
                 useInverseTextNormalization = true
             )
             val modelCfg = OfflineModelConfig(
@@ -462,7 +462,7 @@ object LocalSherpaAsrEngine {
             val recCfg = OfflineRecognizerConfig(modelConfig = modelCfg)
             val created = OfflineRecognizer(assetManager = null, config = recCfg)
             cachedRecognizer = created
-            cachedModelPath = files.modelFile.absolutePath
+            cachedModelPath = files.modelFile.absolutePath + "|" + language
             return created
         }
     }
@@ -495,51 +495,74 @@ object LocalSherpaAsrEngine {
      */
     suspend fun transcribeAudioFile(
         modelDir: File,
-        audioFile: File
+        audioFile: File,
+        language: String = "auto",
+        onProgress: (Int) -> Unit = {},
+        checkpoint: File? = null,
+        onBlankPart: (Int) -> Unit = {},
+        onBlankRange: ((BlankAsrRange) -> Unit)? = null
     ): List<TranscriptSegment> = withContext(Dispatchers.IO) {
         val ready = resolveReadyModelFiles(modelDir)
             ?: error("端侧离线语音模型未下载或目录无效，请前往「设置 → 语音转文字 ASR」下载 SenseVoice 模型")
         if (!audioFile.exists() || audioFile.length() == 0L) {
             error("音频文件不存在或为空：${audioFile.name}")
         }
-        val samples = if (audioFile.extension.equals("wav", ignoreCase = true)) {
-            decodeWavTo16kMonoFloat(audioFile)
-        } else {
-            decodeCompressedAudioTo16kMonoFloat(audioFile)
-        }
-        if (samples.isEmpty()) return@withContext emptyList()
-
-        val recognizer = getOrCreateRecognizer(ready)
-        val punctuator = resolveReadyPunctModelFileFromAsrDir(ready.rootDir)
-            ?: resolveReadyPunctModelFileFromAsrDir(modelDir)
-        val punctEngine = punctuator?.let { pf -> runCatching { getOrCreatePunctuator(pf) }.getOrNull() }
-        val chunkLen = TARGET_SAMPLE_RATE * CHUNK_SECONDS
+        val context = coroutineContext
         val segments = mutableListOf<TranscriptSegment>()
-        var offset = 0
-        while (offset < samples.size) {
-            val end = (offset + chunkLen).coerceAtMost(samples.size)
-            val slice = samples.copyOfRange(offset, end)
-            val startSec = offset / TARGET_SAMPLE_RATE
-            val stream = recognizer.createStream()
-            try {
-                stream.acceptWaveform(slice, TARGET_SAMPLE_RATE)
-                recognizer.decode(stream)
-                val rawText = recognizer.getResult(stream).text.trim()
-                val cleaned = cleanSenseVoiceOutput(rawText)
-                val finalOutput = if (cleaned.isNotBlank() && punctEngine != null) {
-                    runCatching { punctEngine.addPunctuation(cleaned).trim().ifBlank { cleaned } }
-                        .getOrDefault(cleaned)
+        val cache = checkpoint?.let { LectureParts(it) }
+        val source = if (cache == null) "" else audioFingerprint(audioFile)
+        val engine = "local-v2:$language:${ready.modelFile.path}:${ready.modelFile.lastModified()}"
+        val pcm = LecturePcm.withOffset(
+            TARGET_SAMPLE_RATE,
+            TARGET_SAMPLE_RATE * CHUNK_SECONDS
+        ) { slice, startSec, startSample ->
+                context.ensureActive()
+                val endSec = startSec + (slice.size / TARGET_SAMPLE_RATE).coerceAtLeast(1)
+                if (computeSliceRms(slice) < SILENCE_RMS_THRESHOLD) {
+                    onBlankRange?.invoke(BlankAsrRange(startSec, endSec, silent = true))
+                    onProgress(endSec)
+                    return@withOffset
+                }
+                fun infer(): String = synchronized(recognizerLock) {
+                    val recognizer = getOrCreateRecognizer(ready, language.takeIf { it in listOf("zh", "en") } ?: "auto")
+                    val punctuator = resolveReadyPunctModelFileFromAsrDir(ready.rootDir)
+                        ?: resolveReadyPunctModelFileFromAsrDir(modelDir)
+                    val punctEngine = punctuator?.let { pf -> runCatching { getOrCreatePunctuator(pf) }.getOrNull() }
+                    val stream = recognizer.createStream()
+                    try {
+                        stream.acceptWaveform(slice, TARGET_SAMPLE_RATE)
+                        recognizer.decode(stream)
+                        val rawText = recognizer.getResult(stream).text.trim()
+                        val cleaned = cleanSenseVoiceOutput(rawText)
+                        val finalOutput = if (cleaned.isNotBlank() && punctEngine != null) {
+                            runCatching { punctEngine.addPunctuation(cleaned).trim().ifBlank { cleaned } }
+                                .getOrDefault(cleaned)
+                        } else {
+                            cleaned
+                        }
+                        finalOutput
+                    } finally {
+                        runCatching { stream.release() }
+                    }
+                }
+                val sliceKey = "pcm:$startSample:${slice.size}:${sliceContentHash(slice)}"
+                val text = cache?.loadOrGenerate(source, sliceKey, engine, acceptEmpty = true, generate = ::infer) ?: infer()
+                if (text.isNotBlank()) {
+                    val last = segments.lastOrNull()
+                    val safeSec = if (last != null && startSec < last.timeSec) last.timeSec else startSec
+                    if (last == null || last.text != text || safeSec - last.timeSec > 5) {
+                        segments.add(TranscriptSegment(safeSec, text))
+                    }
                 } else {
-                    cleaned
+                    onBlankPart(startSec)
+                    onBlankRange?.invoke(BlankAsrRange(startSec, endSec, silent = false))
                 }
-                if (finalOutput.isNotBlank()) {
-                    segments.add(TranscriptSegment(timeSec = startSec, text = finalOutput))
-                }
-            } finally {
-                runCatching { stream.release() }
-            }
-            offset = end
+                onProgress(endSec)
         }
+        if (audioFile.extension.equals("wav", true)) {
+            decodeWav(audioFile, pcm)
+        } else decodeCompressedAudio(audioFile, pcm) { context.ensureActive() }
+        pcm.finish()
         segments
     }
 
@@ -582,33 +605,41 @@ object LocalSherpaAsrEngine {
         return resampled
     }
 
-    private fun decodeWavTo16kMonoFloat(wavFile: File): FloatArray {
-        val bytes = wavFile.readBytes()
-        if (bytes.size <= 44) return FloatArray(0)
-        val bb = ByteBuffer.wrap(bytes).order(ByteOrder.LITTLE_ENDIAN)
-        val channels = bb.getShort(22).toInt().coerceAtLeast(1)
-        val sampleRate = bb.getInt(24).coerceAtLeast(8000)
-        var dataOffset = 12
-        var dataLen = bytes.size - 44
-        while (dataOffset + 8 <= bytes.size) {
-            val chunkId = String(bytes, dataOffset, 4, Charsets.US_ASCII)
-            val chunkSize = bb.getInt(dataOffset + 4).coerceAtLeast(0)
-            if (chunkId == "data") {
-                dataOffset += 8
-                dataLen = chunkSize.coerceAtMost(bytes.size - dataOffset)
-                break
+    private fun decodeWav(file: File, pcm: LecturePcm) {
+        java.io.RandomAccessFile(file, "r").use { input ->
+            fun intLE() = Integer.reverseBytes(input.readInt())
+            input.seek(12)
+            var rate = 0
+            var channels = 0
+            while (input.filePointer + 8 <= input.length()) {
+                val tag = input.readInt()
+                val size = intLE().toLong() and 0xffffffffL
+                val start = input.filePointer
+                if (tag == 0x666d7420) {
+                    require(size >= 16 && input.readUnsignedShort() == 256) { "仅支持 PCM WAV" }
+                    channels = java.lang.Short.reverseBytes(input.readShort()).toInt()
+                    rate = intLE()
+                    input.skipBytes(6)
+                    require(input.readUnsignedShort() == 4096) { "仅支持 16 位 WAV" }
+                } else if (tag == 0x64617461) {
+                    require(channels in 1..32 && rate > 0)
+                    val bytes = ByteArray(4096 * channels * 2)
+                    var left = minOf(size, input.length() - start)
+                    while (left > 0) {
+                        val n = minOf(left, bytes.size.toLong()).toInt()
+                        input.readFully(bytes, 0, n)
+                        pcm.feed(bytes, n, rate, channels)
+                        left -= n
+                    }
+                    return
+                }
+                input.seek(start + size + size % 2)
             }
-            dataOffset += 8 + chunkSize
+            error("缺少 WAV 数据")
         }
-        if (dataOffset >= bytes.size || dataLen <= 0) {
-            dataOffset = 44
-            dataLen = bytes.size - 44
-        }
-        val pcm = bytes.copyOfRange(dataOffset, (dataOffset + dataLen).coerceAtMost(bytes.size))
-        return pcm16LeBytesToMono16kFloat(pcm, sampleRate, channels)
     }
 
-    private fun decodeCompressedAudioTo16kMonoFloat(audioFile: File): FloatArray {
+    private fun decodeCompressedAudio(audioFile: File, pcm: LecturePcm, checkActive: () -> Unit) {
         val extractor = MediaExtractor()
         var codec: MediaCodec? = null
         try {
@@ -634,12 +665,14 @@ object LocalSherpaAsrEngine {
             codec.configure(format, null, null, 0)
             codec.start()
 
-            val pcmOut = ByteArrayOutputStream()
+            var stalls = 0
             val info = MediaCodec.BufferInfo()
             var sawInputEos = false
             var sawOutputEos = false
 
             while (!sawOutputEos) {
+                checkActive()
+                check(++stalls < 1500) { "音频解码超时" }
                 if (!sawInputEos) {
                     val inIdx = codec.dequeueInputBuffer(10_000L)
                     if (inIdx >= 0) {
@@ -651,6 +684,7 @@ object LocalSherpaAsrEngine {
                                 sawInputEos = true
                             } else {
                                 codec.queueInputBuffer(inIdx, 0, sampleSize, extractor.sampleTime, 0)
+                                stalls = 0
                                 extractor.advance()
                             }
                         }
@@ -665,7 +699,8 @@ object LocalSherpaAsrEngine {
                             outBuf.limit(info.offset + info.size)
                             val chunk = ByteArray(info.size)
                             outBuf.get(chunk)
-                            pcmOut.write(chunk)
+                            stalls = 0
+                            pcm.feed(chunk, chunk.size, outSampleRate, outChannels)
                         }
                         codec.releaseOutputBuffer(outIdx, false)
                         if ((info.flags and MediaCodec.BUFFER_FLAG_END_OF_STREAM) != 0) {
@@ -679,7 +714,7 @@ object LocalSherpaAsrEngine {
                     }
                 }
             }
-            return pcm16LeBytesToMono16kFloat(pcmOut.toByteArray(), outSampleRate, outChannels)
+
         } finally {
             runCatching { codec?.stop() }
             runCatching { codec?.release() }
@@ -697,4 +732,24 @@ object LocalSherpaAsrEngine {
     }
 
     fun formatMb(bytes: Long): String = String.format(java.util.Locale.US, "%.1f MB", bytes / (1024f * 1024f))
+}
+
+// Keep absolute sample offsets. Pick a sustained low-energy window near the end.
+internal fun pauseBoundary(samples: FloatArray, start: Int, limit: Int, rate: Int): Int {
+    val hard = minOf(start + limit, samples.size)
+    if (hard == samples.size) return hard
+    val frame = (rate / 5).coerceAtLeast(1)
+    val first = maxOf(start + limit / 2, hard - 6 * rate)
+    var best = hard
+    var minimum = Double.MAX_VALUE
+    var sum = 0.0
+    var count = 0
+    for (i in hard - frame downTo first step frame) {
+        var energy = 0.0
+        for (j in i until i + frame) energy += samples[j] * samples[j]
+        if (energy < minimum) { minimum = energy; best = i + frame / 2 }
+        sum += energy
+        count++
+    }
+    return if (minimum * count < sum * 0.25) best else hard
 }

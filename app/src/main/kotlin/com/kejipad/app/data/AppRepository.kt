@@ -1,11 +1,20 @@
 package com.kejipad.app.data
 
+import com.kejipad.app.model.organized
+
 import android.content.Context
 import com.kejipad.app.alarm.ClassAlarmScheduler
 import com.kejipad.app.model.AiStudySession
 import com.kejipad.app.model.AppSettings
+import com.kejipad.app.model.BackupConflictPolicy
+import com.kejipad.app.model.BackupMergeSummary
 import com.kejipad.app.model.BookmarkAnchor
 import com.kejipad.app.model.ClassNote
+import com.kejipad.app.model.OneTimeLecture
+import com.kejipad.app.model.resolveTime
+import com.kejipad.app.model.isKnowledgeNote
+import com.kejipad.app.model.knowledgeSummary
+import com.kejipad.app.model.knowledgeTranscript
 import com.kejipad.app.model.CourseItem
 import com.kejipad.app.model.ExcelImportResult
 import com.kejipad.app.model.InClassQaEntry
@@ -18,6 +27,7 @@ import com.kejipad.app.model.RecordedSpan
 import com.kejipad.app.model.SavedModelProfile
 import com.kejipad.app.model.SemesterData
 import com.kejipad.app.model.SlideAttachment
+import com.kejipad.app.model.StudyBankQuestion
 import com.kejipad.app.model.TranscriptSegment
 import com.kejipad.app.model.UnscheduledCourse
 import com.kejipad.app.model.WeekType
@@ -34,10 +44,24 @@ import java.time.format.DateTimeFormatter
 import java.time.temporal.ChronoUnit
 import java.time.temporal.TemporalAdjusters
 import java.util.UUID
+import java.util.concurrent.Executors
+import java.util.concurrent.ScheduledFuture
+import java.util.concurrent.TimeUnit
 
 object AppRepository {
     private const val FILE_NAME = "kejipad_data.json"
+    private const val SAVE_DEBOUNCE_MS = 800L
+    private const val JSON_FALLBACK_INTERVAL_MS = 30_000L
     private val repoLock = Any()
+    private val persistLock = Any()
+    private val persistExecutor = Executors.newSingleThreadScheduledExecutor { r ->
+        Thread(r, "kejipad-persist").apply { isDaemon = true }
+    }
+    private var pendingSaveFuture: ScheduledFuture<*>? = null
+    private val dirtyNotesForDb = linkedMapOf<String, Triple<String, ClassNote, Int>>()
+    private val dirtySemesterIds = linkedSetOf<String>()
+    private var needsFullDbSync = true
+    private var lastJsonFallbackWriteMs = 0L
 
     private val _semesters = MutableStateFlow<List<SemesterData>>(emptyList())
     val semesters: StateFlow<List<SemesterData>> = _semesters.asStateFlow()
@@ -66,6 +90,9 @@ object AppRepository {
     private val _loadErrorMessage = MutableStateFlow<String?>(null)
     val loadErrorMessage: StateFlow<String?> = _loadErrorMessage.asStateFlow()
 
+    private val _storageErrorMessage = MutableStateFlow<String?>(null)
+    val storageErrorMessage: StateFlow<String?> = _storageErrorMessage.asStateFlow()
+
     private val _pendingJobs = MutableStateFlow<List<PendingTranscriptionJob>>(emptyList())
     val pendingJobs: StateFlow<List<PendingTranscriptionJob>> = _pendingJobs.asStateFlow()
 
@@ -80,6 +107,10 @@ object AppRepository {
 
     fun clearLoadErrorMessage() {
         _loadErrorMessage.value = null
+    }
+
+    fun clearStorageErrorMessage() {
+        _storageErrorMessage.value = null
     }
 
     @Volatile
@@ -115,8 +146,18 @@ object AppRepository {
                         _activeSemesterId.value = snap.activeSemesterId.ifBlank { loadedSems.first().id }
                         if (snap.pendingJobsJson.isNotBlank()) {
                             _pendingJobs.value = jsonToPendingJobs(JSONArray(snap.pendingJobsJson))
+                            val activeIds = loadedSems.flatMap { it.notes }
+                                .filter { it.deletedAtMillis == 0L }
+                                .map { it.id }
+                                .toHashSet()
+                            val pruned = _pendingJobs.value.filter { job -> job.noteId in activeIds }
+                            if (pruned.size != _pendingJobs.value.size) {
+                                _pendingJobs.value = pruned
+                                saveToDisk(context)
+                            }
                         }
                         syncDerivedFlows()
+                        runCatching { db.upgradeKnowledgeProjection(loadedSems) }
                         true
                     } else {
                         false
@@ -135,6 +176,20 @@ object AppRepository {
             }
             initialized = true
         }
+        syncCurrentWeekFromStartDateIfEnabled(context)
+    }
+
+    internal fun readWidgetSemester(context: Context): SemesterData? {
+        if (initialized) return _activeSemester.value
+        return runCatching {
+            getDbHelper(context)?.loadActiveSemesterHeader()?.let { raw ->
+                val header = JSONObject(raw)
+                header.remove("notes")
+                header.remove("deletedNotes")
+                header.remove("courseStudySessions")
+                jsonToSemester(header)
+            }
+        }.getOrNull()
     }
 
     internal fun initializeFromDirectory(dir: File): Boolean {
@@ -244,6 +299,13 @@ object AppRepository {
         _unscheduled.value = active.unscheduledCourses
         _notes.value = active.notes
         _slots.value = active.slots.ifEmpty { defaultPeriodSlots() }
+        val builtIndex = LinkedHashMap<String, ClassNote>()
+        for (sem in _semesters.value) {
+            for (note in sem.notes) {
+                builtIndex[note.id] = note
+            }
+        }
+        noteByIdIndex = builtIndex
         _settings.value = _settings.value.copy(
             currentWeek = active.currentWeek,
             semesterStartDate = active.startDate
@@ -257,11 +319,19 @@ object AppRepository {
     ) {
         synchronized(repoLock) {
             val curId = _activeSemesterId.value
-            _semesters.value = _semesters.value.map {
-                if (it.id == curId) transform(it) else it
+            val current = _semesters.value.firstOrNull { it.id == curId } ?: return
+            val updated = transform(current)
+            if (updated == current) return
+            _semesters.value = _semesters.value.map { if (it.id == curId) updated else it }
+            // Removing/reordering notes needs the full note snapshot; ordinary timetable edits
+            // can update just this semester's header and course rows.
+            if (current.notes !== updated.notes || current.deletedNotes !== updated.deletedNotes) {
+                needsFullDbSync = true
+            } else {
+                dirtySemesterIds.add(curId)
             }
             syncDerivedFlows()
-            saveToDisk(context)
+            saveToDisk(context, immediate = false, markFullSync = false)
         }
         if (reschedule) {
             ClassAlarmScheduler.rescheduleAll(context)
@@ -397,6 +467,24 @@ object AppRepository {
         return inferredMonday to clamped
     }
 
+    /**
+     * 以用户定义的「第 1 周周一（startDate）」为准解析当前真实教学周；
+     * 仅当 startDate 无效时才回退到 currentWeek 字段，防止翻看课表或脏状态漂移周次。
+     */
+    fun resolveEffectiveWeek(
+        sem: SemesterData = _activeSemester.value,
+        today: LocalDate = LocalDate.now()
+    ): Int {
+        return normalizeAndAlignMonday(sem.startDate, alignToMonday = true).map { mondayStr ->
+            val startMonday = LocalDate.parse(mondayStr, DateTimeFormatter.ISO_LOCAL_DATE)
+            val todayMonday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
+            val weeksBetween = ChronoUnit.WEEKS.between(startMonday, todayMonday).toInt()
+            (weeksBetween + 1).coerceIn(1, 26)
+        }.getOrElse {
+            sem.currentWeek.coerceIn(1, 26)
+        }
+    }
+
     fun calculateWeekFromDate(startDateStr: String, today: LocalDate = LocalDate.now()): Int {
         return normalizeAndAlignMonday(startDateStr, alignToMonday = true).map { mondayStr ->
             val startMonday = LocalDate.parse(mondayStr, DateTimeFormatter.ISO_LOCAL_DATE)
@@ -500,16 +588,18 @@ object AppRepository {
     fun importIntoSemester(
         context: Context,
         result: ExcelImportResult,
-        createNewSemesterName: String? = null
+        createNewSemesterName: String? = null,
+        newSemesterStart: String? = null
     ) {
         synchronized(repoLock) {
             if (!createNewSemesterName.isNullOrBlank()) {
+                require(newSemesterStart != null && java.time.LocalDate.parse(newSemesterStart).dayOfWeek.value == 1)
                 val created = SemesterData(
                     id = "sem_${UUID.randomUUID().toString().take(8)}",
                     name = createNewSemesterName.trim().ifBlank { "新学期" },
                     termCode = result.detectedSemesterName.orEmpty().trim(),
-                    startDate = "2026-09-07",
-                    currentWeek = calculateWeekFromDate("2026-09-07"),
+                    startDate = newSemesterStart,
+                    currentWeek = calculateWeekFromDate(newSemesterStart),
                     slots = defaultPeriodSlots()
                 )
                 _semesters.value = _semesters.value + created
@@ -536,25 +626,100 @@ object AppRepository {
     }
 
     // ==================== 笔记与个人知识库 ====================
+    @Volatile
+    private var noteByIdIndex: Map<String, ClassNote> = emptyMap()
+
+    fun findNoteById(noteId: String): ClassNote? {
+        val clean = noteId.trim()
+        if (clean.isEmpty()) return null
+        return noteByIdIndex[clean]
+    }
+
     fun allNotesWithSemester(): List<Pair<String, ClassNote>> = synchronized(repoLock) {
         _semesters.value.flatMap { sem ->
             sem.notes.map { note -> sem.name to note }
         }
     }
 
+    // Workers compare the original snapshot under the same lock as the write.
+    internal fun commitOrganizedNote(context: Context, semester: String, before: ClassNote, after: ClassNote): Boolean {
+        synchronized(repoLock) {
+            if (_semesters.value.none { it.id == semester && before in it.notes }) return false
+            updateNoteAcrossSemesters(context, after)
+        }
+        if (!performPersist(context.applicationContext, false)) throw java.io.IOException("本地保存失败，请检查存储空间")
+        return true
+    }
+
+    internal fun mergedSemester(sem: SemesterData, sources: List<ClassNote>, result: ClassNote, trash: Boolean): SemesterData? {
+        if (sources.size < 2 || sources.any { it !in sem.notes || it.courseName != result.courseName }) return null
+        val ids = sources.map { it.id }.toSet()
+        if (ids.size != sources.size || sem.notes.any { it.id == result.id }) return null
+        val now = System.currentTimeMillis()
+        return sem.copy(notes = listOf(result) + sem.notes.filterNot { trash && it.id in ids },
+            deletedNotes = if (trash) sources.map { it.copy(deletedAtMillis = now) } +
+                sem.deletedNotes.filterNot { it.id in ids } else sem.deletedNotes)
+    }
+
+    internal fun commitMerge(context: Context, semester: String, sources: List<ClassNote>, merged: ClassNote, trash: Boolean): Boolean {
+        synchronized(repoLock) {
+            val sem = _semesters.value.find { it.id == semester } ?: return false
+            val next = mergedSemester(sem,sources,merged.organized(),trash) ?: return false
+            _semesters.value = _semesters.value.map { if (it.id == semester) next else it }
+            needsFullDbSync = true
+            syncDerivedFlows()
+        }
+        if (!performPersist(context.applicationContext,true)) throw java.io.IOException("本地保存失败，请检查存储空间")
+        return true
+    }
+
     fun addOrUpdateNote(context: Context, note: ClassNote) {
-        updateActiveSemester(context, reschedule = false) { sem ->
-            val exists = sem.notes.any { it.id == note.id }
-            val next = if (exists) {
-                sem.notes.map { if (it.id == note.id) note else it }
-            } else {
-                listOf(note) + sem.notes
+        val note = note.organized()
+        synchronized(repoLock) {
+            val curId = _activeSemesterId.value
+            var updatedExisting = false
+            var updatedSortOrder = 0
+            _semesters.value = _semesters.value.map { sem ->
+                if (sem.id == curId) {
+                    val idx = sem.notes.indexOfFirst { it.id == note.id }
+                    if (idx >= 0) {
+                        updatedExisting = true
+                        updatedSortOrder = idx
+                        sem.copy(notes = sem.notes.map { if (it.id == note.id) note else it })
+                    } else {
+                        sem.copy(notes = listOf(note) + sem.notes)
+                    }
+                } else {
+                    sem
+                }
             }
-            sem.copy(notes = next)
+            if (updatedExisting) {
+                dirtyNotesForDb[note.id] = Triple(curId, note, updatedSortOrder)
+            } else {
+                needsFullDbSync = true
+            }
+            syncDerivedFlows()
+            saveToDisk(context, immediate = !updatedExisting, markFullSync = !updatedExisting)
         }
     }
 
+    /** File-library actions update the latest note by audio path, not a UI snapshot (or a second copy). */
+    internal fun organizeFileRecording(
+        context: Context, semesterId: String, audioPath: String, update: (ClassNote?) -> ClassNote
+    ): ClassNote {
+        val next = synchronized(repoLock) {
+            val old = _semesters.value.firstNotNullOfOrNull { sem -> sem.notes.firstOrNull { it.audioPath == audioPath } }
+            val proposed = update(old).organized()
+            require(proposed.audioPath == audioPath)
+            if (proposed != old) addOrUpdateNoteInSemester(context, semesterId, proposed)
+            proposed
+        }
+        if (!performPersist(context.applicationContext, false)) throw java.io.IOException("本地保存失败，请检查存储空间")
+        return next
+    }
+
     fun addOrUpdateNoteInSemester(context: Context, semesterName: String, note: ClassNote) {
+        val note = note.organized()
         synchronized(repoLock) {
             val existingSemIdx = _semesters.value.indexOfFirst { sem -> sem.notes.any { it.id == note.id } }
             val targetIdx = if (existingSemIdx >= 0) {
@@ -570,30 +735,46 @@ object AppRepository {
                 addOrUpdateNote(context, note)
                 return
             }
+            var updatedExisting = false
+            var updatedSortOrder = 0
+            var targetSemId = ""
             _semesters.value = _semesters.value.mapIndexed { idx, sem ->
                 if (idx == targetIdx) {
-                    val exists = sem.notes.any { it.id == note.id }
-                    val next = if (exists) {
-                        sem.notes.map { if (it.id == note.id) note else it }
+                    targetSemId = sem.id
+                    val noteIdx = sem.notes.indexOfFirst { it.id == note.id }
+                    if (noteIdx >= 0) {
+                        updatedExisting = true
+                        updatedSortOrder = noteIdx
+                        sem.copy(notes = sem.notes.map { if (it.id == note.id) note else it })
                     } else {
-                        listOf(note) + sem.notes
+                        sem.copy(notes = listOf(note) + sem.notes)
                     }
-                    sem.copy(notes = next)
                 } else {
                     sem
                 }
             }
+            if (updatedExisting && targetSemId.isNotBlank()) {
+                dirtyNotesForDb[note.id] = Triple(targetSemId, note, updatedSortOrder)
+            } else {
+                needsFullDbSync = true
+            }
             syncDerivedFlows()
-            saveToDisk(context)
+            saveToDisk(context, immediate = !updatedExisting, markFullSync = !updatedExisting)
         }
     }
 
     fun updateNoteAcrossSemesters(context: Context, note: ClassNote) {
+        val note = note.organized()
         synchronized(repoLock) {
             var found = false
+            var foundSemId = ""
+            var foundSortOrder = 0
             _semesters.value = _semesters.value.map { sem ->
-                if (sem.notes.any { it.id == note.id }) {
+                val noteIdx = sem.notes.indexOfFirst { it.id == note.id }
+                if (noteIdx >= 0) {
                     found = true
+                    foundSemId = sem.id
+                    foundSortOrder = noteIdx
                     sem.copy(notes = sem.notes.map { if (it.id == note.id) note else it })
                 } else {
                     sem
@@ -603,8 +784,9 @@ object AppRepository {
                 addOrUpdateNote(context, note)
                 return
             }
+            dirtyNotesForDb[note.id] = Triple(foundSemId, note, foundSortOrder)
             syncDerivedFlows()
-            saveToDisk(context)
+            saveToDisk(context, immediate = false, markFullSync = false)
         }
     }
 
@@ -668,15 +850,24 @@ object AppRepository {
         }
     }
 
+    private fun purgeUnusedAudio(removing: (ClassNote) -> Boolean) {
+        if (com.kejipad.app.service.RecordingSessionManager.state.value.isRecording) return
+        val candidates = _semesters.value.flatMap { it.deletedNotes }.filter(removing)
+        val keep = _semesters.value.flatMap { it.notes + it.deletedNotes.filterNot(removing) }
+        val protected = keep.map { it.audioPath } + _pendingJobs.value.map { it.audioPath }
+        unreferencedAudio(candidates.map { it.audioPath },protected).forEach { path ->
+            runCatching { File(path).takeIf { it.isFile }?.delete() }
+        }
+    }
+
+    internal fun unreferencedAudio(candidates: List<String>, protected: List<String>): Set<String> {
+        fun paths(items: List<String>) = items.filter { it.isNotBlank() }.map { File(it).canonicalPath }.toSet()
+        return runCatching { paths(candidates) - paths(protected) }.getOrDefault(emptySet())
+    }
+
     fun permanentlyDeleteNoteFromTrash(context: Context, noteId: String, deleteAudioToo: Boolean = false) {
         synchronized(repoLock) {
-            if (deleteAudioToo) {
-                _semesters.value.flatMap { it.deletedNotes }
-                    .firstOrNull { it.id == noteId }
-                    ?.audioPath
-                    ?.takeIf { it.isNotBlank() }
-                    ?.let { path -> runCatching { File(path).takeIf { it.exists() }?.delete() } }
-            }
+            if (deleteAudioToo) purgeUnusedAudio { it.id == noteId }
             _semesters.value = _semesters.value.map { sem ->
                 sem.copy(deletedNotes = sem.deletedNotes.filterNot { it.id == noteId })
             }
@@ -687,13 +878,7 @@ object AppRepository {
 
     fun emptyRecycleBin(context: Context, deleteAudioToo: Boolean = false) {
         synchronized(repoLock) {
-            if (deleteAudioToo) {
-                _semesters.value.flatMap { it.deletedNotes }.forEach { n ->
-                    n.audioPath.takeIf { it.isNotBlank() }?.let { path ->
-                        runCatching { File(path).takeIf { it.exists() }?.delete() }
-                    }
-                }
-            }
+            if (deleteAudioToo) purgeUnusedAudio { true }
             _semesters.value = _semesters.value.map { sem -> sem.copy(deletedNotes = emptyList()) }
             syncDerivedFlows()
             saveToDisk(context)
@@ -721,23 +906,31 @@ object AppRepository {
     ): List<SemesterData> {
         return semesters.map { sem ->
             val target = sem.deletedNotes.find { it.id == noteId } ?: return@map sem
-            val restored = target.copy(deletedAtMillis = 0L)
+            val collision = semesters.any { other -> other.notes.any { it.id == noteId } }
+            val restored = target.copy(deletedAtMillis = 0L,
+                id = if (collision) "restored_" + UUID.randomUUID() else target.id,
+                title = if (collision) target.title + "（恢复副本）" else target.title)
             sem.copy(
                 deletedNotes = sem.deletedNotes.filterNot { it.id == noteId },
-                notes = listOf(restored) + sem.notes.filterNot { it.id == noteId }
+                notes = listOf(restored) + sem.notes
             )
         }
     }
 
+    fun deleteUnsharedFile(file: File): Boolean = synchronized(repoLock) {
+        if (com.kejipad.app.service.RecordingSessionManager.state.value.isRecording) return@synchronized false
+        val refs = _semesters.value.sumOf { sem -> (sem.notes + sem.deletedNotes).count { it.audioPath == file.absolutePath } }
+        refs < 2 && runCatching { file.isFile && file.delete() }.getOrDefault(false)
+    }
+
     fun detachNoteAudio(context: Context, noteId: String): Boolean = synchronized(repoLock) {
+        val n0 = _semesters.value.flatMap { it.notes }.singleOrNull { it.id == noteId } ?: return@synchronized false
+        if (n0.audioPath.isBlank() || !deleteUnsharedFile(File(n0.audioPath))) return@synchronized false
         var detached = false
         _semesters.value = _semesters.value.map { sem ->
             sem.copy(
                 notes = sem.notes.map { n ->
                     if (n.id == noteId) {
-                        if (n.audioPath.isNotBlank()) {
-                            runCatching { File(n.audioPath).takeIf { it.exists() }?.delete() }
-                        }
                         detached = true
                         n.copy(audioPath = "", sizeMb = "纯笔记(已释放录音)")
                     } else {
@@ -797,16 +990,72 @@ object AppRepository {
     }
 
     fun importKnowledgeBackup(context: Context, rawJson: String, overwriteConflicts: Boolean): Result<Int> {
-        val mergedCount = synchronized(repoLock) {
-            val res = KnowledgeBackupCodec.mergeBackup(rawJson, _semesters.value, overwriteConflicts)
+        val policy = if (overwriteConflicts) BackupConflictPolicy.OVERWRITE else BackupConflictPolicy.KEEP_LOCAL
+        return importKnowledgeBackupDetailed(context, rawJson, policy).map { it.importedCount + it.overwrittenCount }
+    }
+
+    fun importKnowledgeBackupDetailed(
+        context: Context,
+        rawJson: String,
+        policy: BackupConflictPolicy
+    ): Result<BackupMergeSummary> {
+        val summary = synchronized(repoLock) {
+            val res = KnowledgeBackupCodec.mergeBackupDetailed(rawJson, _semesters.value, policy)
             if (res.isFailure) return Result.failure(res.exceptionOrNull()!!)
-            val (nextSemesters, count) = res.getOrThrow()
+            val (nextSemesters, mergeSummary) = res.getOrThrow()
             _semesters.value = nextSemesters
             syncDerivedFlows()
             saveToDisk(context)
-            count
+            mergeSummary
         }
-        return Result.success(mergedCount)
+        return Result.success(summary)
+    }
+
+    fun loadStudyBankQuestions(context: Context, semesterId: String): List<StudyBankQuestion> {
+        val db = getDbHelper(context) ?: return emptyList()
+        return runCatching { db.loadStudyQuestions(semesterId) }.getOrDefault(emptyList())
+    }
+
+    private val _studyRevision = MutableStateFlow(0L)
+    val studyRevision = _studyRevision.asStateFlow()
+
+    fun appendStudyQuestions(context: Context, semester: String, noteId: String, entries: List<StudyBankQuestion>): Boolean {
+        val db = getDbHelper(context) ?: return false
+        db.replaceNoteStudyQuestions(semester, noteId, entries, appendOnly = true)
+        _studyRevision.value++
+        return true
+    }
+
+    fun replaceNoteStudyBankQuestions(
+        context: Context,
+        semesterId: String,
+        noteId: String,
+        questions: List<StudyBankQuestion>
+    ): Boolean {
+        val db = getDbHelper(context) ?: return false
+        return runCatching {
+            db.replaceNoteStudyQuestions(semesterId, noteId, questions)
+            _studyRevision.value++
+            true
+        }.getOrDefault(false)
+    }
+
+    fun updateStudyBankReview(context: Context, id: String, reviewLevel: Int, nextDueDay: Long) {
+        getDbHelper(context)?.let { db ->
+            runCatching { db.updateStudyQuestionReview(id, reviewLevel, nextDueDay) }
+        }
+    }
+
+    fun updateStudyBankFlags(context: Context, id: String, starred: Boolean? = null, archived: Boolean? = null) {
+        getDbHelper(context)?.let { db ->
+            runCatching { db.updateStudyQuestionFlags(id, starred, archived) }
+        }
+    }
+
+    fun deleteStudyBankQuestion(context: Context, id: String) {
+        getDbHelper(context)?.let { db ->
+            runCatching { db.deleteStudyQuestion(id) }
+        }
     }
 
     fun searchNoteIds(context: Context, query: String, semesterId: String? = null): Set<String> {
@@ -815,18 +1064,20 @@ object AppRepository {
         val dbHits = getDbHelper(context)?.let { db ->
             runCatching { db.searchNoteIdsFts(clean, semesterId) }.getOrNull()
         }
-        if (dbHits != null && dbHits.isNotEmpty()) return dbHits
+        // Old SQLite projections can still contain pre-upgrade drafts. The payload is authoritative.
+        val visibleHits = dbHits.orEmpty().filterTo(mutableSetOf()) { findNoteById(it)?.isKnowledgeNote() == true }
+        if (visibleHits.isNotEmpty()) return visibleHits
 
         // 内存回退检索（含非 FTS 环境与单测兼容）
         return synchronized(repoLock) {
             val sems = if (semesterId != null) _semesters.value.filter { it.id == semesterId } else _semesters.value
             sems.flatMap { it.notes }
                 .filter { n ->
-                    n.courseName.contains(clean, ignoreCase = true) ||
+                    n.isKnowledgeNote() && (n.courseName.contains(clean, ignoreCase = true) ||
                         n.title.contains(clean, ignoreCase = true) ||
-                        n.summaryMarkdown.contains(clean, ignoreCase = true) ||
-                        n.lectureRecordMarkdown.contains(clean, ignoreCase = true) ||
-                        n.transcript.any { it.text.contains(clean, ignoreCase = true) }
+                        n.knowledgeSummary().contains(clean, ignoreCase = true) ||
+                        n.classAffairsMarkdown.contains(clean, ignoreCase = true) || n.lectureRecordMarkdown.contains(clean, ignoreCase = true) ||
+                        n.knowledgeTranscript().any { it.text.contains(clean, ignoreCase = true) })
                 }
                 .map { it.id }
                 .toSet()
@@ -837,12 +1088,39 @@ object AppRepository {
         synchronized(repoLock) {
             val filtered = _pendingJobs.value.filterNot { it.noteId == job.noteId }
             _pendingJobs.value = filtered + job
-            saveToDisk(context)
+            saveToDisk(context, markFullSync = false, forceJsonFallback = false)
         }
+    }
+
+    /** Call from IO: capture the new note and pending job together before WorkManager can run. */
+    internal fun persistRecordedTranscription(
+        context: Context,
+        semesterName: String,
+        note: ClassNote,
+        job: PendingTranscriptionJob
+    ): Boolean {
+        require(note.id == job.noteId)
+        synchronized(repoLock) {
+            addOrUpdateNoteInSemester(context, semesterName, note)
+            upsertPendingJob(context, job)
+        }
+        return performPersist(context.applicationContext, forceJsonFallback = false)
     }
 
     fun getPendingJob(noteId: String): PendingTranscriptionJob? = synchronized(repoLock) {
         _pendingJobs.value.find { it.noteId == noteId }
+    }
+
+    /** A stale worker cannot resurrect a removed or relocated audio job. */
+    internal fun changePendingAudioJob(
+        context: Context, noteId: String, audioPath: String, change: (PendingTranscriptionJob) -> PendingTranscriptionJob?
+    ): Boolean = synchronized(repoLock) {
+        val current = _pendingJobs.value.find { it.noteId == noteId && it.audioPath == audioPath }
+            ?: return@synchronized false
+        val next = change(current)
+        _pendingJobs.value = _pendingJobs.value.mapNotNull { if (it.noteId == noteId) next else it }
+        saveToDisk(context, markFullSync = false, forceJsonFallback = false)
+        true
     }
 
     fun removePendingJob(context: Context, noteId: String) {
@@ -850,7 +1128,7 @@ object AppRepository {
             val next = _pendingJobs.value.filterNot { it.noteId == noteId }
             if (next.size != _pendingJobs.value.size) {
                 _pendingJobs.value = next
-                saveToDisk(context)
+                saveToDisk(context, markFullSync = false, forceJsonFallback = false)
             }
         }
     }
@@ -863,6 +1141,10 @@ object AppRepository {
     ) {
         synchronized(repoLock) {
             val cleanNewCourse = newCourseName?.trim()?.takeIf { it.isNotBlank() }
+            _pendingJobs.value = _pendingJobs.value.map { job ->
+                if (job.audioPath == oldPath) job.copy(audioPath = newPath, courseName = cleanNewCourse ?: job.courseName)
+                else job
+            }
             _semesters.value = _semesters.value.map { sem ->
                 sem.copy(
                     notes = sem.notes.map { n ->
@@ -892,11 +1174,15 @@ object AppRepository {
             _settings.value = newSettings
             val curId = _activeSemesterId.value
             _semesters.value = _semesters.value.map {
-                if (it.id == curId) it.copy(currentWeek = newSettings.currentWeek, startDate = newSettings.semesterStartDate)
-                else it
+                if (it.id == curId &&
+                    (it.currentWeek != newSettings.currentWeek || it.startDate != newSettings.semesterStartDate)
+                ) {
+                    dirtySemesterIds.add(curId)
+                    it.copy(currentWeek = newSettings.currentWeek, startDate = newSettings.semesterStartDate)
+                } else it
             }
             syncDerivedFlows()
-            saveToDisk(context)
+            saveToDisk(context, immediate = false, markFullSync = false)
         }
         if (reschedule) {
             ClassAlarmScheduler.rescheduleAll(context)
@@ -905,7 +1191,18 @@ object AppRepository {
     }
 
     fun updateSlots(context: Context, newSlots: List<PeriodSlot>) {
-        updateActiveSemester(context) { it.copy(slots = newSlots) }
+        updateActiveSemester(context, reschedule = false) { it.copy(slots = newSlots) }
+    }
+
+    internal fun saveLecture(context: Context, lecture: OneTimeLecture) {
+        require(lecture.title.isNotBlank() && lecture.resolveTime() != null)
+        updateActiveSemester(context) { term ->
+            term.copy(lectures = term.lectures.filterNot { it.id == lecture.id } + lecture)
+        }
+    }
+
+    internal fun removeLecture(context: Context, id: String) {
+        updateActiveSemester(context) { term -> term.copy(lectures = term.lectures.filterNot { it.id == id }) }
     }
 
     fun restoreSampleData(context: Context) {
@@ -929,22 +1226,109 @@ object AppRepository {
     }
 
     // ==================== JSON / SQLite 序列化 & 旧版迁移 ====================
-    private fun saveToDisk(context: Context) {
+    private fun saveToDisk(
+        context: Context,
+        immediate: Boolean = true,
+        markFullSync: Boolean = true,
+        forceJsonFallback: Boolean = immediate
+    ) {
+        val appCtx = context.applicationContext ?: context
         synchronized(repoLock) {
-            val settingsJson = settingsToJson(_settings.value).toString()
-            val jobsJson = pendingJobsToJson(_pendingJobs.value).toString()
-            runCatching {
-                getDbHelper(context)?.saveSnapshot(
-                    activeSemesterId = _activeSemesterId.value,
-                    settingsJson = settingsJson,
-                    semesters = _semesters.value,
-                    semesterJsonSerializer = { sem -> semesterToJson(sem, includeNotes = false).toString() },
-                    noteJsonSerializer = { note -> noteToJson(note).toString() },
-                    pendingJobsJson = jobsJson
-                )
+            if (markFullSync) {
+                needsFullDbSync = true
             }
-            val root = buildRootJson()
-            saveJsonAtomically(context.filesDir, FILE_NAME, root.toString())
+            pendingSaveFuture?.cancel(false)
+            val delayMs = if (immediate) 0L else SAVE_DEBOUNCE_MS
+            pendingSaveFuture = persistExecutor.schedule({
+                performPersist(appCtx, forceJsonFallback = forceJsonFallback)
+            }, delayMs, TimeUnit.MILLISECONDS)
+        }
+    }
+
+    private fun performPersist(appCtx: Context, forceJsonFallback: Boolean): Boolean {
+        synchronized(persistLock) {
+            val snapActiveId: String
+            val snapSettings: AppSettings
+            val snapSemesters: List<SemesterData>
+            val snapJobs: List<PendingTranscriptionJob>
+            val snapDirtyNotes: List<Triple<String, ClassNote, Int>>
+            val snapDirtySemesters: List<Pair<Int, SemesterData>>
+            val fullSync: Boolean
+            synchronized(repoLock) {
+                snapActiveId = _activeSemesterId.value
+                snapSettings = _settings.value
+                snapSemesters = _semesters.value
+                snapJobs = _pendingJobs.value
+                snapDirtyNotes = dirtyNotesForDb.values.toList()
+                dirtyNotesForDb.clear()
+                snapDirtySemesters = snapSemesters.mapIndexedNotNull { index, semester ->
+                    if (semester.id in dirtySemesterIds) index to semester else null
+                }
+                dirtySemesterIds.clear()
+                fullSync = needsFullDbSync
+                needsFullDbSync = false
+            }
+
+            val settingsJson = settingsToJson(snapSettings).toString()
+            val jobsJson = pendingJobsToJson(snapJobs).toString()
+            var dbFailedMessage: String? = null
+            val helper = getDbHelper(appCtx)
+            if (helper != null) {
+                val dbRes = runCatching {
+                    if (fullSync || !helper.hasData()) {
+                        helper.saveSnapshot(
+                            activeSemesterId = snapActiveId,
+                            settingsJson = settingsJson,
+                            semesters = snapSemesters,
+                            semesterJsonSerializer = { sem -> semesterToJson(sem, includeNotes = false).toString() },
+                            noteJsonSerializer = { note -> noteToJson(note).toString() },
+                            pendingJobsJson = jobsJson
+                        )
+                    } else {
+                        helper.upsertIncremental(
+                            activeSemesterId = snapActiveId,
+                            settingsJson = settingsJson,
+                            dirtyNotes = snapDirtyNotes,
+                            dirtySemesters = snapDirtySemesters,
+                            semesterJsonSerializer = { sem -> semesterToJson(sem, includeNotes = false).toString() },
+                            noteJsonSerializer = { note -> noteToJson(note).toString() },
+                            pendingJobsJson = jobsJson
+                        )
+                    }
+                }
+                dbRes.onFailure { err ->
+                    synchronized(repoLock) {
+                        needsFullDbSync = true
+                    }
+                    dbFailedMessage = "本地数据库写入失败（${err.message ?: "请检查设备存储空间"}），请及时在知识库导出备份。"
+                }
+            }
+
+            val now = System.currentTimeMillis()
+            val shouldWriteJson = helper == null || dbFailedMessage != null || forceJsonFallback || fullSync ||
+                (now - lastJsonFallbackWriteMs >= JSON_FALLBACK_INTERVAL_MS)
+            var jsonFailedMessage: String? = null
+            if (shouldWriteJson) {
+                val jsonRes = runCatching {
+                    val root = JSONObject().apply {
+                        put("version", 3)
+                        put("activeSemesterId", snapActiveId)
+                        put("settings", settingsToJson(snapSettings))
+                        put("pendingJobs", pendingJobsToJson(snapJobs))
+                        put("semesters", JSONArray().apply {
+                            snapSemesters.forEach { put(semesterToJson(it)) }
+                        })
+                    }
+                    saveJsonAtomically(appCtx.filesDir, FILE_NAME, root.toString())
+                    lastJsonFallbackWriteMs = now
+                }
+                jsonRes.onFailure { err ->
+                    jsonFailedMessage = "本地备份文件写入失败（${err.message ?: "请检查设备存储空间"}）。"
+                }
+            }
+
+            _storageErrorMessage.value = dbFailedMessage ?: jsonFailedMessage
+            return if (helper == null) shouldWriteJson && jsonFailedMessage == null else dbFailedMessage == null
         }
     }
 
@@ -1075,7 +1459,7 @@ object AppRepository {
         PeriodSlot("11", "第 11 节", "21:10", "21:55")
     )
 
-    private fun semesterToJson(s: SemesterData, includeNotes: Boolean = true) = JSONObject().apply {
+    internal fun semesterToJson(s: SemesterData, includeNotes: Boolean = true) = JSONObject().apply {
         put("id", s.id)
         put("name", s.name)
         put("termCode", s.termCode)
@@ -1084,6 +1468,12 @@ object AppRepository {
         put("slots", JSONArray().apply { s.slots.forEach { put(slotToJson(it)) } })
         put("courses", JSONArray().apply { s.courses.forEach { put(courseToJson(it)) } })
         put("unscheduled", JSONArray().apply { s.unscheduledCourses.forEach { put(unscheduledToJson(it)) } })
+        if (s.lectures.isNotEmpty()) put("lectures", JSONArray().apply {
+            s.lectures.forEach { lecture -> put(JSONObject().apply {
+                put("id", lecture.id); put("title", lecture.title); put("date", lecture.date)
+                put("startTime", lecture.startTime); put("endTime", lecture.endTime); put("reminder", lecture.reminder)
+            }) }
+        })
         if (s.courseStudySessions.isNotEmpty()) {
             put("courseStudySessions", JSONObject().apply {
                 s.courseStudySessions.forEach { (courseKey, sessList) ->
@@ -1101,7 +1491,7 @@ object AppRepository {
         }
     }
 
-    private fun jsonToSemester(o: JSONObject): SemesterData {
+    internal fun jsonToSemester(o: JSONObject): SemesterData {
         val rawSlots = o.optJSONArray("slots")?.let { arr ->
             (0 until arr.length()).map { jsonToSlot(arr.getJSONObject(it)) }
         } ?: emptyList()
@@ -1118,6 +1508,13 @@ object AppRepository {
         val deletedNotes = o.optJSONArray("deletedNotes")?.let { arr ->
             (0 until arr.length()).map { jsonToNote(arr.getJSONObject(it)) }
         } ?: emptyList()
+        val lectureArray = o.optJSONArray("lectures") ?: JSONArray()
+        val lectures = (0 until lectureArray.length()).mapNotNull { idx ->
+            val item = lectureArray.optJSONObject(idx) ?: return@mapNotNull null
+            OneTimeLecture(item.optString("id"), item.optString("title"), item.optString("date"),
+                item.optString("startTime"), item.optString("endTime"), item.optBoolean("reminder", true))
+                .takeIf { it.id.isNotBlank() && it.title.isNotBlank() && it.resolveTime() != null }
+        }
         val courseStudyObj = o.optJSONObject("courseStudySessions")
         val courseStudySessions = buildMap {
             if (courseStudyObj != null) {
@@ -1145,7 +1542,8 @@ object AppRepository {
             unscheduledCourses = unscheduled,
             notes = notes,
             deletedNotes = deletedNotes,
-            courseStudySessions = courseStudySessions
+            courseStudySessions = courseStudySessions,
+            lectures = lectures
         )
     }
 
@@ -1158,6 +1556,8 @@ object AppRepository {
         put("visionBaseUrl", s.visionBaseUrl)
         put("visionApiKey", s.visionApiKey)
         put("tavilyApiKey", s.tavilyApiKey)
+        put("preferTavilyWhenConfigured", s.preferTavilyWhenConfigured)
+        put("webSearchPolicyVersion", s.webSearchPolicyVersion)
         put("summaryPrompt", s.summaryPrompt)
         put("asrProvider", s.asrProvider)
         put("asrEngineMode", s.asrEngineMode)
@@ -1178,14 +1578,26 @@ object AppRepository {
         put("currentWeek", s.currentWeek)
         put("holidayDates", JSONArray().apply { s.holidayDates.sorted().forEach { put(it) } })
         put("mergeConsecutiveClasses", s.mergeConsecutiveClasses)
+        put("overtimeGraceMinutes", s.overtimeGraceMinutes)
         put("autoAdvanceWeek", s.autoAdvanceWeek)
         put("autoResumeBreakEnabled", s.autoResumeBreakEnabled)
         put("autoResumeVibrate", s.autoResumeVibrate)
         put("recordingAudioSource", s.recordingAudioSource)
+        put("includeSavedRecorderQa", s.includeSavedRecorderQa)
+        put("localAsrLanguage", s.localAsrLanguage)
         put("audioEnhanceEnabled", s.audioEnhanceEnabled)
         put("audioBitrateKbps", s.audioBitrateKbps)
+        put("uiAccent", s.uiAccent)
+        put("matchHomeIcon", s.matchHomeIcon)
         put("uiThemeMode", s.uiThemeMode)
+        put("uiOledDark", s.uiOledDark)
+        put("readingPaperTone", s.readingPaperTone)
         put("noteHighlightColorHex", s.noteHighlightColorHex)
+        put("readingFontScale", s.readingFontScale.toDouble())
+        put("readingFontFamily", s.readingFontFamily)
+        put("readingLineHeightMode", s.readingLineHeightMode)
+        put("readingPageWidthMode", s.readingPageWidthMode)
+        put("readingHighlightStyle", s.readingHighlightStyle)
         put("remoteCameraMode", s.remoteCameraMode)
         put("remoteCameraHost", s.remoteCameraHost)
         put("remoteCameraPort", s.remoteCameraPort)
@@ -1195,6 +1607,12 @@ object AppRepository {
         put("remoteCameraBtName", s.remoteCameraBtName)
         put("companionPrompt", s.companionPrompt)
         put("floatingPrompt", s.floatingPrompt)
+        put("recordPrompt", s.recordPrompt)
+        put("studyQuestionPrompt", s.studyQuestionPrompt)
+        put("studyClozeWordBankDefault", s.studyClozeWordBankDefault)
+        put("studyShowClozeHint", s.studyShowClozeHint)
+        put("studyAutoGenerate", s.studyAutoGenerate)
+        put("studyAutoAdvanceChoice", s.studyAutoAdvanceChoice)
         put("promptCatalogVersion", s.promptCatalogVersion)
         put("enableChartDsl", s.enableChartDsl)
         put("enableMindmapDsl", s.enableMindmapDsl)
@@ -1207,6 +1625,8 @@ object AppRepository {
                     put("summaryPrompt", p.summaryPrompt)
                     put("companionPrompt", p.companionPrompt)
                     put("floatingPrompt", p.floatingPrompt)
+                    put("studyQuestionPrompt", p.studyQuestionPrompt)
+                    put("recordPrompt", p.recordPrompt)
                 })
             }
         })
@@ -1240,6 +1660,10 @@ object AppRepository {
         val migratedChunkSec = if (rawChunkSec <= 15) 60 else rawChunkSec.coerceIn(20, 180)
         val rawPrompt = o.optString("summaryPrompt", PromptDefaults.DEFAULT_SUMMARY_PROMPT)
         val rawCatalogVersion = o.optInt("promptCatalogVersion", 1)
+        val rawWebPolicyVersion = o.optInt("webSearchPolicyVersion", 1)
+        val rawPreferTavily = o.optBoolean("preferTavilyWhenConfigured", false)
+        // v1 -> v2 兼容迁移：旧配置未记录 webSearchPolicyVersion（或曾误持久化 preferTavilyWhenConfigured=true）时，统一迁回原生联网优先
+        val migratedPreferTavily = if (rawWebPolicyVersion < 2) false else rawPreferTavily
         val holidayArr = o.optJSONArray("holidayDates")
         val holidays = if (holidayArr != null) {
             (0 until holidayArr.length()).mapNotNull { holidayArr.optString(it).takeIf { d -> d.isNotBlank() } }.toSet()
@@ -1281,9 +1705,12 @@ object AppRepository {
                         .ifBlank { PromptDefaults.DEFAULT_SUMMARY_PROMPT },
                     companionPrompt = p.optString("companionPrompt", PromptDefaults.DEFAULT_COMPANION_PROMPT)
                         .ifBlank { PromptDefaults.DEFAULT_COMPANION_PROMPT },
+                    studyQuestionPrompt = p.optString("studyQuestionPrompt").ifBlank { PromptDefaults.DEFAULT_STUDY_QUESTION_PROMPT },
                     floatingPrompt = p.optString("floatingPrompt", PromptDefaults.DEFAULT_FLOATING_PROMPT)
                         .ifBlank { PromptDefaults.DEFAULT_FLOATING_PROMPT },
-                    builtIn = false
+                    builtIn = false,
+                    recordPrompt = p.optString("recordPrompt", PromptDefaults.DEFAULT_RECORD_PROMPT)
+                        .ifBlank { PromptDefaults.DEFAULT_RECORD_PROMPT }
                 )
             }
         } else emptyList()
@@ -1296,9 +1723,19 @@ object AppRepository {
             visionBaseUrl = o.optString("visionBaseUrl", ""),
             visionApiKey = o.optString("visionApiKey", ""),
             tavilyApiKey = o.optString("tavilyApiKey", ""),
+            preferTavilyWhenConfigured = migratedPreferTavily,
+            webSearchPolicyVersion = 2,
             summaryPrompt = rawPrompt,
             companionPrompt = o.optString("companionPrompt", PromptDefaults.DEFAULT_COMPANION_PROMPT),
             floatingPrompt = o.optString("floatingPrompt", PromptDefaults.DEFAULT_FLOATING_PROMPT),
+            recordPrompt = o.optString("recordPrompt", PromptDefaults.DEFAULT_RECORD_PROMPT)
+                .ifBlank { PromptDefaults.DEFAULT_RECORD_PROMPT },
+            studyQuestionPrompt = o.optString("studyQuestionPrompt", PromptDefaults.DEFAULT_STUDY_QUESTION_PROMPT)
+                .ifBlank { PromptDefaults.DEFAULT_STUDY_QUESTION_PROMPT },
+            studyClozeWordBankDefault = o.optBoolean("studyClozeWordBankDefault", false),
+            studyShowClozeHint = o.optBoolean("studyShowClozeHint", false),
+            studyAutoGenerate = o.optBoolean("studyAutoGenerate", false),
+            studyAutoAdvanceChoice = o.optBoolean("studyAutoAdvanceChoice", false),
             promptCatalogVersion = rawCatalogVersion,
             enableChartDsl = o.optBoolean("enableChartDsl", true),
             enableMindmapDsl = o.optBoolean("enableMindmapDsl", false),
@@ -1323,6 +1760,7 @@ object AppRepository {
             currentWeek = o.optInt("currentWeek", 13),
             holidayDates = holidays,
             mergeConsecutiveClasses = o.optBoolean("mergeConsecutiveClasses", true),
+            overtimeGraceMinutes = o.optInt("overtimeGraceMinutes", 5).coerceIn(0, 15),
             autoAdvanceWeek = o.optBoolean("autoAdvanceWeek", true),
             autoResumeBreakEnabled = o.optBoolean("autoResumeBreakEnabled", true),
             autoResumeVibrate = o.optBoolean("autoResumeVibrate", true),
@@ -1331,12 +1769,43 @@ object AppRepository {
             recordingAudioSource = o.optString("recordingAudioSource", "classroom_far")
                 .takeIf { it in setOf("classroom_far", "voice_recognition", "unprocessed") }
                 ?: "classroom_far",
+            includeSavedRecorderQa = o.optBoolean("includeSavedRecorderQa", false),
+            localAsrLanguage = o.optString("localAsrLanguage", "auto"),
             audioEnhanceEnabled = o.optBoolean("audioEnhanceEnabled", true),
             audioBitrateKbps = o.optInt("audioBitrateKbps", 64).coerceIn(32, 128),
-            uiThemeMode = o.optString("uiThemeMode", "system")
-                .takeIf { it in setOf("system", "light", "warm", "dark") }
-                ?: "system",
+            uiAccent = o.optString("uiAccent","松石青"),
+            matchHomeIcon = o.optBoolean("matchHomeIcon", false),
+            uiThemeMode = o.optString("uiThemeMode", "system").let { raw ->
+                when (raw) {
+                    "warm" -> "light"
+                    "system", "light", "dark" -> raw
+                    else -> "system"
+                }
+            },
+            uiOledDark = o.optBoolean("uiOledDark", false),
+            readingPaperTone = when {
+                o.has("readingPaperTone") -> o.optString("readingPaperTone", "system")
+                o.optString("uiThemeMode", "system") == "warm" -> "warm"
+                else -> "system"
+            }.takeIf { it in setOf("system", "warm", "sage") } ?: "system",
             noteHighlightColorHex = o.optString("noteHighlightColorHex", ""),
+            readingFontScale = o.optDouble("readingFontScale", 1.0)
+                .toFloat()
+                .takeIf { it.isFinite() }
+                ?.coerceIn(0.85f, 1.25f)
+                ?: 1.0f,
+            readingFontFamily = o.optString("readingFontFamily", "sans")
+                .takeIf { it in setOf("sans", "serif") }
+                ?: "sans",
+            readingLineHeightMode = o.optString("readingLineHeightMode", "balanced")
+                .takeIf { it in setOf("compact", "balanced", "relaxed") }
+                ?: "balanced",
+            readingPageWidthMode = o.optString("readingPageWidthMode", "standard")
+                .takeIf { it in setOf("focused", "standard", "wide") }
+                ?: "standard",
+            readingHighlightStyle = o.optString("readingHighlightStyle", "accent")
+                .takeIf { it in setOf("accent", "marker", "underline") }
+                ?: "accent",
             remoteCameraMode = o.optString("remoteCameraMode", "")
                 .takeIf { it in setOf("wifi", "bluetooth") }
                 ?: if (o.optString("remoteCameraHost", "").isBlank() && o.optString("remoteCameraBtAddress", "").isNotBlank()) "bluetooth" else "wifi",
@@ -1347,7 +1816,7 @@ object AppRepository {
             remoteCameraBtAddress = o.optString("remoteCameraBtAddress", ""),
             remoteCameraBtName = o.optString("remoteCameraBtName", "")
         )
-        return PromptDefaults.migratePromptSettingsToV2(loaded)
+        return PromptDefaults.migratePromptSettings(loaded)
     }
 
     private fun slotToJson(p: PeriodSlot) = JSONObject().apply {
@@ -1394,9 +1863,9 @@ object AppRepository {
             (slotNums.last() - slotNums.first() + 1) * spanSlots
         } else {
             2 * spanSlots
-        }.coerceIn(1, 11)
-        val startNode = o.optInt("startNode", fallbackStart).coerceIn(1, 11)
-        val step = o.optInt("step", fallbackStep).coerceIn(1, 11)
+        }.coerceIn(1, 20)
+        val startNode = o.optInt("startNode", fallbackStart).coerceIn(1, 20)
+        val step = o.optInt("step", fallbackStep).coerceIn(1, 20)
         return CourseItem(
             id = o.optString("id", UUID.randomUUID().toString().take(8)),
             name = o.optString("name"),
@@ -1444,6 +1913,9 @@ object AppRepository {
         put("usedThinking", qa.usedThinking)
         put("statusLine", qa.statusLine)
         if (qa.reasoningMarkdown.isNotBlank()) put("reasoningMarkdown", qa.reasoningMarkdown)
+        put("savedInRecorder", qa.savedInRecorder)
+        qa.sourceNoteIds?.let { put("sourceNoteIds", JSONArray(it)) }
+        qa.answerModelLabel?.let { put("answerModelLabel", it) }
         put("answerMarkdown", qa.answerMarkdown)
         put("citations", JSONArray().apply {
             qa.citations.forEach { c ->
@@ -1477,6 +1949,9 @@ object AppRepository {
             usedThinking = q.optBoolean("usedThinking", false),
             statusLine = q.optString("statusLine", "已保存"),
             reasoningMarkdown = q.optString("reasoningMarkdown"),
+            savedInRecorder = q.optBoolean("savedInRecorder", false),
+            sourceNoteIds = q.optJSONArray("sourceNoteIds")?.let { ids -> List(ids.length()) { ids.optString(it) } },
+            answerModelLabel = com.kejipad.app.ai.cleanAnswerModelText(q.opt("answerModelLabel") as? String),
             answerMarkdown = q.optString("answerMarkdown"),
             citations = citations,
             serverToolCallsJson = q.optString("serverToolCallsJson").takeIf { it.isNotBlank() && it != "null" },
@@ -1491,6 +1966,8 @@ object AppRepository {
         put("id", s.id)
         put("title", s.title)
         put("createdAtText", s.createdAtText)
+        put("pinned", s.pinned)
+        s.sources?.let { put("sources", JSONArray(it)) }
         put("turns", JSONArray().apply {
             s.turns.forEach { qa -> put(qaEntryToJson(qa)) }
         })
@@ -1506,14 +1983,17 @@ object AppRepository {
             id = so.optString("id", UUID.randomUUID().toString().take(8)),
             title = so.optString("title", turns.first().question.take(24)).ifBlank { "陪学记录" },
             createdAtText = so.optString("createdAtText", ""),
-            turns = turns
+            turns = turns,
+            pinned = so.optBoolean("pinned"),
+            sources = so.optJSONArray("sources")?.let { ids -> List(ids.length()) { ids.optString(it) } }
         )
     }
 
-    private fun noteToJson(n: ClassNote) = JSONObject().apply {
+    internal fun noteToJson(n: ClassNote) = JSONObject().apply {
         put("id", n.id); put("courseName", n.courseName); put("title", n.title)
         put("createdAtText", n.createdAtText); put("room", n.room); put("audioPath", n.audioPath)
         put("durationSec", n.durationSec); put("sizeMb", n.sizeMb); put("status", n.status)
+        put("classAffairsMarkdown", n.classAffairsMarkdown)
         put("metricsText", n.metricsText); put("summaryMarkdown", n.summaryMarkdown)
         if (n.lectureRecordMarkdown.isNotBlank()) put("lectureRecordMarkdown", n.lectureRecordMarkdown)
         put("anchors", JSONArray().apply {
@@ -1557,7 +2037,11 @@ object AppRepository {
                 }
             })
         }
+        put("scheduleCourseId", n.scheduleCourseId)
+        put("lessonDate", n.lessonDate)
         if (n.deletedAtMillis > 0L) put("deletedAtMillis", n.deletedAtMillis)
+        n.recordingKnowledge?.let { put("recordingKnowledge", it.name) }
+        if (n.savedAtMillis > 0L) put("savedAtMillis", n.savedAtMillis)
     }
 
     internal fun jsonToNote(o: JSONObject): ClassNote {
@@ -1613,13 +2097,19 @@ object AppRepository {
             id = o.optString("id"), courseName = o.optString("courseName"), title = o.optString("title"),
             createdAtText = o.optString("createdAtText"), room = o.optString("room"), audioPath = o.optString("audioPath"),
             durationSec = o.optInt("durationSec"), sizeMb = o.optString("sizeMb"), status = o.optString("status"),
+            classAffairsMarkdown = o.optString("classAffairsMarkdown"),
             metricsText = o.optString("metricsText"), summaryMarkdown = o.optString("summaryMarkdown"),
             lectureRecordMarkdown = o.optString("lectureRecordMarkdown", ""),
             anchors = anchors, transcript = trans, aiQaRecords = qaRecords, aiStudySessions = sessions,
             attachments = attachments,
             recordedSpans = recordedSpans,
-            deletedAtMillis = o.optLong("deletedAtMillis", 0L)
-        )
+            scheduleCourseId = o.optString("scheduleCourseId", ""),
+            lessonDate = o.optString("lessonDate", ""),
+            deletedAtMillis = o.optLong("deletedAtMillis", 0L),
+            recordingKnowledge = com.kejipad.app.model.RecordingKnowledge.entries
+                .firstOrNull { it.name == o.optString("recordingKnowledge") },
+            savedAtMillis = o.optLong("savedAtMillis", 0L)
+        ).organized()
     }
 
     private fun pendingJobsToJson(jobs: List<PendingTranscriptionJob>): JSONArray = JSONArray().apply {

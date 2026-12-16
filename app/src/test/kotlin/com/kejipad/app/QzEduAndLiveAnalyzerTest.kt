@@ -290,7 +290,7 @@ class QzEduAndLiveAnalyzerTest {
     }
 
     @Test
-    fun genericCalloutLeadMergesAndUpgradesWithSubsequentRealQuestions() {
+    fun automaticQuestionsRemainOnlyInTranscript() {
         RecordingSessionManager.beginSession(
             courseId = "c_plan",
             courseName = "国土空间规划原理",
@@ -319,15 +319,10 @@ class QzEduAndLiveAnalyzerTest {
             paragraphText = "是如何给共同的规划来划定章节的？有没有同学可以回答一下？",
             keyAnchors = listOf(ExtractedKeyAnchor(34, "是如何给共同的规划来划定章节的？", LiveFeedType.QUESTION))
         )
-        RecordingSessionManager.promoteDelayedQuestion(40, "国土空间规划一般包含哪几个方面呢？")
-
-        val questions = RecordingSessionManager.state.value.liveFeed.filter { it.type == LiveFeedType.QUESTION }
-        assertEquals(1, questions.size)
-        val mergedText = questions.first().text
-        assertTrue(mergedText.contains("国土空间规划原理这本书"))
-        assertTrue(mergedText.contains("划定章节"))
-        assertTrue(mergedText.contains("一般包含哪几个方面"))
-        assertFalse(mergedText.contains("有没有同学可以回答一下上节课"))
+        val state = RecordingSessionManager.state.value
+        assertTrue(state.liveFeed.none { it.type == LiveFeedType.QUESTION || it.type == LiveFeedType.HIGHLIGHT })
+        assertTrue(state.liveFeed.any { it.text.contains("划定章节") })
+        assertTrue(state.bookmarks.isEmpty())
     }
 
     @Test

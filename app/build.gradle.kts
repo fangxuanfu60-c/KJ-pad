@@ -1,7 +1,16 @@
+import java.util.Properties
+
 plugins {
   alias(libs.plugins.android.application)
   alias(libs.plugins.compose.compiler)
   alias(libs.plugins.kotlin.serialization)
+}
+
+val keystorePropsFile = rootProject.file("keystore.properties")
+val keystoreProps = Properties().apply {
+  if (keystorePropsFile.exists()) {
+    keystorePropsFile.inputStream().use { load(it) }
+  }
 }
 
 android {
@@ -13,16 +22,44 @@ android {
     targetSdk = 35
     versionCode = 1
     versionName = "1.0.0"
+    testInstrumentationRunner = "androidx.test.runner.AndroidJUnitRunner"
     ndk {
       abiFilters += listOf("arm64-v8a", "armeabi-v7a")
     }
   }
 
+  signingConfigs {
+    if (keystorePropsFile.exists()) {
+      create("release") {
+        val sf = keystoreProps.getProperty("storeFile")?.trim().orEmpty()
+        if (sf.isNotEmpty()) {
+          storeFile = rootProject.file(sf)
+        }
+        storePassword = keystoreProps.getProperty("storePassword")
+        keyAlias = keystoreProps.getProperty("keyAlias")
+        keyPassword = keystoreProps.getProperty("keyPassword")
+      }
+    }
+  }
+
   buildTypes {
+    if (providers.gradleProperty("kejiTutorFixture").orNull == "true") {
+      create("tutorFixture") {
+        initWith(getByName("debug"))
+        applicationIdSuffix = ".tutorfixture"
+        matchingFallbacks += listOf("debug")
+      }
+    }
     release {
       isMinifyEnabled = true
       isShrinkResources = true
+      signingConfigs.findByName("release")?.let { signingConfig = it }
       proguardFiles(getDefaultProguardFile("proguard-android-optimize.txt"), "proguard-rules.pro")
+    }
+    create("fast") {
+      initWith(getByName("release"))
+      signingConfig = signingConfigs.getByName("debug")
+      matchingFallbacks += listOf("release")
     }
   }
   compileOptions {

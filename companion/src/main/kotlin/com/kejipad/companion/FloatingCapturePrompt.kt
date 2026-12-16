@@ -42,9 +42,9 @@ object FloatingCapturePrompt {
                 orientation = LinearLayout.VERTICAL
                 setPadding(dp(20), dp(18), dp(20), dp(18))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#0F172A"))
+                    setColor(Color.parseColor("#172424"))
                     cornerRadius = dp(22).toFloat()
-                    setStroke(dp(1), Color.parseColor("#38BDF8"))
+                    setStroke(dp(1), Color.parseColor("#355653"))
                 }
                 elevation = dp(12).toFloat()
             }
@@ -63,8 +63,8 @@ object FloatingCapturePrompt {
                 marginEnd = dp(8)
             })
             val badgeText = TextView(app).apply {
-                text = "课记拍照助手 · 跨屏协同"
-                setTextColor(Color.parseColor("#93C5FD"))
+                text = "课记随拍 · 跨屏协同"
+                setTextColor(Color.parseColor("#92E3D6"))
                 setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
                 setTypeface(null, Typeface.BOLD)
             }
@@ -101,7 +101,7 @@ object FloatingCapturePrompt {
                 setTypeface(null, Typeface.BOLD)
                 setPadding(dp(12), dp(12), dp(12), dp(12))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#1E293B"))
+                    setColor(Color.parseColor("#233433"))
                     cornerRadius = dp(12).toFloat()
                     setStroke(dp(1), Color.parseColor("#475569"))
                 }
@@ -125,7 +125,7 @@ object FloatingCapturePrompt {
                 setTypeface(null, Typeface.BOLD)
                 setPadding(dp(12), dp(12), dp(12), dp(12))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#2563EB"))
+                    setColor(Color.parseColor("#087F78"))
                     cornerRadius = dp(12).toFloat()
                 }
                 setOnClickListener {
@@ -183,9 +183,9 @@ object FloatingCapturePrompt {
                 gravity = Gravity.CENTER_VERTICAL
                 setPadding(dp(16), dp(12), dp(12), dp(12))
                 background = GradientDrawable().apply {
-                    setColor(Color.parseColor("#0F172A"))
+                    setColor(Color.parseColor("#172424"))
                     cornerRadius = dp(999).toFloat()
-                    setStroke(dp(1), Color.parseColor("#38BDF8"))
+                    setStroke(dp(1), Color.parseColor("#355653"))
                 }
                 elevation = dp(12).toFloat()
             }

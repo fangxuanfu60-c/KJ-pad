@@ -1,0 +1,9 @@
+<resources>
+    <color name="widget_paper">#202724</color>
+    <color name="widget_ink">#EDF5EF</color>
+    <color name="widget_muted">#B5C6BD</color>
+    <color name="widget_accent">#78D8BC</color>
+    <color name="widget_action_surface">#283B34</color>
+    <color name="widget_recording">#F4A29A</color>
+    <color name="widget_paused">#EAC174</color>
+</resources>

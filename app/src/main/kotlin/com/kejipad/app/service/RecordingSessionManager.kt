@@ -65,6 +65,8 @@ data class RecordingUiState(
     val scheduleDesc: String = "准备就绪（下课自动停止并提交处理）",
     val elapsedSec: Int = 0,
     val plannedDurationSec: Int = 5400,
+    val audioLevel: Float = 0f,
+    val consecutiveQuietSec: Int = 0,
     val plannedStopAtMillis: Long = 0L,
     val wallNowMillis: Long = 0L,
     val currentAudioPath: String = "",
@@ -83,7 +85,7 @@ data class RecordingUiState(
     val livePartialText: String = "",
     val livePartialSec: Int = 0,
     val liveTranscriptActive: Boolean = true,
-    val liveStatusHint: String = "实时听讲已就绪（秒级出字，并自动拦截课堂设问干扰）",
+    val liveStatusHint: String = "实时字幕已就绪",
     val breakSummaryMarkdown: String = "",
     val breakSummaryUpdatedAtText: String = "",
     val isGeneratingBreakSummary: Boolean = false,
@@ -114,7 +116,14 @@ object RecordingSessionManager {
     private var manualCutJob: Job? = null
     @Volatile
     private var manualCutSeq: Long = 0L
+    @Volatile
+    private var cachedAppContext: Context? = null
+    @Volatile
+    private var lastMeterPushMs: Long = 0L
+    @Volatile
+    private var peakInMeterWindow: Int = 0
     private val slideVisionJobs = ConcurrentHashMap<String, Job>()
+    private val archivedChatSourcePaths = ConcurrentHashMap<String, String>()
 
     fun beginSession(
         courseId: String,
@@ -136,6 +145,7 @@ object RecordingSessionManager {
         manualCutSeq++
         slideVisionJobs.values.forEach { it.cancel() }
         slideVisionJobs.clear()
+        archivedChatSourcePaths.clear()
         _state.update { cur ->
             RecordingUiState(
                 isRecording = true,
@@ -217,6 +227,8 @@ object RecordingSessionManager {
                 cur.copy(
                     isPaused = true,
                     wallNowMillis = nowMillis,
+                    audioLevel = 0f,
+                    consecutiveQuietSec = 0,
                     recordedSpans = sealedSpans,
                     activeSpanWallStartMs = 0L,
                     nextAutoResumeAtMillis = resumeAtMillis,
@@ -273,7 +285,41 @@ object RecordingSessionManager {
     }
 
     fun tickSecond(nowMillis: Long = System.currentTimeMillis()) {
-        _state.update { it.copy(elapsedSec = it.elapsedSec + 1, wallNowMillis = nowMillis) }
+        _state.update { cur ->
+            val nextQuietSec = if (!cur.isPaused && cur.audioLevel < 0.03f) {
+                cur.consecutiveQuietSec + 1
+            } else {
+                0
+            }
+            cur.copy(
+                elapsedSec = cur.elapsedSec + 1,
+                wallNowMillis = nowMillis,
+                consecutiveQuietSec = nextQuietSec
+            )
+        }
+    }
+
+    fun normalizePcmPeakToLevel(peakAbs: Int): Float {
+        if (peakAbs <= 80) return 0f
+        val linear = ((peakAbs - 80) / 14_000f).coerceIn(0f, 1f)
+        return kotlin.math.sqrt(linear.toDouble()).toFloat().coerceIn(0f, 1f)
+    }
+
+    fun reportPcmPeak(peakAbs: Int, nowMillis: Long = System.currentTimeMillis()) {
+        if (peakAbs > peakInMeterWindow) {
+            peakInMeterWindow = peakAbs
+        }
+        if (nowMillis - lastMeterPushMs < 100L) return
+        val level = normalizePcmPeakToLevel(peakInMeterWindow)
+        lastMeterPushMs = nowMillis
+        peakInMeterWindow = 0
+        _state.update { cur ->
+            if (!cur.isRecording || cur.isPaused) cur
+            else cur.copy(
+                audioLevel = level,
+                consecutiveQuietSec = if (level >= 0.03f) 0 else cur.consecutiveQuietSec
+            )
+        }
     }
 
     fun tickWallClock(nowMillis: Long = System.currentTimeMillis()) {
@@ -316,13 +362,14 @@ object RecordingSessionManager {
         caption: String = "",
         wallTakenMillis: Long = System.currentTimeMillis(),
         timeSourceTag: String = "随堂抓拍",
-        autoAnalyzeVision: Boolean = true
+        autoAnalyzeVision: Boolean = true,
+        timeOverride: Int? = null
     ): String {
         val nowLabel = java.text.SimpleDateFormat("HH:mm", java.util.Locale.CHINA)
             .format(java.util.Date(if (wallTakenMillis > 0L) wallTakenMillis else System.currentTimeMillis()))
         val newId = "att_${UUID.randomUUID().toString().take(8)}"
         _state.update { cur ->
-            val sec = cur.elapsedSec
+            val sec = timeOverride ?: cur.elapsedSec
             val att = SlideAttachment(
                 id = newId,
                 timeSec = sec,
@@ -352,6 +399,8 @@ object RecordingSessionManager {
         context: Context,
         uris: List<Uri>,
         defaultSourceTag: String,
+        targetSession: RecordingUiState? = null,
+        phoneTime: Long = 0L,
         onFinallyReleasePermissions: () -> Unit = {},
         onCompleted: (savedCount: Int, lastAnchorSec: Int, errorMsg: String?) -> Unit = { _, _, _ -> }
     ) {
@@ -360,7 +409,7 @@ object RecordingSessionManager {
             onCompleted(0, 0, "未检测到可导入的图片")
             return
         }
-        val curSnap = _state.value
+        val curSnap = targetSession ?: _state.value
         if (!curSnap.isRecording) {
             runCatching { onFinallyReleasePermissions() }
             onCompleted(0, 0, "请先开始录音再导入课堂图片")
@@ -368,6 +417,7 @@ object RecordingSessionManager {
         }
 
         val appCtx = context.applicationContext
+        cachedAppContext = appCtx
         val semesterName = AppRepository.activeSemester.value.name
         val courseName = curSnap.courseName.ifBlank { "课堂笔记" }
 
@@ -385,11 +435,27 @@ object RecordingSessionManager {
                     )
                     res.onSuccess { saved ->
                         val curState = _state.value
-                        lastSec = curState.elapsedSec
+                        val taken = saved.wallTakenMillis.takeIf { it > 0L } ?: phoneTime.takeIf { it > 0L } ?: System.currentTimeMillis()
+                        if (targetSession != null && (!curState.isRecording || curState.sessionNoteId != curSnap.sessionNoteId)) {
+                            val original = AppRepository.findNoteById(curSnap.sessionNoteId)
+                            if (original == null) {
+                                firstErr = "原课堂暂未归档，图片已存入文件库"
+                                return@onSuccess
+                            }
+                            lastSec = com.kejipad.app.storage.RecordedSpanMapper.wallMillisToAudioOffset(taken,original.recordedSpans,original.durationSec)?.audioTimeSec ?: original.durationSec
+                            val slide = SlideAttachment("phone_" + uri.lastPathSegment, lastSec, saved.file.absolutePath,
+                                caption = "手机拍照", wallTakenMillis = taken, timeSourceTag = defaultSourceTag)
+                            AppRepository.updateNoteAcrossSemesters(appCtx,original.copy(attachments = (original.attachments + slide).distinctBy { it.id }))
+                            savedCount++
+                            return@onSuccess
+                        }
+                        lastSec = if (targetSession != null) com.kejipad.app.storage.RecordedSpanMapper.wallMillisToAudioOffset(
+                            taken,finalizeSpansSnapshot(),curState.elapsedSec)?.audioTimeSec ?: curState.elapsedSec else curState.elapsedSec
                         addSlideAttachment(
+                            timeOverride = lastSec,
                             imagePath = saved.file.absolutePath,
                             caption = "课堂课件图 ${curState.attachments.size + 1}",
-                            wallTakenMillis = if (saved.wallTakenMillis > 0L) saved.wallTakenMillis else System.currentTimeMillis(),
+                            wallTakenMillis = taken,
                             timeSourceTag = saved.timeSourceTag.ifBlank { defaultSourceTag },
                             autoAnalyzeVision = true
                         )
@@ -501,6 +567,20 @@ object RecordingSessionManager {
                         bookmarks = updatedBookmarks
                     )
                 }
+                val noteId = _state.value.sessionNoteId.trim()
+                val appCtx = cachedAppContext
+                if (noteId.isNotBlank() && appCtx != null) {
+                    val existing = AppRepository.findNoteById(noteId)
+                    val latestAtt = _state.value.attachments.find { it.id == attId }
+                    if (existing != null && latestAtt != null) {
+                        val nextAtts = if (existing.attachments.any { it.id == attId }) {
+                            existing.attachments.map { if (it.id == attId) latestAtt else it }
+                        } else {
+                            existing.attachments + latestAtt
+                        }
+                        AppRepository.updateNoteAcrossSemesters(appCtx, existing.copy(attachments = nextAtts))
+                    }
+                }
             }.onFailure { err ->
                 if (err is CancellationException) throw err
                 _state.update { cur ->
@@ -589,46 +669,7 @@ object RecordingSessionManager {
         if (cleanPara.isBlank() && keyAnchors.isEmpty()) return
         _state.update { cur ->
             var workingFeed = cur.liveFeed
-            var workingBookmarks = cur.bookmarks
-
-            // 如果之前存在 <= 20 秒内的点名开场白提问，而紧接着的实录段落本身就是完整实质问句（即便未命中强词库），也直接合并升级它
-            val effectiveAnchors = keyAnchors.toMutableList()
-            if (effectiveAnchors.none { it.type == LiveFeedType.QUESTION } &&
-                cleanPara.isNotBlank() &&
-                LiveLectureAnalyzer.hasSubstantiveQuestionSentence(cleanPara)
-            ) {
-                val recentLead = workingFeed.firstOrNull {
-                    it.type == LiveFeedType.QUESTION &&
-                        kotlin.math.abs(chunkStartSec - it.timeSec) <= 20 &&
-                        LiveLectureAnalyzer.isGenericInteractionLeadOnly(it.text)
-                }
-                if (recentLead != null) {
-                    effectiveAnchors.add(ExtractedKeyAnchor(chunkStartSec, cleanPara, LiveFeedType.QUESTION))
-                }
-            }
-
-            effectiveAnchors.forEach { anchor ->
-                if (anchor.type == LiveFeedType.QUESTION) {
-                    val merged = mergeQuestionIntoFeed(workingFeed, workingBookmarks, anchor.timeSec, anchor.text)
-                    workingFeed = merged.first
-                    workingBookmarks = merged.second
-                } else {
-                    val dupOrCooldown = workingFeed.any { existing ->
-                        existing.type == anchor.type &&
-                            (existing.text == anchor.text || kotlin.math.abs(existing.timeSec - anchor.timeSec) < 15)
-                    }
-                    if (!dupOrCooldown) {
-                        val item = LiveFeedItem(
-                            id = "lf_${UUID.randomUUID().toString().take(8)}",
-                            timeSec = anchor.timeSec,
-                            text = anchor.text,
-                            type = anchor.type
-                        )
-                        workingFeed = listOf(item) + workingFeed
-                        workingBookmarks = listOf(BookmarkAnchor(anchor.timeSec, "★ 自动重点：${anchor.text.take(44)}")) + workingBookmarks
-                    }
-                }
-            }
+            val workingBookmarks = cur.bookmarks
 
             if (cleanPara.isNotBlank()) {
                 val speechItem = LiveFeedItem(
@@ -661,85 +702,9 @@ object RecordingSessionManager {
         }
     }
 
-    /**
-     * 3.5 秒观察窗确认老师提问后确实停顿留白（未紧接着自问自答），将其升格或合并到最近提问锚点。
-     */
-    fun promoteDelayedQuestion(timeSec: Int, sentence: String) {
-        val clean = sentence.trim()
-        if (clean.isBlank()) return
-        _state.update { cur ->
-            val (nextFeed, nextBookmarks) = mergeQuestionIntoFeed(cur.liveFeed, cur.bookmarks, timeSec, clean)
-            cur.copy(liveFeed = nextFeed, bookmarks = nextBookmarks)
-        }
-    }
-
-    internal fun mergeQuestionIntoFeed(
-        currentFeed: List<LiveFeedItem>,
-        currentBookmarks: List<BookmarkAnchor>,
-        timeSec: Int,
-        rawQuestion: String
-    ): Pair<List<LiveFeedItem>, List<BookmarkAnchor>> {
-        val newQ = rawQuestion.trim()
-        if (newQ.isBlank()) return currentFeed to currentBookmarks
-
-        val recentQ = currentFeed.firstOrNull {
-            it.type == LiveFeedType.QUESTION && kotlin.math.abs(timeSec - it.timeSec) <= 20
-        }
-        if (recentQ == null) {
-            val item = LiveFeedItem(
-                id = "lf_${UUID.randomUUID().toString().take(8)}",
-                timeSec = timeSec,
-                text = newQ,
-                type = LiveFeedType.QUESTION
-            )
-            val bm = BookmarkAnchor(timeSec, "❓ 老师提问：${newQ.take(44)}")
-            return (listOf(item) + currentFeed) to (listOf(bm) + currentBookmarks)
-        }
-
-        if (recentQ.text == newQ || recentQ.text.contains(newQ)) {
-            return currentFeed to currentBookmarks
-        }
-
-        val recentIsGenericLead = LiveLectureAnalyzer.isGenericInteractionLeadOnly(recentQ.text)
-        val newIsGenericLead = LiveLectureAnalyzer.isGenericInteractionLeadOnly(newQ)
-        if (!recentIsGenericLead && newIsGenericLead) {
-            // 新句子只是重复后缀点名（如“有没有同学可以回答一下？”），已有真实问题时不回退成垫话
-            return currentFeed to currentBookmarks
-        }
-
-        // 收集上一个问题与当前新问题之间的 1~2 句过渡主语实录（如“我们讲的国土空间规划原理这本书。”）
-        val bridgeSpeeches = currentFeed
-            .takeWhile { it.id != recentQ.id }
-            .filter { it.type == LiveFeedType.SPEECH && kotlin.math.abs(timeSec - it.timeSec) <= 16 }
-            .take(2)
-            .reversed()
-            .map { it.text.trim() }
-            .filter { it.isNotBlank() && it != newQ && !LiveLectureAnalyzer.isGenericInteractionLeadOnly(it) }
-
-        val combinedText = if (recentIsGenericLead) {
-            // 丢弃纯点名垫话，保留桥接主语 + 实质问题
-            (bridgeSpeeches + newQ).distinct().joinToString(" ")
-        } else {
-            val parts = listOf(recentQ.text) + bridgeSpeeches.filter { !recentQ.text.contains(it) } + newQ
-            parts.distinct().joinToString("\n")
-        }.take(240)
-
-        val upgradedItem = recentQ.copy(timeSec = timeSec, text = combinedText)
-        val nextFeed = listOf(upgradedItem) + currentFeed.filterNot { it.id == recentQ.id }
-        val bmText = "❓ 老师提问：${combinedText.replace('\n', ' ').take(44)}"
-        val replacedBookmarks = currentBookmarks.map {
-            if (it.timeSec == recentQ.timeSec && it.label.startsWith("❓ 老师提问：")) {
-                it.copy(timeSec = timeSec, label = bmText)
-            } else {
-                it
-            }
-        }
-        return nextFeed to replacedBookmarks
-    }
-
     fun pushLiveTranscript(timeSec: Int, text: String, type: LiveFeedType) {
         val clean = text.trim()
-        if (clean.isBlank()) return
+        if (clean.isBlank() || type == LiveFeedType.HIGHLIGHT || type == LiveFeedType.QUESTION) return
         val item = LiveFeedItem(
             id = "lf_${UUID.randomUUID().toString().take(8)}",
             timeSec = timeSec,
@@ -747,11 +712,7 @@ object RecordingSessionManager {
             type = type
         )
         _state.update { cur ->
-            val nextBookmarks = when (type) {
-                LiveFeedType.QUESTION -> listOf(BookmarkAnchor(timeSec, "❓ 老师提问：${clean.take(40)}")) + cur.bookmarks
-                LiveFeedType.HIGHLIGHT -> listOf(BookmarkAnchor(timeSec, "★ 自动重点：${clean.take(40)}")) + cur.bookmarks
-                else -> cur.bookmarks
-            }
+            val nextBookmarks = cur.bookmarks
             cur.copy(
                 liveFeed = listOf(item) + cur.liveFeed,
                 bookmarks = nextBookmarks
@@ -760,10 +721,15 @@ object RecordingSessionManager {
     }
 
     fun addBookmark(noteLabel: String = "★ 手动标记重点") {
+        addManualBookmarkAndReturnFeedId(noteLabel)
+    }
+
+    fun addManualBookmarkAndReturnFeedId(noteLabel: String = "★ 手动标记重点"): String {
+        val feedId = "lf_${UUID.randomUUID().toString().take(8)}"
         _state.update { cur ->
             val anchor = BookmarkAnchor(timeSec = cur.elapsedSec, label = noteLabel)
             val liveItem = LiveFeedItem(
-                id = "lf_${UUID.randomUUID().toString().take(8)}",
+                id = feedId,
                 timeSec = cur.elapsedSec,
                 text = noteLabel,
                 type = LiveFeedType.MANUAL
@@ -773,6 +739,61 @@ object RecordingSessionManager {
                 liveFeed = listOf(liveItem) + cur.liveFeed
             )
         }
+        return feedId
+    }
+
+    fun updateManualBookmarkMemo(feedItemId: String, newMemo: String): Boolean {
+        val clean = newMemo.trim()
+        if (clean.isBlank()) return false
+        val formatted = if (clean.startsWith("★")) clean else "★ $clean"
+        var updated = false
+        _state.update { cur ->
+            val targetItem = cur.liveFeed.firstOrNull { it.id == feedItemId && it.type == LiveFeedType.MANUAL }
+                ?: return@update cur
+            updated = true
+            val oldLabel = targetItem.text
+            var bookmarkReplaced = false
+            val nextBookmarks = cur.bookmarks.map { bm ->
+                if (!bookmarkReplaced && bm.timeSec == targetItem.timeSec && bm.label == oldLabel) {
+                    bookmarkReplaced = true
+                    bm.copy(label = formatted)
+                } else {
+                    bm
+                }
+            }
+            cur.copy(
+                liveFeed = cur.liveFeed.map { if (it.id == feedItemId) it.copy(text = formatted) else it },
+                bookmarks = nextBookmarks
+            )
+        }
+        return updated
+    }
+
+    fun addBookmarkAt(timeSec: Int, noteLabel: String): Boolean {
+        val clean = noteLabel.trim().ifBlank { "★ 手动标记重点" }
+        var inserted = false
+        _state.update { cur ->
+            val exists = cur.bookmarks.any {
+                kotlin.math.abs(it.timeSec - timeSec) <= 2 && it.label == clean
+            }
+            if (exists) {
+                cur
+            } else {
+                inserted = true
+                val anchor = BookmarkAnchor(timeSec = timeSec.coerceAtLeast(0), label = clean)
+                val liveItem = LiveFeedItem(
+                    id = "lf_${UUID.randomUUID().toString().take(8)}",
+                    timeSec = timeSec.coerceAtLeast(0),
+                    text = clean,
+                    type = LiveFeedType.MANUAL
+                )
+                cur.copy(
+                    bookmarks = listOf(anchor) + cur.bookmarks,
+                    liveFeed = listOf(liveItem) + cur.liveFeed
+                )
+            }
+        }
+        return inserted
     }
 
     fun updateBookmarkLabel(index: Int, newLabel: String) {
@@ -795,18 +816,31 @@ object RecordingSessionManager {
 
     fun removeLiveFeedItem(id: String) {
         _state.update { cur ->
-            cur.copy(liveFeed = cur.liveFeed.filterNot { it.id == id })
+            val target = cur.liveFeed.firstOrNull { it.id == id } ?: return@update cur
+            val marks = if (target.type == LiveFeedType.MANUAL)
+                cur.bookmarks - BookmarkAnchor(target.timeSec, target.text) else cur.bookmarks
+            cur.copy(liveFeed = cur.liveFeed.filterNot { it.id == id }, bookmarks = marks)
         }
     }
 
     fun updateLiveFeedText(id: String, newText: String) {
+        if (updateManualBookmarkMemo(id, newText)) return
         _state.update { cur ->
             cur.copy(liveFeed = cur.liveFeed.map { if (it.id == id) it.copy(text = newText) else it })
         }
     }
 
     fun markRecordingStopped() {
-        _state.update { it.copy(isRecording = false, isPaused = false) }
+        peakInMeterWindow = 0
+        lastMeterPushMs = 0L
+        _state.update {
+            it.copy(
+                isRecording = false,
+                isPaused = false,
+                audioLevel = 0f,
+                consecutiveQuietSec = 0
+            )
+        }
     }
 
     fun updatePipeline(status: String?, progress: Float) {
@@ -977,10 +1011,10 @@ object RecordingSessionManager {
             id = mainSessId,
             title = "课中完整对话：$titleSample",
             createdAtText = timeLabel,
-            turns = allValidTurns
+            turns = allValidTurns.map { it.copy(savedInRecorder = true) }
         )
 
-        val existingNote = AppRepository.allNotesWithSemester().firstOrNull { it.second.id == noteId }?.second
+        val existingNote = AppRepository.findNoteById(noteId)
         val spansSnap = finalizeSpansSnapshot()
         val targetNote = if (existingNote != null) {
             val replaced = if (existingNote.aiStudySessions.any { it.id == mainSessId }) {
@@ -1001,6 +1035,8 @@ object RecordingSessionManager {
             ClassNote(
                 id = noteId,
                 courseName = st.courseName,
+                scheduleCourseId = st.courseId,
+                lessonDate = com.kejipad.app.model.lessonDay(spansSnap.firstOrNull()?.wallStartMs ?: System.currentTimeMillis()),
                 title = "第 $currentWeek 周 · ${st.courseName} 课堂笔记",
                 createdAtText = java.text.SimpleDateFormat("yyyy-MM-dd E HH:mm", java.util.Locale.CHINA).format(java.util.Date()),
                 room = st.room,
@@ -1009,7 +1045,7 @@ object RecordingSessionManager {
                 sizeMb = "录制中实时同步",
                 status = "录制中（含课中陪学）",
                 metricsText = "已实时存入课中 AI 对话，停录后自动补全音频与全文提纲",
-                summaryMarkdown = "### 本节课正在录制中\n\n已预先保存您的课中 AI 陪学记录，课程结束停录并转写后会自动补全完整提纲与逐字稿。",
+                recordingKnowledge = com.kejipad.app.model.RecordingKnowledge.MANUAL,
                 anchors = st.bookmarks,
                 transcript = speechSegs,
                 aiStudySessions = listOf(mainSession),
@@ -1055,10 +1091,10 @@ object RecordingSessionManager {
             id = singleSessId,
             title = "单条收藏：$titleSample",
             createdAtText = timeLabel,
-            turns = listOf(targetTurn)
+            turns = listOf(targetTurn.copy(savedInRecorder = true))
         )
 
-        val existingNote = AppRepository.allNotesWithSemester().firstOrNull { it.second.id == noteId }?.second
+        val existingNote = AppRepository.findNoteById(noteId)
         val spansSnap = finalizeSpansSnapshot()
         val targetNote = if (existingNote != null) {
             val updatedSessions = if (existingNote.aiStudySessions.any { it.id == singleSessId }) {
@@ -1079,6 +1115,8 @@ object RecordingSessionManager {
             ClassNote(
                 id = noteId,
                 courseName = st.courseName,
+                scheduleCourseId = st.courseId,
+                lessonDate = com.kejipad.app.model.lessonDay(spansSnap.firstOrNull()?.wallStartMs ?: System.currentTimeMillis()),
                 title = "第 $currentWeek 周 · ${st.courseName} 课堂笔记",
                 createdAtText = java.text.SimpleDateFormat("yyyy-MM-dd E HH:mm", java.util.Locale.CHINA).format(java.util.Date()),
                 room = st.room,
@@ -1087,7 +1125,7 @@ object RecordingSessionManager {
                 sizeMb = "录制中实时同步",
                 status = "录制中（含课中陪学）",
                 metricsText = "已实时存入课中 AI 对话，停录后自动补全音频与全文提纲",
-                summaryMarkdown = "### 本节课正在录制中\n\n已预先保存您的课中 AI 陪学记录，课程结束停录并转写后会自动补全完整提纲与逐字稿。",
+                recordingKnowledge = com.kejipad.app.model.RecordingKnowledge.MANUAL,
                 anchors = st.bookmarks,
                 transcript = speechSegs,
                 aiStudySessions = listOf(singleSession),
@@ -1142,12 +1180,15 @@ object RecordingSessionManager {
         enableWebSearch: Boolean = true,
         enableThinking: Boolean = false,
         imagePath: String? = null,
-        quotedExcerpt: String? = null
+        quotedExcerpt: String? = null,
+        context: Context? = null,
+        imageSourceTag: String = "问答插图"
     ) {
         val cleanQ = question.trim()
         val cleanQuote = if (isQuickTeacherQuestion) "" else quotedExcerpt?.trim().orEmpty()
         val stagedImageFile = imagePath?.trim()?.takeIf { it.isNotBlank() }?.let { File(it) }?.takeIf { it.exists() && it.length() > 0L }
         if (cleanQ.isBlank() && stagedImageFile == null) return
+        context?.applicationContext?.let { cachedAppContext = it }
         mainAskJob?.cancel()
 
         val st = _state.value
@@ -1187,8 +1228,8 @@ object RecordingSessionManager {
         val initialStatus = when {
             isIsolatedVisionTurn -> "正在准备独立视觉模型识图…"
             hasPendingSlides -> "正在同步完成最新 PPT/板书识图解析…"
-            enableWebSearch -> "正在连接 DeepSeek 并准备联网核对…"
-            else -> "正在连接 DeepSeek…"
+            enableWebSearch -> "正在连接 ${settings.deepseekModel.substringAfterLast("/").ifBlank { "AI 模型" }} 并准备联网核对…"
+            else -> "正在连接 ${settings.deepseekModel.substringAfterLast("/").ifBlank { "AI 模型" }}…"
         }
         val newEntry = InClassQaEntry(
             id = entryId,
@@ -1198,7 +1239,7 @@ object RecordingSessionManager {
             fromFloatingCompact = false,
             isQuickTeacherQuestion = isQuickTeacherQuestion,
             usedContext = !isIsolatedVisionTurn && (includeContext || isQuickTeacherQuestion),
-            usedWebSearch = !isIsolatedVisionTurn && enableWebSearch,
+            usedWebSearch = false,
             usedThinking = enableThinking,
             statusLine = initialStatus,
             answerMarkdown = "",
@@ -1214,6 +1255,53 @@ object RecordingSessionManager {
         }
 
         mainAskJob = aiScope.launch {
+            var activeQuestionImageFile = stagedImageFile
+            val appCtx = context?.applicationContext ?: cachedAppContext
+            if (stagedImageFile != null && appCtx != null && (st.isRecording || st.isPaused || st.currentAudioPath.isNotBlank() || st.sessionNoteId.isNotBlank())) {
+                val srcPath = stagedImageFile.absolutePath
+                val alreadyArchivedId = archivedChatSourcePaths[srcPath]
+                if (alreadyArchivedId == null) {
+                    val semName = AppRepository.activeSemester.value.name
+                    val cName = st.courseName.ifBlank { "课堂笔记" }
+                    CourseStorageManager.saveAttachmentImageAndMeta(
+                        context = appCtx,
+                        sourceUri = Uri.fromFile(stagedImageFile),
+                        semesterName = semName,
+                        courseName = cName
+                    ).onSuccess { saved ->
+                        val nextIdx = _state.value.attachments.size + 1
+                        val hintCaption = cleanQ
+                            .replace("\n", " ")
+                            .trim()
+                            .take(24)
+                            .ifBlank { "课堂提问图 $nextIdx" }
+                        val newAttId = addSlideAttachment(
+                            imagePath = saved.file.absolutePath,
+                            caption = hintCaption,
+                            wallTakenMillis = if (saved.wallTakenMillis > 0L) saved.wallTakenMillis else System.currentTimeMillis(),
+                            timeSourceTag = imageSourceTag.trim().ifBlank { "问答插图" },
+                            autoAnalyzeVision = true
+                        )
+                        archivedChatSourcePaths[srcPath] = newAttId
+                        activeQuestionImageFile = saved.file
+                        _state.update { cur ->
+                            cur.copy(
+                                qaHistory = cur.qaHistory.map {
+                                    if (it.id == entryId) it.copy(imageUri = saved.file.absolutePath) else it
+                                }
+                            )
+                        }
+                    }
+                } else {
+                    _state.value.attachments.find { it.id == alreadyArchivedId }?.imagePath
+                        ?.let { File(it) }
+                        ?.takeIf { it.exists() && it.length() > 0L }
+                        ?.let { persistent ->
+                            activeQuestionImageFile = persistent
+                        }
+                }
+            }
+
             if (!isIsolatedVisionTurn && (includeContext || isQuickTeacherQuestion)) {
                 val runningJobs = slideVisionJobs.values.filter { it.isActive }
                 if (runningJobs.isNotEmpty()) {
@@ -1265,7 +1353,8 @@ object RecordingSessionManager {
             }
 
             val res = try {
-                if (stagedImageFile != null) {
+                val effectiveImageFile = activeQuestionImageFile ?: stagedImageFile
+                if (effectiveImageFile != null) {
                     val nearbySnippet = if (includeContext) {
                         refreshedState.liveFeed
                             .filter { it.text.isNotBlank() }
@@ -1275,7 +1364,7 @@ object RecordingSessionManager {
                             .takeLast(600)
                     } else ""
                     com.kejipad.app.ai.SlideVisionClient.streamVisionChatTurn(
-                        imageFile = stagedImageFile,
+                        imageFile = effectiveImageFile,
                         userQuestion = cleanQ,
                         settings = settings,
                         enableThinking = enableThinking,
@@ -1340,6 +1429,26 @@ object RecordingSessionManager {
                                 )
                             }
                         },
+                        onWebSearchState = { wsState ->
+                            val activeNow = wsState == DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE ||
+                                wsState == DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY
+                            _state.update { cur ->
+                                cur.copy(
+                                    qaHistory = cur.qaHistory.map {
+                                        if (it.id == entryId) it.copy(usedWebSearch = activeNow) else it
+                                    }
+                                )
+                            }
+                        },
+                        onResetStream = {
+                            _state.update { cur ->
+                                cur.copy(
+                                    qaHistory = cur.qaHistory.map {
+                                        if (it.id == entryId) it.copy(answerMarkdown = "", reasoningMarkdown = "") else it
+                                    }
+                                )
+                            }
+                        },
                         onReasoningDelta = { rDelta ->
                             _state.update { cur ->
                                 cur.copy(
@@ -1386,13 +1495,29 @@ object RecordingSessionManager {
                         sentSlideIdsToMainChat = cur.sentSlideIdsToMainChat + incrementalTurn.newlyIncludedSlideIds,
                         qaHistory = cur.qaHistory.map { item ->
                             if (item.id == entryId) {
-                                val finalBody = item.answerMarkdown.ifBlank { streamRes.fullAnswer }
-                                val finalReasoning = item.reasoningMarkdown.ifBlank { streamRes.fullReasoning }
+                                val finalBody = streamRes.fullAnswer.ifBlank { item.answerMarkdown }
+                                val finalReasoning = streamRes.fullReasoning.ifBlank { item.reasoningMarkdown }
                                 val doneStatus = buildString {
                                     append(usageText.ifBlank { "已完成" })
-                                    if (streamRes.citations.isNotEmpty()) append(" · 参考 ${streamRes.citations.size} 篇来源")
+                                    when (streamRes.webSearchState) {
+                                        DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE -> {
+                                            append(" · 原生联网完成")
+                                            if (streamRes.citations.isNotEmpty()) append("（${streamRes.citations.size} 篇来源）")
+                                        }
+                                        DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY -> {
+                                            append(" · Tavily 兜底联网")
+                                            if (streamRes.citations.isNotEmpty()) append("（${streamRes.citations.size} 篇来源）")
+                                        }
+                                        else -> {
+                                            if (streamRes.citations.isNotEmpty()) append(" · 参考 ${streamRes.citations.size} 篇来源")
+                                            else if (enableWebSearch && !isIsolatedVisionTurn && !streamRes.webSearchActive && !streamRes.webSearchNotice.isNullOrBlank()) {
+                                                append(" · ").append(streamRes.webSearchNotice)
+                                            }
+                                        }
+                                    }
                                 }
                                 item.copy(
+                                    usedWebSearch = if (isIsolatedVisionTurn) false else streamRes.webSearchActive,
                                     reasoningMarkdown = finalReasoning,
                                     answerMarkdown = finalBody,
                                     citations = streamRes.citations,
@@ -1448,7 +1573,7 @@ object RecordingSessionManager {
         _state.update {
             it.copy(
                 floatingAiVisible = true,
-                floatingAiStatus = "DeepSeek V4.1 正在联网速答…",
+                floatingAiStatus = "${settings.deepseekModel.substringAfterLast("/")} 正在联网速答…",
                 floatingAiAnswer = "",
                 isFloatingAiStreaming = true
             )
@@ -1472,6 +1597,9 @@ object RecordingSessionManager {
                 onStatusUpdate = { status ->
                     _state.update { it.copy(floatingAiStatus = status) }
                 },
+                onResetStream = {
+                    _state.update { it.copy(floatingAiAnswer = "") }
+                },
                 onContentDelta = { delta ->
                     _state.update { cur ->
                         cur.copy(floatingAiAnswer = cur.floatingAiAnswer + delta)
@@ -1480,7 +1608,7 @@ object RecordingSessionManager {
             )
             res.onSuccess { streamRes ->
                 _state.update { cur ->
-                    val ans = cur.floatingAiAnswer.ifBlank { streamRes.fullAnswer }
+                    val ans = streamRes.fullAnswer.ifBlank { cur.floatingAiAnswer }
                     val syncedEntry = if (ans.isNotBlank()) {
                         InClassQaEntry(
                             id = "qa_flt_${UUID.randomUUID().toString().take(8)}",
@@ -1490,12 +1618,17 @@ object RecordingSessionManager {
                             fromFloatingCompact = true,
                             isQuickTeacherQuestion = true,
                             usedContext = recentSpeech.isNotBlank(),
-                            usedWebSearch = true,
+                            usedWebSearch = streamRes.webSearchActive,
                             usedThinking = false,
-                            statusLine = if (streamRes.citations.isNotEmpty()) {
-                                "悬浮窗速答 · 参考 ${streamRes.citations.size} 篇来源"
-                            } else {
-                                "悬浮窗速答"
+                            statusLine = when (streamRes.webSearchState) {
+                                DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_NATIVE ->
+                                    "悬浮窗速答 · 原生联网完成" + if (streamRes.citations.isNotEmpty()) "（${streamRes.citations.size} 篇来源）" else ""
+                                DeepSeekAndAsrClient.ClassroomWebSearchState.COMPLETED_TAVILY ->
+                                    "悬浮窗速答 · Tavily 兜底联网" + if (streamRes.citations.isNotEmpty()) "（${streamRes.citations.size} 篇来源）" else ""
+                                else ->
+                                    if (streamRes.citations.isNotEmpty()) "悬浮窗速答 · 参考 ${streamRes.citations.size} 篇来源"
+                                    else if (!streamRes.webSearchNotice.isNullOrBlank()) "悬浮窗速答 · ${streamRes.webSearchNotice}"
+                                    else "悬浮窗速答"
                             },
                             reasoningMarkdown = streamRes.fullReasoning,
                             answerMarkdown = ans,
@@ -1510,9 +1643,9 @@ object RecordingSessionManager {
                     cur.copy(
                         isFloatingAiStreaming = false,
                         floatingAiStatus = if (streamRes.citations.isNotEmpty()) {
-                            "DeepSeek V4.1 · 已联网(${streamRes.citations.size})"
+                            "${settings.deepseekModel.substringAfterLast("/")} · 已联网(${streamRes.citations.size})"
                         } else {
-                            "DeepSeek V4.1 · 速答完成"
+                            "${settings.deepseekModel.substringAfterLast("/")} · 速答完成"
                         },
                         floatingAiAnswer = ans,
                         qaHistory = if (syncedEntry != null) (cur.qaHistory + syncedEntry).takeLast(60) else cur.qaHistory
@@ -1523,7 +1656,7 @@ object RecordingSessionManager {
                     it.copy(
                         isFloatingAiStreaming = false,
                         floatingAiStatus = "速答失败",
-                        floatingAiAnswer = err.message ?: "请检查设置页 DeepSeek API Key 与网络"
+                        floatingAiAnswer = err.message ?: "请检查设置页的模型密钥 与网络"
                     )
                 }
             }
@@ -1719,7 +1852,7 @@ object RecordingSessionManager {
                         val merged = segs.joinToString("") { it.text.trim() }.trim()
                         if (merged.isNotBlank()) {
                             freshText = merged
-                            val anchors = LiveLectureAnalyzer.extractKeyAnchors(segs, chunkStartSec)
+                            val anchors = emptyList<ExtractedKeyAnchor>()
                             pushLiveChunkResult(
                                 chunkStartSec = chunkStartSec,
                                 paragraphText = merged,

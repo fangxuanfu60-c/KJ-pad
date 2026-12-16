@@ -1,5 +1,9 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.KeJiRadius
+import com.kejipad.app.ui.components.KeJiAlertDialog
 import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.http.SslError
@@ -43,7 +47,6 @@ import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Download
 import androidx.compose.material.icons.filled.Refresh
-import androidx.compose.material3.AlertDialog
 import androidx.compose.material3.Button
 import androidx.compose.material3.ButtonDefaults
 import androidx.compose.material3.CircularProgressIndicator
@@ -80,7 +83,6 @@ import com.kejipad.app.edu.EduTlsTrustManager
 import com.kejipad.app.edu.QzEduHtmlParser
 import com.kejipad.app.model.ExcelImportResult
 import com.kejipad.app.ui.theme.KeJiPadTheme
-import com.kejipad.app.ui.theme.SuccessGreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -277,11 +279,12 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                         label = { Text("学校教务系统网址") },
                         keyboardOptions = KeyboardOptions(imeAction = ImeAction.Go),
                         keyboardActions = KeyboardActions(onGo = { navigateTo(urlInput.trim()) }),
-                        modifier = Modifier.weight(1f)
+                        modifier = Modifier.weight(1f),
+                        shape = RoundedCornerShape(KeJiRadius.Card)
                     )
                     Button(
                         onClick = { navigateTo(urlInput.trim()) },
-                        shape = RoundedCornerShape(10.dp)
+                        shape = RoundedCornerShape(KeJiRadius.Control)
                     ) { Text("前往") }
                 }
 
@@ -305,7 +308,7 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                                 hasAutoJumpedToTimetable = false
                                 navigateTo(targetUrl)
                             },
-                            shape = RoundedCornerShape(20.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                             modifier = Modifier.height(30.dp)
                         ) {
@@ -322,10 +325,10 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                                 Toast.makeText(context, "请先打开含 /jsxsd/ 的学校教务页面再点直达", Toast.LENGTH_SHORT).show()
                             }
                         },
-                        shape = RoundedCornerShape(20.dp),
+                        shape = RoundedCornerShape(KeJiRadius.Control),
                         colors = ButtonDefaults.buttonColors(
-                            containerColor = SuccessGreen,
-                            contentColor = MaterialTheme.colorScheme.onPrimary
+                            containerColor = keJiColors.success,
+                            contentColor = keJiColors.onSuccess
                         ),
                         contentPadding = PaddingValues(horizontal = 12.dp, vertical = 4.dp),
                         modifier = Modifier.height(30.dp)
@@ -338,7 +341,7 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
 
                 Surface(
                     color = if (loggedInDetected) {
-                        SuccessGreen.copy(alpha = 0.14f)
+                        keJiColors.success.copy(alpha = 0.14f)
                     } else {
                         MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.45f)
                     },
@@ -351,7 +354,7 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                             "提示：输入学号密码登录后会自动直达轻量课表页；即使页面白屏或未加载完，登录后直接点右下角【一键抓取课表】也可后台秒抓"
                         },
                         style = MaterialTheme.typography.labelMedium,
-                        color = if (loggedInDetected) SuccessGreen else MaterialTheme.colorScheme.primary,
+                        color = if (loggedInDetected) keJiColors.success.onTint(0.14f) else MaterialTheme.colorScheme.primary,
                         modifier = Modifier.padding(horizontal = 16.dp, vertical = 7.dp)
                     )
                 }
@@ -552,10 +555,11 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
     }
 
     importPreview?.let { res ->
+        var importMonday by remember(res) { mutableStateOf("") }
         var newSemName by remember(res) {
             mutableStateOf(res.detectedSemesterName?.let { "学期 $it" } ?: "教务导入学期")
         }
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = { if (!isFetching) importPreview = null },
             title = { Text("教务课表抓取预览", fontWeight = FontWeight.Bold) },
             text = {
@@ -565,7 +569,7 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                 ) {
                     Text(
                         text = res.diagnosticMessage,
-                        color = if (res.scheduledCourses.isNotEmpty()) SuccessGreen else MaterialTheme.colorScheme.error,
+                        color = if (res.scheduledCourses.isNotEmpty()) keJiColors.success else MaterialTheme.colorScheme.error,
                         style = MaterialTheme.typography.bodyMedium,
                         fontWeight = FontWeight.SemiBold
                     )
@@ -619,8 +623,10 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                             onValueChange = { newSemName = it },
                             label = { Text("若“新建学期导入”，请输入学期名") },
                             singleLine = true,
-                            modifier = Modifier.fillMaxWidth()
+                            modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(KeJiRadius.Card)
                         )
+                        ImportWeekButton(importMonday) { importMonday = it }
                     }
                 }
             },
@@ -634,29 +640,31 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                                 importPreview = null
                                 Toast.makeText(context, "已导入到「${activeSemester.name}」", Toast.LENGTH_SHORT).show()
                                 onClose()
-                            }
+                            },
+                            shape = RoundedCornerShape(KeJiRadius.Control)
                         ) { Text("导入当前学期") }
 
                         Button(
-                            enabled = !isFetching,
+                            enabled = importMonday.isNotBlank() && newSemName.isNotBlank() && !isFetching,
                             onClick = {
-                                AppRepository.importIntoSemester(context, res, createNewSemesterName = newSemName)
+                                AppRepository.importIntoSemester(context, res, createNewSemesterName = newSemName, newSemesterStart = importMonday)
                                 importPreview = null
                                 Toast.makeText(context, "已新建「$newSemName」并完成导入", Toast.LENGTH_SHORT).show()
                                 onClose()
-                            }
+                            },
+                            shape = RoundedCornerShape(KeJiRadius.Control)
                         ) { Text("新建学期导入") }
                     }
                 }
             },
             dismissButton = {
-                TextButton(enabled = !isFetching, onClick = { importPreview = null }) { Text("关闭") }
+                TextButton(enabled = !isFetching, onClick = { importPreview = null }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("关闭") }
             }
         )
     }
 
     pendingSslChallenge?.let { ch ->
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = {
                 ch.handler.cancel()
                 pendingSslChallenge = null
@@ -685,7 +693,7 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                         sessionTrustedHosts = sessionTrustedHosts + ch.host
                         ch.handler.proceed()
                         pendingSslChallenge = null
-                    }) { Text("仅本次信任") }
+                    }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("仅本次信任") }
                     Button(onClick = {
                         sessionTrustedHosts = sessionTrustedHosts + ch.host
                         AppRepository.updateSettings(
@@ -696,14 +704,14 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                         ch.handler.proceed()
                         pendingSslChallenge = null
                         Toast.makeText(context, "已永久信任域名：${ch.host}", Toast.LENGTH_SHORT).show()
-                    }) { Text("永久信任此域名") }
+                    }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("永久信任此域名") }
                 }
             },
             dismissButton = {
                 TextButton(onClick = {
                     ch.handler.cancel()
                     pendingSslChallenge = null
-                }) { Text("取消加载") }
+                }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消加载") }
             }
         )
     }

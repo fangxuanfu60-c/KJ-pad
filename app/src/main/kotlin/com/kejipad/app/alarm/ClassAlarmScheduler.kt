@@ -7,7 +7,9 @@ import android.content.Intent
 import android.os.Build
 import com.kejipad.app.MainActivity
 import com.kejipad.app.data.AppRepository
+import com.kejipad.app.model.BookmarkAnchor
 import com.kejipad.app.model.CourseItem
+import com.kejipad.app.model.RecordedSpan
 import com.kejipad.app.model.UpcomingCourseInfo
 import java.text.SimpleDateFormat
 import java.util.Calendar
@@ -37,7 +39,9 @@ object ClassAlarmScheduler {
         val settings = AppRepository.settings.value
 
         // 动态清理已注册的常规课程闹钟槽位（遍历至 clearLimit，避免因中间空洞提前 break 遗留高位槽位）
-        val clearLimit = maxOf(128, courses.size + 64)
+        val history = context.getSharedPreferences("scheduled_course_count", Context.MODE_PRIVATE)
+        val clearLimit = maxOf(128, courses.size + 64,history.getInt("count",0))
+        history.edit().putInt("count",courses.size).apply()
         for (idx in 0 until clearLimit) {
             val intent = Intent(context, InternalAlarmReceiver::class.java).apply {
                 action = ACTION_PRE_CLASS_ALERT
@@ -55,6 +59,7 @@ object ClassAlarmScheduler {
         }
 
         val now = System.currentTimeMillis()
+        val skippedDates = loadSkippedCourseDates(context)
         courses.forEachIndexed { index, course ->
             val triggerAt = computeRescheduledTriggerMillis(
                 course = course,
@@ -63,7 +68,8 @@ object ClassAlarmScheduler {
                 nowMillis = now,
                 holidayDates = settings.holidayDates,
                 mergeConsecutive = settings.mergeConsecutiveClasses,
-                allCourses = courses
+                allCourses = courses,
+                skippedDateForCourse = skippedDates[course.id]
             ) ?: return@forEachIndexed
 
             val intent = Intent(context, InternalAlarmReceiver::class.java).apply {
@@ -81,6 +87,7 @@ object ClassAlarmScheduler {
         if (settings.autoAdvanceWeek) {
             scheduleDailyWeekSync(context, alarmManager, now)
         }
+        LectureReminderScheduler.scheduleNext(context, now)
     }
 
     internal fun computeRescheduledTriggerMillis(
@@ -90,7 +97,8 @@ object ClassAlarmScheduler {
         nowMillis: Long,
         holidayDates: Set<String> = emptySet(),
         mergeConsecutive: Boolean = true,
-        allCourses: List<CourseItem> = emptyList()
+        allCourses: List<CourseItem> = emptyList(),
+        skippedDateForCourse: String? = null
     ): Long? {
         if (!course.autoRecord) return null
         val baseTrigger = computeNextTriggerMillis(course, leadMinutes, nowMillis)
@@ -106,9 +114,56 @@ object ClassAlarmScheduler {
                 return null
             }
             if (isHolidayDate(candidateTrigger, holidayDates)) continue
+            if (!skippedDateForCourse.isNullOrBlank() && formatDateIso(candidateTrigger) == skippedDateForCourse) continue
             return candidateTrigger
         }
         return null
+    }
+
+    private const val PREFS_SKIPPED_DATES = "skipped_course_dates"
+
+    internal fun formatDateIso(millis: Long): String =
+        SimpleDateFormat("yyyy-MM-dd", Locale.US).format(Date(millis))
+
+    fun markCourseSkippedForDate(
+        context: Context,
+        courseId: String,
+        dateIso: String = formatDateIso(System.currentTimeMillis())
+    ) {
+        if (courseId.isBlank()) return
+        context.getSharedPreferences(PREFS_SKIPPED_DATES, Context.MODE_PRIVATE)
+            .edit()
+            .putString(courseId, dateIso)
+            .apply()
+    }
+
+    fun isCourseSkippedOnDate(
+        context: Context,
+        courseId: String,
+        millis: Long = System.currentTimeMillis()
+    ): Boolean {
+        if (courseId.isBlank()) return false
+        val saved = context.getSharedPreferences(PREFS_SKIPPED_DATES, Context.MODE_PRIVATE)
+            .getString(courseId, null)
+        return isSkippedCourseDate(courseId, millis, if (saved.isNullOrBlank()) emptyMap() else mapOf(courseId to saved))
+    }
+
+    internal fun isSkippedCourseDate(
+        courseId: String,
+        millis: Long,
+        skippedByCourse: Map<String, String>
+    ): Boolean {
+        val target = skippedByCourse[courseId] ?: return false
+        return target.isNotBlank() && target == formatDateIso(millis)
+    }
+
+    internal fun loadSkippedCourseDates(context: Context): Map<String, String> {
+        val prefs = context.getSharedPreferences(PREFS_SKIPPED_DATES, Context.MODE_PRIVATE)
+        val result = mutableMapOf<String, String>()
+        for ((k, v) in prefs.all) {
+            if (v is String && v.isNotBlank()) result[k] = v
+        }
+        return result
     }
 
     fun isHolidayDate(millis: Long, holidayDates: Set<String>): Boolean {
@@ -166,6 +221,73 @@ object ClassAlarmScheduler {
             }
         }
         return curEndTime
+    }
+
+    /**
+     * 连堂合并课程自动生成每小节交界书签（如“第 1 节结束 · 课间”“第 2 节开始”），仅落入实际录制区间内才写入。
+     */
+    internal fun computeConsecutiveBoundaryAnchors(
+        course: CourseItem,
+        allCourses: List<CourseItem>,
+        currentWeek: Int,
+        mergeEnabled: Boolean,
+        recordedSpans: List<RecordedSpan>
+    ): List<BookmarkAnchor> {
+        if (!mergeEnabled || allCourses.isEmpty() || recordedSpans.isEmpty()) return emptyList()
+        val myName = course.name.trim()
+        val sameDaySameCourse = allCourses
+            .filter {
+                it.dayOfWeek == course.dayOfWeek &&
+                    it.name.trim() == myName &&
+                    it.isActiveInWeek(currentWeek) &&
+                    !it.isSkippedInWeek(currentWeek)
+            }
+            .sortedBy { parseHhMmToMin(it.startTime) }
+
+        val chain = mutableListOf(course)
+        var curEndMin = parseHhMmToMin(course.endTime)
+        for (candidate in sameDaySameCourse) {
+            if (candidate.id == course.id) continue
+            val candStartMin = parseHhMmToMin(candidate.startTime)
+            val candEndMin = parseHhMmToMin(candidate.endTime)
+            if (candEndMin > curEndMin && (candStartMin - curEndMin) in 0..35) {
+                chain.add(candidate)
+                curEndMin = candEndMin
+            }
+        }
+        val sorted = chain.distinctBy { it.id }.sortedBy { parseHhMmToMin(it.startTime) }
+        if (sorted.size < 2) return emptyList()
+
+        val firstWallMs = recordedSpans.minOf { it.wallStartMs }
+        val dayZeroMs = Calendar.getInstance().apply {
+            timeInMillis = firstWallMs
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }.timeInMillis
+
+        fun wallToAudioSec(targetMs: Long): Int? {
+            val span = recordedSpans.firstOrNull { targetMs in it.wallStartMs..it.wallEndMs } ?: return null
+            return (span.audioStartSec + ((targetMs - span.wallStartMs) / 1000L).toInt()).coerceAtLeast(0)
+        }
+
+        val anchors = mutableListOf<BookmarkAnchor>()
+        sorted.forEachIndexed { idx, slot ->
+            if (idx < sorted.lastIndex) {
+                val endMs = dayZeroMs + parseHhMmToMin(slot.endTime) * 60_000L
+                wallToAudioSec(endMs)?.let { sec ->
+                    anchors.add(BookmarkAnchor(sec, "📌 第 ${idx + 1} 节结束 · 课间（${slot.endTime}）"))
+                }
+            }
+            if (idx > 0) {
+                val startMs = dayZeroMs + parseHhMmToMin(slot.startTime) * 60_000L
+                wallToAudioSec(startMs)?.let { sec ->
+                    anchors.add(BookmarkAnchor(sec, "📌 第 ${idx + 1} 节开始（${slot.startTime}）"))
+                }
+            }
+        }
+        return anchors.sortedBy { it.timeSec }.distinctBy { it.timeSec to it.label }
     }
 
     fun scheduleDailyWeekSync(
@@ -477,7 +599,48 @@ object ClassAlarmScheduler {
         }
     }
 
-    private fun scheduleExactSafe(
+    /**
+     * 下课拖堂宽限延录计算：在基础下课时间上顺延 [graceMinutes] 分钟，
+     * 若当天紧接着有下一节本周活跃课程，则硬截断在下一节上课前 [bufferBeforeNextMin] 分钟。
+     */
+    fun computeAutoStopWithOvertimeGraceMillis(
+        baseStopAtMillis: Long,
+        graceMinutes: Int,
+        currentDayOfWeek: Int?,
+        allCourses: List<CourseItem>,
+        currentWeek: Int,
+        excludeCourseId: String = "",
+        bufferBeforeNextMin: Int = 2
+    ): Long {
+        val safeGrace = graceMinutes.coerceIn(0, 15)
+        if (safeGrace <= 0) return baseStopAtMillis
+        val desiredStopAt = baseStopAtMillis + safeGrace * 60_000L
+        val dayIdx = currentDayOfWeek ?: return desiredStopAt
+        val baseCal = Calendar.getInstance().apply {
+            timeInMillis = baseStopAtMillis
+            set(Calendar.HOUR_OF_DAY, 0)
+            set(Calendar.MINUTE, 0)
+            set(Calendar.SECOND, 0)
+            set(Calendar.MILLISECOND, 0)
+        }
+        val dayMidnightMs = baseCal.timeInMillis
+        val nextStartMs = allCourses
+            .asSequence()
+            .filter {
+                it.id != excludeCourseId &&
+                    it.dayOfWeek == dayIdx &&
+                    it.isActiveInWeek(currentWeek) &&
+                    !it.isSkippedInWeek(currentWeek)
+            }
+            .map { dayMidnightMs + parseHhMmToMin(it.startTime) * 60_000L }
+            .filter { it >= baseStopAtMillis }
+            .minOrNull()
+            ?: return desiredStopAt
+        val hardCap = (nextStartMs - bufferBeforeNextMin * 60_000L).coerceAtLeast(baseStopAtMillis)
+        return minOf(desiredStopAt, hardCap)
+    }
+
+    internal fun scheduleExactSafe(
         context: Context,
         alarmManager: AlarmManager,
         triggerAtMillis: Long,

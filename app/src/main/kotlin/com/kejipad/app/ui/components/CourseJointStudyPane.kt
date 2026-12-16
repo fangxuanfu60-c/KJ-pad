@@ -1,5 +1,8 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.theme.KeJiRadius
 import android.graphics.BitmapFactory
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.Image
@@ -70,7 +73,6 @@ import androidx.compose.ui.unit.dp
 import com.kejipad.app.model.AiStudySession
 import com.kejipad.app.model.ClassNote
 import com.kejipad.app.model.InClassQaEntry
-import com.kejipad.app.ui.theme.SuccessGreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
@@ -116,6 +118,7 @@ fun CourseJointStudyPane(
     val scope = rememberCoroutineScope()
     val listState = rememberLazyListState()
     var expandedSavedId by remember(courseName) { mutableStateOf<String?>(null) }
+    var pendingDeleteSession by remember(courseName) { mutableStateOf<AiStudySession?>(null) }
     var showAttachMenu by remember { mutableStateOf(false) }
 
     val includedNotes = remember(courseNotes, excludedNoteIds) {
@@ -147,7 +150,7 @@ fun CourseJointStudyPane(
                     verticalAlignment = Alignment.CenterVertically,
                     horizontalArrangement = Arrangement.spacedBy(8.dp)
                 ) {
-                    TextButton(onClick = onExitJointStudy, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp)) {
+                    TextButton(onClick = onExitJointStudy, contentPadding = PaddingValues(horizontal = 6.dp, vertical = 2.dp), shape = RoundedCornerShape(KeJiRadius.Control)) {
                         Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
                         Spacer(Modifier.width(4.dp))
                         Text("单课笔记")
@@ -160,13 +163,27 @@ fun CourseJointStudyPane(
                             maxLines = 1,
                             overflow = TextOverflow.Ellipsis
                         )
-                        Text(
-                            text = "已纳入 ${includedNotes.size}/${courseNotes.size} 节课（点击课次标签可临时排除/恢复，会话独立保存于本课程）",
-                            style = MaterialTheme.typography.labelSmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant,
-                            maxLines = 1,
-                            overflow = TextOverflow.Ellipsis
-                        )
+                        val (jointChars, jointOverBudget) = remember(includedNotes) {
+                            estimateJointStudyChars(includedNotes)
+                        }
+                        val jointCharLabel = remember(jointChars) { formatJointStudyCharCount(jointChars) }
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(4.dp)) {
+                            Text(
+                                text = "已纳入 ${includedNotes.size}/${courseNotes.size} 节课 · $jointCharLabel",
+                                style = MaterialTheme.typography.labelSmall,
+                                color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                maxLines = 1,
+                                overflow = TextOverflow.Ellipsis
+                            )
+                            if (jointOverBudget) {
+                                Text(
+                                    text = "（超出部分会自动压缩）",
+                                    style = MaterialTheme.typography.labelSmall,
+                                    color = MaterialTheme.colorScheme.error,
+                                    maxLines = 1
+                                )
+                            }
+                        }
                     }
                 }
                 Row(
@@ -177,7 +194,7 @@ fun CourseJointStudyPane(
                     courseNotes.forEachIndexed { idx, note ->
                         val included = note.id !in excludedNoteIds
                         Surface(
-                            shape = RoundedCornerShape(999.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = if (included) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f) else MaterialTheme.colorScheme.background,
                             border = BorderStroke(
                                 1.dp,
@@ -207,7 +224,7 @@ fun CourseJointStudyPane(
         // 对话主卡片区
         Surface(
             modifier = Modifier.weight(1f).fillMaxWidth().padding(8.dp),
-            shape = RoundedCornerShape(16.dp),
+            shape = RoundedCornerShape(KeJiRadius.Container),
             color = MaterialTheme.colorScheme.surface,
             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
         ) {
@@ -225,7 +242,7 @@ fun CourseJointStudyPane(
                         },
                         style = MaterialTheme.typography.labelMedium,
                         fontWeight = FontWeight.Bold,
-                        color = if (activeSavedSession != null) SuccessGreen else MaterialTheme.colorScheme.onSurface,
+                        color = if (activeSavedSession != null) keJiColors.success.onTint(0.08f) else MaterialTheme.colorScheme.onSurface,
                         maxLines = 1,
                         overflow = TextOverflow.Ellipsis,
                         modifier = Modifier.weight(1f)
@@ -236,7 +253,7 @@ fun CourseJointStudyPane(
                                 onClick = onSaveDraftSession,
                                 contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                                 modifier = Modifier.height(28.dp),
-                                shape = RoundedCornerShape(999.dp)
+                                shape = RoundedCornerShape(KeJiRadius.Control)
                             ) {
                                 Icon(Icons.Default.Check, contentDescription = null, modifier = Modifier.size(13.dp))
                                 Spacer(Modifier.width(3.dp))
@@ -245,7 +262,8 @@ fun CourseJointStudyPane(
                             TextButton(
                                 onClick = onClearDraftSession,
                                 contentPadding = PaddingValues(horizontal = 6.dp, vertical = 0.dp),
-                                modifier = Modifier.height(28.dp)
+                                modifier = Modifier.height(28.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control)
                             ) {
                                 Text("清空", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             }
@@ -255,7 +273,7 @@ fun CourseJointStudyPane(
                             onClick = onOpenFreshWindow,
                             contentPadding = PaddingValues(horizontal = 10.dp, vertical = 0.dp),
                             modifier = Modifier.height(28.dp),
-                            shape = RoundedCornerShape(999.dp)
+                            shape = RoundedCornerShape(KeJiRadius.Control)
                         ) {
                             Icon(Icons.Default.Add, contentDescription = null, modifier = Modifier.size(13.dp))
                             Spacer(Modifier.width(2.dp))
@@ -284,7 +302,7 @@ fun CourseJointStudyPane(
                             val isExp = expandedSavedId == sess.id
                             Surface(
                                 modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control),
                                 color = if (isExp) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.24f) else MaterialTheme.colorScheme.background,
                                 border = BorderStroke(
                                     1.dp,
@@ -321,7 +339,7 @@ fun CourseJointStudyPane(
                                         )
                                         if (isExp) {
                                             Surface(
-                                                shape = RoundedCornerShape(999.dp),
+                                                shape = RoundedCornerShape(KeJiRadius.Control),
                                                 color = MaterialTheme.colorScheme.primary.copy(alpha = 0.12f),
                                                 modifier = Modifier.clickable {
                                                     onSelectSavedSession(sess.id)
@@ -336,14 +354,6 @@ fun CourseJointStudyPane(
                                                 )
                                             }
                                         }
-                                        IconButton(onClick = { onDeleteSavedSession(sess) }, modifier = Modifier.size(28.dp)) {
-                                            Icon(
-                                                Icons.Default.Delete,
-                                                contentDescription = "删除联合记录",
-                                                modifier = Modifier.size(15.dp),
-                                                tint = MaterialTheme.colorScheme.onSurfaceVariant
-                                            )
-                                        }
                                     }
                                     if (isExp) {
                                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.55f))
@@ -351,6 +361,27 @@ fun CourseJointStudyPane(
                                             modifier = Modifier.fillMaxWidth().padding(8.dp),
                                             verticalArrangement = Arrangement.spacedBy(8.dp)
                                         ) {
+                                            Row(
+                                                modifier = Modifier.fillMaxWidth(),
+                                                horizontalArrangement = Arrangement.End
+                                            ) {
+                                                androidx.compose.material3.TextButton(
+                                                    onClick = { pendingDeleteSession = sess }
+                                                ) {
+                                                    Icon(
+                                                        Icons.Default.Delete,
+                                                        contentDescription = null,
+                                                        modifier = Modifier.size(15.dp),
+                                                        tint = MaterialTheme.colorScheme.error
+                                                    )
+                                                    Spacer(Modifier.width(4.dp))
+                                                    Text(
+                                                        "删除这条记录",
+                                                        style = MaterialTheme.typography.labelSmall,
+                                                        color = MaterialTheme.colorScheme.error
+                                                    )
+                                                }
+                                            }
                                             sess.turns.forEach { turn ->
                                                 QaAnnotationCard(
                                                     entry = turn,
@@ -374,19 +405,28 @@ fun CourseJointStudyPane(
                                 Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
                                 Text("《$courseName》跨课联合学习已就绪", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                 Text(
-                                    text = "已自动聚合已选 ${includedNotes.size} 节课的背诵提纲与课堂记录，可自由追问跨章节联系、总复习对比或题型串联。",
+                                    text = "已自动聚合已选 ${includedNotes.size} 节课的课程讲义与课堂记录，可自由追问跨章节联系、总复习对比或题型串联。",
                                     style = MaterialTheme.typography.bodySmall,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant
                                 )
+                                val dynamicCourseStarters = remember(courseName, includedNotes) {
+                                    val firstTitle = includedNotes.firstOrNull()?.title?.replace(courseName, "")?.trim(' ', '·', '「', '」')?.take(14)
+                                    val latestTitle = includedNotes.lastOrNull()?.title?.replace(courseName, "")?.trim(' ', '·', '「', '」')?.take(14)
+                                    buildList {
+                                        if (!firstTitle.isNullOrBlank() && !latestTitle.isNullOrBlank() && firstTitle != latestTitle) {
+                                            add("梳理从「$firstTitle」到「$latestTitle」的知识主线与演进逻辑")
+                                        } else {
+                                            add("帮我按教学顺序串联《$courseName》这 ${includedNotes.size} 节课的核心脉络")
+                                        }
+                                        add("汇总这 ${includedNotes.size} 节课最容易混淆对比的高频概念和边界条件")
+                                        add("结合已选课堂记录，出一份期末冲刺自测检查清单")
+                                    }
+                                }
                                 FlowRow(
                                     horizontalArrangement = Arrangement.spacedBy(8.dp),
                                     verticalArrangement = Arrangement.spacedBy(6.dp)
                                 ) {
-                                    listOf(
-                                        "帮我按教学顺序串联这门课的核心知识脉络",
-                                        "汇总各节课里最容易混淆对比的概念和公式",
-                                        "结合这几次课的记录，整理一份考前总复习检查清单"
-                                    ).forEach { promptPreset ->
+                                    dynamicCourseStarters.forEach { promptPreset ->
                                         QaTogglePill(
                                             text = promptPreset,
                                             selected = false,
@@ -401,6 +441,8 @@ fun CourseJointStudyPane(
                             QaAnnotationCard(
                                 entry = qa,
                                 onQuoteText = onQuoteText,
+                                preferAnswer = true,
+                                allowedTimestampSeconds = emptySet(), // Joint answers can refer to several recordings.
                                 onDelete = if (!qa.isStreaming) { { onDeleteTurn(qa.id) } } else null
                             )
                         }
@@ -421,7 +463,7 @@ fun CourseJointStudyPane(
                             }
                         }
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Control),
                             color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.3f),
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.35f)),
                             modifier = Modifier.fillMaxWidth()
@@ -436,7 +478,7 @@ fun CourseJointStudyPane(
                                         bitmap = bmp,
                                         contentDescription = "待发送图片预览",
                                         contentScale = ContentScale.Crop,
-                                        modifier = Modifier.size(36.dp).clip(RoundedCornerShape(6.dp))
+                                        modifier = Modifier.size(36.dp).clip(RoundedCornerShape(KeJiRadius.Badge))
                                     )
                                 }
                                 Text(
@@ -469,7 +511,7 @@ fun CourseJointStudyPane(
                         )
                         quotedText?.takeIf { it.isNotBlank() }?.let { qSnippet ->
                             Surface(
-                                shape = RoundedCornerShape(999.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control),
                                 color = MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f),
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)),
                                 modifier = Modifier.clickable { onClearQuote() }
@@ -491,7 +533,7 @@ fun CourseJointStudyPane(
                     ) {
                         Box {
                             Surface(
-                                shape = RoundedCornerShape(10.dp),
+                                shape = RoundedCornerShape(KeJiRadius.Control),
                                 color = MaterialTheme.colorScheme.background,
                                 border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                                 modifier = Modifier.size(40.dp).clickable { showAttachMenu = true }
@@ -501,10 +543,10 @@ fun CourseJointStudyPane(
                                 }
                             }
                             DropdownMenu(expanded = showAttachMenu, onDismissRequest = { showAttachMenu = false }) {
-                                DropdownMenuItem(text = { Text("📷 拍照提问") }, onClick = { showAttachMenu = false; onCameraImage() })
-                                DropdownMenuItem(text = { Text("📱 手机协同拍摄") }, onClick = { showAttachMenu = false; onRemoteCameraImage() })
-                                DropdownMenuItem(text = { Text("🖼 从相册选图") }, onClick = { showAttachMenu = false; onGalleryImage() })
-                                DropdownMenuItem(text = { Text("📋 粘贴剪贴板图片") }, onClick = { showAttachMenu = false; onPasteImage() })
+                                DropdownMenuItem(leadingIcon = { androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(com.kejipad.app.R.drawable.kj_camera), null) }, text = { Text("拍照提问") }, onClick = { showAttachMenu = false; onCameraImage() })
+                                DropdownMenuItem(leadingIcon = { androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(com.kejipad.app.R.drawable.kj_phone), null) }, text = { Text("手机协同拍摄") }, onClick = { showAttachMenu = false; onRemoteCameraImage() })
+                                DropdownMenuItem(leadingIcon = { androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(com.kejipad.app.R.drawable.kj_photo), null) }, text = { Text("从相册选图") }, onClick = { showAttachMenu = false; onGalleryImage() })
+                                DropdownMenuItem(leadingIcon = { androidx.compose.material3.Icon(androidx.compose.ui.res.painterResource(com.kejipad.app.R.drawable.kj_paste), null) }, text = { Text("粘贴剪贴板图片") }, onClick = { showAttachMenu = false; onPasteImage() })
                             }
                         }
                         OutlinedTextField(
@@ -531,10 +573,11 @@ fun CourseJointStudyPane(
                                     }
                                 }
                             ),
-                            modifier = Modifier.weight(1f)
+                            modifier = Modifier.weight(1f),
+                            shape = RoundedCornerShape(KeJiRadius.Card)
                         )
                         if (streamingQa?.isStreaming == true) {
-                            OutlinedButton(onClick = onStopAsk, shape = RoundedCornerShape(12.dp)) {
+                            OutlinedButton(onClick = onStopAsk, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Icon(Icons.Default.Stop, contentDescription = null, modifier = Modifier.size(16.dp), tint = MaterialTheme.colorScheme.error)
                                 Spacer(Modifier.width(4.dp))
                                 Text("停止", color = MaterialTheme.colorScheme.error)
@@ -546,7 +589,7 @@ fun CourseJointStudyPane(
                                     onQaDraftChange("")
                                     onSubmitAsk(q)
                                 },
-                                shape = RoundedCornerShape(12.dp)
+                                shape = RoundedCornerShape(KeJiRadius.Control)
                             ) {
                                 Icon(Icons.AutoMirrored.Filled.Send, contentDescription = null, modifier = Modifier.size(15.dp))
                                 Spacer(Modifier.width(4.dp))
@@ -558,4 +601,42 @@ fun CourseJointStudyPane(
             }
         }
     }
+    pendingDeleteSession?.let { target ->
+        androidx.compose.material3.AlertDialog(
+            onDismissRequest = { pendingDeleteSession = null },
+            title = { Text("删除这条记录？", fontWeight = FontWeight.Bold) },
+            text = { Text("删除后无法恢复（共 ${target.turns.size} 轮问答）。") },
+            confirmButton = {
+                androidx.compose.material3.TextButton(onClick = {
+                    pendingDeleteSession = null
+                    if (expandedSavedId == target.id) expandedSavedId = null
+                    onDeleteSavedSession(target)
+                }) {
+                    Text("删除", color = MaterialTheme.colorScheme.error, fontWeight = FontWeight.SemiBold)
+                }
+            },
+            dismissButton = {
+                androidx.compose.material3.TextButton(onClick = { pendingDeleteSession = null }) {
+                    Text("取消")
+                }
+            }
+        )
+    }
+}
+
+internal fun estimateJointStudyChars(
+    notes: List<ClassNote>,
+    budgetChars: Int = 24000
+): Pair<Int, Boolean> {
+    val total = notes.sumOf { n ->
+        val docs = n.summaryMarkdown.length + n.lectureRecordMarkdown.length
+        if (docs > 0) docs else n.transcript.sumOf { it.text.length }
+    }
+    return total to (total > budgetChars)
+}
+
+internal fun formatJointStudyCharCount(chars: Int): String = when {
+    chars >= 10000 -> String.format(java.util.Locale.US, "约 %.1f 万字", chars / 10000f)
+    chars >= 1000 -> String.format(java.util.Locale.US, "约 %.1f 千字", chars / 1000f)
+    else -> "约 $chars 字"
 }

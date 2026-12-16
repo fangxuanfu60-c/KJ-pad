@@ -2,7 +2,7 @@ package com.kejipad.companion
 
 import android.content.Context
 import android.os.Build
-import kotlin.random.Random
+import java.security.SecureRandom
 
 object CompanionPrefs {
     private const val PREF_NAME = "kejipad_companion_prefs"
@@ -73,5 +73,9 @@ object CompanionPrefs {
             .apply()
     }
 
-    private fun generatePin(): String = Random.nextInt(1000, 10000).toString()
+    private val pinRng = SecureRandom()
+    private const val PIN_ALPHABET = "23456789ABCDEFGHJKLMNPQRSTUVWXYZ"
+
+    private fun generatePin(): String =
+        (1..6).map { PIN_ALPHABET[pinRng.nextInt(PIN_ALPHABET.length)] }.joinToString("")
 }

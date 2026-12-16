@@ -71,7 +71,18 @@ object CourseStorageManager {
         val dir = getCourseDir(context, semesterName, courseName)
         val safeTitle = sanitizeSegment(baseTitle, "课堂笔记")
         val cleanExt = ext.trimStart('.')
-        return File(dir, "$safeTitle.$cleanExt")
+        var suffix = 0
+        while (true) {
+            val stem = if (suffix == 0) safeTitle else "$safeTitle ($suffix)"
+            val file = File(dir,"$stem.$cleanExt")
+            if (file.createNewFile()) return file
+            suffix++
+        }
+    }
+
+    fun publishExport(context: Context, sourceFile: File, semesterName: String, courseName: String, mimeType: String) {
+        if (!syncToPublicDocuments(context,sourceFile,semesterName,courseName,mimeType))
+            throw java.io.IOException("无法写入公共文档，应用内文件库仍保留 ${sourceFile.name}")
     }
 
     fun syncToPublicDocuments(
@@ -89,40 +100,7 @@ object CourseStorageManager {
             val resolver = context.contentResolver
             val collection = MediaStore.Files.getContentUri("external")
 
-            // 查询是否已存在同 RELATIVE_PATH + DISPLAY_NAME 记录，避免重复生成 (1)(2) 副本
-            var existingUri: android.net.Uri? = null
-            val selection = "${MediaStore.MediaColumns.DISPLAY_NAME}=? AND (${MediaStore.MediaColumns.RELATIVE_PATH}=? OR ${MediaStore.MediaColumns.RELATIVE_PATH}=?)"
-            val selArgs = arrayOf(sourceFile.name, "$relPath/", relPath)
-            resolver.query(collection, arrayOf(MediaStore.MediaColumns._ID), selection, selArgs, null)?.use { c ->
-                if (c.moveToFirst()) {
-                    val idCol = c.getColumnIndex(MediaStore.MediaColumns._ID)
-                    if (idCol >= 0) {
-                        val id = c.getLong(idCol)
-                        existingUri = android.content.ContentUris.withAppendedId(collection, id)
-                    }
-                }
-            }
-
-            val matchedUri = existingUri
-            if (matchedUri != null) {
-                val overwritten = runCatching {
-                    val upd = ContentValues().apply {
-                        put(MediaStore.MediaColumns.IS_PENDING, 1)
-                        put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
-                    }
-                    resolver.update(matchedUri, upd, null, null)
-                    val out = resolver.openOutputStream(matchedUri, "wt")
-                        ?: error("无法打开已存在 MediaStore 输出流")
-                    out.use { o -> sourceFile.inputStream().use { inp -> inp.copyTo(o) } }
-                    upd.clear()
-                    upd.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                    resolver.update(matchedUri, upd, null, null)
-                    true
-                }.getOrDefault(false)
-                if (overwritten) return@runCatching true
-                runCatching { resolver.delete(matchedUri, null, null) }
-            }
-
+            // Insert a fresh pending item. Never truncate the last published copy.
             val values = ContentValues().apply {
                 put(MediaStore.MediaColumns.DISPLAY_NAME, sourceFile.name)
                 put(MediaStore.MediaColumns.MIME_TYPE, mimeType)
@@ -139,7 +117,7 @@ object CourseStorageManager {
                 }
                 values.clear()
                 values.put(MediaStore.MediaColumns.IS_PENDING, 0)
-                resolver.update(uri, values, null, null)
+                check(resolver.update(uri, values, null, null) > 0)
                 true
             } catch (e: Throwable) {
                 runCatching { resolver.delete(uri, null, null) }
@@ -154,12 +132,14 @@ object CourseStorageManager {
     ): List<StoredFileItem> {
         val root = getRootDir(context)
         val items = mutableListOf<StoredFileItem>()
+        val importDates = fileDates(context).all
 
         // 扫描层级目录：课记Pad / {学期} / {课程} / 文件
         root.listFiles()?.filter { it.isDirectory }?.forEach { semDir ->
             semDir.listFiles()?.filter { it.isDirectory }?.forEach { courseDir ->
                 courseDir.listFiles()?.filter { it.isFile }?.forEach { f ->
                     val ext = f.extension.lowercase()
+                    if (ext == "kjframes" || ext == "partial") return@forEach
                     val isAudio = ext in setOf("m4a", "mp3", "wav", "aac", "ogg")
                     items.add(
                         StoredFileItem(
@@ -169,7 +149,8 @@ object CourseStorageManager {
                             sizeBytes = f.length(),
                             lastModified = f.lastModified(),
                             isAudio = isAudio,
-                            linkedNoteId = linkedNoteMap[f.absolutePath]
+                            linkedNoteId = linkedNoteMap[f.absolutePath],
+                            importedAtMillis = importDates[f.absolutePath] as? Long
                         )
                     )
                 }
@@ -384,7 +365,22 @@ object CourseStorageManager {
         if (!moved) {
             error("重命名或移动文件失败，请检查文件名是否合法")
         }
+        val dates = fileDates(context)
+        (dates.all[sourceFile.absolutePath] as? Long)?.let { millis ->
+            dates.edit().remove(sourceFile.absolutePath).putLong(dest.absolutePath, millis).apply()
+        }
         dest
+    }
+
+    // A file's import date is written by the importer, not guessed from its mtime.
+    private fun fileDates(context: Context) = context.getSharedPreferences("keji_file_import_dates", Context.MODE_PRIVATE)
+
+    internal fun rememberFileImport(context: Context, file: File, atMillis: Long = System.currentTimeMillis()) {
+        fileDates(context).edit().putLong(file.absolutePath, atMillis).apply()
+    }
+
+    internal fun forgetFileImport(context: Context, file: File) {
+        fileDates(context).edit().remove(file.absolutePath).apply()
     }
 
     fun shareFile(context: Context, file: File, mimeType: String) {

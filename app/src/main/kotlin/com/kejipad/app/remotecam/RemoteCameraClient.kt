@@ -364,7 +364,7 @@ object RemoteCameraClient {
             tryConnectHttpChannel(context, settings, pin)
         }
 
-        val activeChannel = channelResult.getOrElse { err ->
+        var activeChannel = channelResult.getOrElse { err ->
             return@withContext Result.failure(err)
         }
         var activeRequestId: String? = null
@@ -378,28 +378,40 @@ object RemoteCameraClient {
             val reqId = createJson.getString("requestId")
             activeRequestId = reqId
 
-            val initialSt = RemoteCaptureState.fromWire(createJson.optString("state"))
-            onProgress(
-                RemoteCaptureProgress(
-                    phase = if (initialSt == RemoteCaptureState.CAPTURING) RemoteCapturePhase.CAPTURING else RemoteCapturePhase.WAITING_CONFIRM,
-                    channelLabel = activeChannel.channelLabel,
-                    message = if (initialSt == RemoteCaptureState.CAPTURING) {
-                        "手机「${activeChannel.deviceName}」已打开相机，请拍摄并确认…"
-                    } else {
-                        "已呼叫手机「${activeChannel.deviceName}」，正在拉起系统相机…"
+            val deadline = android.os.SystemClock.elapsedRealtime() + RemoteCameraProtocol.DEFAULT_REQUEST_TTL_MS
+            val peer = activeChannel.deviceName
+            suspend fun <T> retryTransfer(action: (TransportSession) -> Result<T>): T {
+                var count = 0
+                while (currentCoroutineContext().isActive) {
+                    val attempt = action(activeChannel)
+                    if (attempt.isSuccess) return attempt.getOrThrow()
+                    val err = attempt.exceptionOrNull()!!
+                    if (err is kotlinx.coroutines.CancellationException || err is SecurityException ||
+                        listOf("配对码","已取消","找不到","不存在","已过期","已拒绝").any { err.message.orEmpty().contains(it) }) throw err
+                    if (android.os.SystemClock.elapsedRealtime() >= deadline || ++count > 12)
+                        throw IllegalStateException("手机连接未恢复，请检查手机伴侣和网络",err)
+                    onProgress(RemoteCaptureProgress(RemoteCapturePhase.RESOLVING,activeChannel.channelLabel,
+                        "正在恢复连接，将继续接收本次照片（第 $count 次）"))
+                    delay(minOf(3000L, 500L * count))
+                    if (useBluetooth) {
+                        activeChannel.close()
+                        tryConnectBluetoothChannel(context, settings.remoteCameraBtAddress, pin).getOrNull()?.let { ch ->
+                            if (ch.deviceName == peer) activeChannel = ch else ch.close()
+                        }
                     }
-                )
-            )
-
-            var lastState = initialSt
-            if (initialSt != RemoteCaptureState.READY) {
+                }
+                throw kotlinx.coroutines.CancellationException("已取消拍照")
+            }
+            var lastState: RemoteCaptureState? = null
+            var lastLocked: Boolean? = null
+            if (RemoteCaptureState.fromWire(createJson.optString("state")) != RemoteCaptureState.READY) {
                 while (currentCoroutineContext().isActive) {
                     delay(650L)
-                    val statusObj = activeChannel.pollStatus(reqId, pin).getOrElse { err ->
-                        throw IllegalStateException("状态查询中断：${err.message}")
-                    }
+                    val statusObj = retryTransfer { it.pollStatus(reqId, pin) }
+                    val locked = statusObj.optBoolean("phoneLocked",false)
                     val st = RemoteCaptureState.fromWire(statusObj.optString("state"))
-                    if (st != lastState) {
+                    if (st != lastState || locked != lastLocked) {
+                        lastLocked = locked
                         lastState = st
                         when (st) {
                             RemoteCaptureState.CAPTURING -> onProgress(
@@ -428,7 +440,13 @@ object RemoteCameraClient {
                                 activeRequestId = null
                                 return@withContext Result.failure(IllegalStateException("等待拍照超时，请重试"))
                             }
-                            RemoteCaptureState.PENDING_CONFIRM -> Unit
+                            RemoteCaptureState.PENDING_CONFIRM -> onProgress(RemoteCaptureProgress(
+                                RemoteCapturePhase.WAITING_CONFIRM,activeChannel.channelLabel,
+                                when {
+                                    !statusObj.optBoolean("notificationsAvailable",true) -> "请解锁并打开手机伴侣，通知权限未开启"
+                                    locked -> "手机已锁屏，请解锁后点拍照通知，或打开手机伴侣"
+                                    else -> "请在手机上点拍照通知，或打开手机伴侣"
+                                }))
                         }
                     } else if (st == RemoteCaptureState.READY) {
                         break
@@ -453,13 +471,23 @@ object RemoteCameraClient {
                 )
             )
 
-            val outDir = File(context.cacheDir, "remote_captures").apply { mkdirs() }
+            val outDir = File(context.filesDir, "remote_captures").apply { mkdirs() }
             val cutoff = System.currentTimeMillis() - 15 * 60 * 1000L
             outDir.listFiles()?.filter { it.isFile && it.lastModified() < cutoff }?.forEach {
                 runCatching { it.delete() }
             }
             val outFile = File(outDir, "remote_${reqId}_${System.currentTimeMillis()}.jpg")
-            val dl = activeChannel.downloadImage(reqId, pin, outFile).getOrThrow()
+            val partial = File(outDir, outFile.name + ".part")
+            val dl = retryTransfer { transport ->
+                transport.downloadImage(reqId, pin, partial).mapCatching { meta ->
+                    val opts = android.graphics.BitmapFactory.Options().apply { inJustDecodeBounds = true }
+                    android.graphics.BitmapFactory.decodeFile(partial.absolutePath, opts)
+                    check(opts.outWidth > 0 && opts.outHeight > 0) { "图片校验失败" }
+                    java.io.RandomAccessFile(partial, "rw").use { it.fd.sync() }
+                    check(partial.renameTo(outFile)) { "照片保存失败" }
+                    meta
+                }
+            }
             runCatching { activeChannel.ackImage(reqId, pin) }
             activeRequestId = null
 
@@ -584,7 +612,7 @@ object RemoteCameraClient {
                     runCatching { insecureSocket?.close() }
                     return Result.failure(
                         IllegalStateException(
-                            "蓝牙连接手机失败，请确认手机端「课记拍照助手」已运行并已授予蓝牙权限（${fallbackErr.message ?: primaryErr.message}）"
+                            "蓝牙连接手机失败，请确认手机端「课记随拍」已运行并已授予蓝牙权限（${fallbackErr.message ?: primaryErr.message}）"
                         )
                     )
                 }

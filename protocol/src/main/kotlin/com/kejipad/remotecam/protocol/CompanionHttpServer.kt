@@ -232,6 +232,8 @@ class CompanionHttpServer(
     private fun sessionToStatusJson(s: RemoteCaptureSession): JSONObject = JSONObject().apply {
         put("requestId", s.requestId)
         put("state", s.state.wireValue)
+        put("phoneLocked", store.phoneLocked())
+        put("notificationsAvailable", store.notificationsAvailable())
         put("deviceName", deviceNameProvider())
         put("courseName", s.courseName)
         put("createdAtMillis", s.createdAtMillis)

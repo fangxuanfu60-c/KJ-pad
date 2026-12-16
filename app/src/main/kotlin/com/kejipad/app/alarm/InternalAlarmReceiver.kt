@@ -23,15 +23,24 @@ class InternalAlarmReceiver : BroadcastReceiver() {
             ClassAlarmScheduler.ACTION_PRE_CLASS_ALERT -> {
                 val courseId = intent.getStringExtra(ClassAlarmScheduler.EXTRA_COURSE_ID).orEmpty()
                 val settings = AppRepository.settings.value
-                if (!ClassAlarmScheduler.isHolidayDate(System.currentTimeMillis(), settings.holidayDates)) {
+                val now = System.currentTimeMillis()
+                if (!ClassAlarmScheduler.isHolidayDate(now, settings.holidayDates) &&
+                    !ClassAlarmScheduler.isCourseSkippedOnDate(context, courseId, now)
+                ) {
                     showPreClassAlert(context, courseId)
                 }
                 ClassAlarmScheduler.rescheduleAll(context)
             }
 
             ClassAlarmScheduler.ACTION_AUTO_STOP_RECORDING -> {
-                ClassRecordingService.stopAndProcess(context)
+                val state = com.kejipad.app.service.RecordingSessionManager.state.value
+                if (state.isRecording && state.plannedStopAtMillis > 0L &&
+                    System.currentTimeMillis() >= state.plannedStopAtMillis) {
+                    ClassRecordingService.stopAndProcess(context)
+                }
             }
+
+            LectureReminderScheduler.ACTION -> LectureReminderScheduler.handle(context, intent)
 
             ClassAlarmScheduler.ACTION_AUTO_RESUME_RECORDING -> {
                 ClassRecordingService.autoResumeFromBreak(context)

@@ -94,7 +94,7 @@ private class TimetableRemoteViewsFactory(
             val isToday = day == todayIndex
             WidgetDaySummary(
                 dayIndex = day,
-                dayLabel = if (isToday) "今天 · ${dayLabels[day]}" else dayLabels[day],
+                dayLabel = if (isToday) "今天" else dayLabels[day],
                 isToday = isToday,
                 coursesText = coursesText,
                 hasClasses = dayCourses.isNotEmpty()
@@ -111,11 +111,12 @@ private class TimetableRemoteViewsFactory(
     override fun getViewAt(position: Int): RemoteViews {
         val views = RemoteViews(context.packageName, R.layout.widget_timetable_day_item)
         val item = rows.getOrNull(position) ?: return views
+        views.setInt(R.id.widget_day_row, "setBackgroundResource", if (item.isToday) R.drawable.widget_today else android.R.color.transparent)
         views.setTextViewText(R.id.widget_day_label, item.dayLabel)
         views.setTextViewText(R.id.widget_day_courses, item.coursesText)
         views.setTextColor(
             R.id.widget_day_label,
-            if (item.isToday) Color.parseColor("#2563EB") else Color.parseColor("#1E293B")
+            if (item.isToday) widgetAccent() else Color.parseColor("#1E293B")
         )
         views.setTextColor(
             R.id.widget_day_courses,

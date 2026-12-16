@@ -1,10 +1,15 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.keJiColors
+import com.kejipad.app.ui.theme.onTint
+import com.kejipad.app.ui.components.KeJiAlertDialog
 import android.media.MediaPlayer
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
+import androidx.compose.foundation.border
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -30,6 +35,7 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
+import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AudioFile
 import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
@@ -43,7 +49,7 @@ import androidx.compose.material.icons.filled.PlayArrow
 import androidx.compose.material.icons.filled.Refresh
 import androidx.compose.material.icons.filled.Search
 import androidx.compose.material.icons.filled.Share
-import androidx.compose.material3.AlertDialog
+import androidx.compose.material.icons.automirrored.filled.OpenInNew
 import androidx.compose.material3.Button
 import androidx.compose.material3.CircularProgressIndicator
 import androidx.compose.material3.DropdownMenu
@@ -81,46 +87,51 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.style.TextAlign
 import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
-import com.kejipad.app.ai.DeepSeekAndAsrClient
 import com.kejipad.app.data.AppRepository
-import com.kejipad.app.model.ClassNote
 import com.kejipad.app.model.StoredFileItem
-import com.kejipad.app.model.TranscriptSegment
+import com.kejipad.app.model.RecordingKnowledge
+import com.kejipad.app.model.formatLibraryDateTime
+import com.kejipad.app.model.isKnowledgeNote
+import com.kejipad.app.model.libraryTime
+import com.kejipad.app.model.recordedDurationSec
+import com.kejipad.app.model.prepareFileRecordingNote
 import com.kejipad.app.storage.CourseStorageManager
 import com.kejipad.app.ui.components.KeJiEmptyState
 import com.kejipad.app.ui.components.KeJiStatusTag
 import com.kejipad.app.ui.components.KeJiStatusTone
+import com.kejipad.app.ui.components.LocalKeJiFeedback
 import com.kejipad.app.ui.theme.KeJiRadius
-import com.kejipad.app.ui.theme.SuccessGreen
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
-import java.text.SimpleDateFormat
-import java.util.Date
 import java.util.Locale
 import java.util.UUID
 
 @OptIn(ExperimentalLayoutApi::class)
 @Composable
 fun FilesScreen(
-    onOpenNote: () -> Unit,
+    requestedFolder: String = "",
+    onFolderConsumed: () -> Unit = {},
+    onOpenNote: (String) -> Unit,
+    onOpenRecorder: () -> Unit = {},
     isActiveTab: Boolean = true
 ) {
     val context = LocalContext.current
     val haptic = LocalHapticFeedback.current
     val scope = rememberCoroutineScope()
     val snackbarHostState = remember { SnackbarHostState() }
+    val feedback = LocalKeJiFeedback.current
     val semesters by AppRepository.semesters.collectAsState()
-    val settings by AppRepository.settings.collectAsState()
 
     var refreshTick by remember { mutableIntStateOf(0) }
     var isScanning by remember { mutableStateOf(true) }
-    val linkedNoteMap = remember(semesters) {
-        semesters.flatMap { it.notes }
-            .filter { it.audioPath.isNotBlank() }
-            .associate { it.audioPath to it.id }
+    val linkedNotes = remember(semesters) {
+        semesters.flatMap { it.notes }.filter { it.audioPath.isNotBlank() }.associateBy { it.audioPath }
     }
+    val linkedNoteMap = remember(linkedNotes) { linkedNotes.mapValues { it.value.id } }
+    val pendingJobs by AppRepository.pendingJobs.collectAsState()
+    val pendingById = remember(pendingJobs) { pendingJobs.associateBy { it.noteId } }
     val allCourses = remember(semesters) {
         semesters.flatMap { it.courses }
     }
@@ -140,7 +151,22 @@ fun FilesScreen(
     var selectedFolder by rememberSaveable { mutableStateOf("全部文件") }
     var fileSearchQuery by rememberSaveable { mutableStateOf("") }
     var fileTypeFilter by rememberSaveable { mutableStateOf("all") } // all / audio / doc
+    var fileSort by rememberSaveable { mutableStateOf("time") } // time / size
     var mobileShowFiles by rememberSaveable { mutableStateOf(false) }
+    val availableSpaceText = remember(refreshTick) {
+        val gb = context.filesDir.usableSpace / 1024.0 / 1024.0 / 1024.0
+        String.format(Locale.US, "可用 %.1f GB", gb)
+    }
+    androidx.compose.runtime.LaunchedEffect(requestedFolder, isActiveTab) {
+        if (isActiveTab && requestedFolder.isNotEmpty()) {
+            selectedFolder = requestedFolder
+            fileSearchQuery = ""
+            fileTypeFilter = "all"
+            mobileShowFiles = true
+            refreshTick++
+            onFolderConsumed()
+        }
+    }
     val typeFilteredAllFiles = remember(allFiles, fileTypeFilter) {
         when (fileTypeFilter) {
             "audio" -> allFiles.filter { it.isAudio }
@@ -151,14 +177,21 @@ fun FilesScreen(
     val folderGroups = remember(typeFilteredAllFiles) {
         typeFilteredAllFiles.groupBy { "${it.semesterName} / ${it.courseName}" }
     }
-    val shownFiles = remember(typeFilteredAllFiles, selectedFolder, fileSearchQuery) {
+    val shownFiles = remember(typeFilteredAllFiles, selectedFolder, fileSearchQuery, fileSort, linkedNotes) {
         val folderFiltered = if (selectedFolder == "全部文件") typeFilteredAllFiles
         else typeFilteredAllFiles.filter { "${it.semesterName} / ${it.courseName}" == selectedFolder }
         val q = fileSearchQuery.trim().lowercase(Locale.getDefault())
-        if (q.isBlank()) folderFiltered
+        val matched = if (q.isBlank()) folderFiltered
         else folderFiltered.filter {
             it.file.name.lowercase(Locale.getDefault()).contains(q) ||
                 it.courseName.lowercase(Locale.getDefault()).contains(q)
+        }
+        when (fileSort) {
+            "size" -> matched.sortedByDescending { it.sizeBytes }
+            "modified" -> matched.sortedByDescending { it.lastModified }
+            else -> matched.sortedByDescending {
+                libraryTime(linkedNotes[it.file.absolutePath], it.importedAtMillis, it.lastModified)?.millis ?: 0L
+            }
         }
     }
 
@@ -166,96 +199,55 @@ fun FilesScreen(
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var renameTarget by remember { mutableStateOf<StoredFileItem?>(null) }
     var summarizeTarget by remember { mutableStateOf<StoredFileItem?>(null) }
+    var manualTarget by remember { mutableStateOf<StoredFileItem?>(null) }
+    var organizingPath by remember { mutableStateOf("") }
+    var sortExpanded by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<StoredFileItem?>(null) }
-    var processingPath by remember { mutableStateOf("") }
+    val fileTasks = com.kejipad.app.ui.notes.rememberLectureTasks()
 
     val courseNameCandidates = remember(allCourses) {
         allCourses.map { it.name.trim() }.filter { it.isNotBlank() }.distinct()
     }
 
-    fun launchAiSummarizeForFile(item: StoredFileItem, chosenCourseName: String, moveToCourseFolder: Boolean) {
+    fun organizeAudio(item: StoredFileItem, course: String, move: Boolean, manualMemo: String? = null) {
+        if (organizingPath.isNotBlank()) return
+        organizingPath = item.file.absolutePath
         scope.launch {
-            var activeFile = item.file
-            val effectiveCourse = chosenCourseName.trim().ifBlank { item.courseName }
-            if (moveToCourseFolder && effectiveCourse != item.courseName) {
-                val oldPath = activeFile.absolutePath
-                val newBase = if (activeFile.nameWithoutExtension.contains(item.courseName)) {
-                    activeFile.nameWithoutExtension.replace(item.courseName, effectiveCourse)
-                } else {
-                    activeFile.nameWithoutExtension
+            try {
+                val note = withContext(Dispatchers.IO) {
+                    val effectiveCourse = course.trim().ifBlank { item.courseName }
+                    val activeFile = if (move && effectiveCourse != item.courseName) {
+                        CourseStorageManager.renameOrMoveFile(context, item.file, item.semesterName, effectiveCourse,
+                            item.file.nameWithoutExtension.replace(item.courseName, effectiveCourse)).getOrThrow().also {
+                            AppRepository.updateNoteAudioPath(context, item.file.absolutePath, it.absolutePath, effectiveCourse)
+                        }
+                    } else item.file
+                    check(activeFile.isFile) { "找不到原录音" }
+                    val path = activeFile.absolutePath
+                    val sem = AppRepository.semesters.value.firstOrNull { s ->
+                        s.notes.any { it.audioPath == path } || s.name == item.semesterName ||
+                            CourseStorageManager.sanitizeSegment(s.name, "默认学期") == item.semesterName
+                    } ?: AppRepository.activeSemester.value
+                    val millis = System.currentTimeMillis()
+                    val measuredSec = if (manualMemo == null) readAudioDuration(activeFile) else 0
+                    AppRepository.organizeFileRecording(context, sem.id, path) { previous ->
+                        prepareFileRecordingNote(previous, path, effectiveCourse, activeFile.nameWithoutExtension,
+                            CourseStorageManager.formatSize(activeFile.length()), measuredSec, millis,
+                            "n_" + UUID.randomUUID(), manualMemo)
+                    }.also { if (manualMemo == null) com.kejipad.app.work.TranscribeAndSummarizeWorker.fromExisting(context, it) }
                 }
-                CourseStorageManager.renameOrMoveFile(
-                    context = context,
-                    sourceFile = activeFile,
-                    semesterName = item.semesterName,
-                    targetCourseName = effectiveCourse,
-                    newBaseName = newBase
-                ).onSuccess { moved ->
-                    activeFile = moved
-                    AppRepository.updateNoteAudioPath(context, oldPath, moved.absolutePath, effectiveCourse)
-                    refreshTick++
-                }
+                refreshTick++
+                Toast.makeText(context, if (manualMemo == null) "已加入后台整理，可在任务记录查看进度"
+                    else "已手动收录，原音保留", Toast.LENGTH_SHORT).show()
+                if (manualMemo != null || note.isKnowledgeNote()) onOpenNote(note.id)
+            } catch (cancel: kotlinx.coroutines.CancellationException) {
+                throw cancel
+            } catch (error: Exception) {
+                refreshTick++
+                snackbarHostState.showSnackbar(error.message ?: "未能整理录音")
+            } finally {
+                organizingPath = ""
             }
-            processingPath = activeFile.absolutePath
-            val kw = allCourses.find { it.name == effectiveCourse }?.keywords.orEmpty()
-            val asr = DeepSeekAndAsrClient.transcribeAudio(activeFile, settings, kw)
-            if (asr.isFailure) {
-                processingPath = ""
-                snackbarHostState.showSnackbar("转写失败：${asr.exceptionOrNull()?.message}")
-                return@launch
-            }
-            val segs = asr.getOrDefault(emptyList())
-            val rawTxt = DeepSeekAndAsrClient.formatTranscriptCompactForLlm(segs)
-            val existingNote = item.linkedNoteId?.let { id ->
-                semesters.flatMap { it.notes }.find { it.id == id }
-            }
-            val ocrBlock = DeepSeekAndAsrClient.formatSlidesOcrBlock(existingNote?.attachments.orEmpty())
-            val dual = DeepSeekAndAsrClient.generateDualLectureDocuments(
-                courseName = effectiveCourse,
-                keywords = kw,
-                transcriptText = rawTxt,
-                bookmarks = existingNote?.anchors.orEmpty(),
-                settings = settings,
-                ocrNotesBlock = ocrBlock
-            )
-            processingPath = ""
-            val sum = dual.summaryResult
-            val rec = dual.recordResult
-            val md = sum.getOrElse { "转写文本：\n$rawTxt\n\n（背诵提纲失败：${it.message}）" }
-            val recMd = rec.getOrElse { existingNote?.lectureRecordMarkdown.orEmpty() }
-            val dateFmt = SimpleDateFormat("yyyy-MM-dd HH:mm", Locale.getDefault())
-            val note = (existingNote ?: ClassNote(
-                id = item.linkedNoteId ?: "n_${UUID.randomUUID().toString().take(8)}",
-                courseName = effectiveCourse,
-                title = activeFile.nameWithoutExtension,
-                createdAtText = dateFmt.format(Date(activeFile.lastModified())),
-                room = "文件库导入",
-                audioPath = activeFile.absolutePath,
-                durationSec = 1200,
-                sizeMb = CourseStorageManager.formatSize(activeFile.length())
-            )).copy(
-                courseName = effectiveCourse,
-                title = if (existingNote != null && effectiveCourse != existingNote.courseName && existingNote.title.contains(existingNote.courseName)) {
-                    existingNote.title.replace(existingNote.courseName, effectiveCourse)
-                } else {
-                    existingNote?.title ?: activeFile.nameWithoutExtension
-                },
-                audioPath = activeFile.absolutePath,
-                status = when {
-                    sum.isSuccess && rec.isSuccess -> "双文档已总结"
-                    sum.isSuccess -> "背诵提纲已总结"
-                    rec.isSuccess -> "课堂记录已总结"
-                    else -> "ASR 已转写"
-                },
-                metricsText = "文件库按《$effectiveCourse》双文档生成完成",
-                summaryMarkdown = md,
-                lectureRecordMarkdown = recMd,
-                transcript = segs.ifEmpty { listOf(TranscriptSegment(0, rawTxt)) }
-            )
-            AppRepository.addOrUpdateNoteInSemester(context, item.semesterName, note)
-            refreshTick++
-            Toast.makeText(context, "已按《$effectiveCourse》生成并保存课堂笔记", Toast.LENGTH_SHORT).show()
-            onOpenNote()
         }
     }
 
@@ -287,7 +279,8 @@ fun FilesScreen(
                     playingPath = ""
                     runCatching { mp.release() }
                     player = null
-                    Toast.makeText(context, "音频播放失败或文件已损坏", Toast.LENGTH_SHORT).show()
+                    feedback?.show("音频播放失败或文件已损坏", KeJiStatusTone.ERROR)
+                        ?: Toast.makeText(context, "音频播放失败或文件已损坏", Toast.LENGTH_SHORT).show()
                     true
                 }
                 prepare()
@@ -298,7 +291,8 @@ fun FilesScreen(
             runCatching { player?.release() }
             player = null
             playingPath = ""
-            Toast.makeText(context, "播放失败：${err.message}", Toast.LENGTH_SHORT).show()
+            feedback?.show("播放失败：${err.message}", KeJiStatusTone.ERROR)
+                ?: Toast.makeText(context, "播放失败：${err.message}", Toast.LENGTH_SHORT).show()
         }
     }
 
@@ -314,13 +308,14 @@ fun FilesScreen(
         val showFolderPane = isWide || !mobileShowFiles
         val showFilesPane = isWide || mobileShowFiles
 
-        Row(modifier = Modifier.fillMaxSize()) {
+        Row(modifier = Modifier.fillMaxSize().padding(if (isWide) 14.dp else 8.dp), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
             // 左侧文件夹目录树
             if (showFolderPane) {
                 Surface(
                     modifier = Modifier
-                        .let { if (isWide) it.width(280.dp) else it.fillMaxWidth() }
+                        .let { if (isWide) it.width(262.dp) else it.fillMaxWidth() }
                         .fillMaxHeight(),
+                    shape = RoundedCornerShape(KeJiRadius.Container),
                     color = MaterialTheme.colorScheme.surface,
                     border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant)
                 ) {
@@ -333,16 +328,15 @@ fun FilesScreen(
                             verticalAlignment = Alignment.CenterVertically
                         ) {
                             Column {
-                                Text("本地文件库", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
-                                Text("学期 / 课程层级目录", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                                Text("文件库", style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             }
                             IconButton(onClick = { refreshTick++ }, modifier = Modifier.size(32.dp)) {
                                 Icon(Icons.Default.Refresh, contentDescription = "刷新文件")
                             }
                         }
                         Surface(
-                            shape = RoundedCornerShape(10.dp),
-                            color = MaterialTheme.colorScheme.background,
+                            shape = RoundedCornerShape(KeJiRadius.Control),
+                            color = MaterialTheme.colorScheme.surfaceContainerLow,
                             border = BorderStroke(1.dp, MaterialTheme.colorScheme.outlineVariant),
                             modifier = Modifier
                                 .fillMaxWidth()
@@ -352,10 +346,10 @@ fun FilesScreen(
                                 modifier = Modifier.fillMaxWidth().padding(3.dp),
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
-                                listOf("all" to "全部", "doc" to "笔记", "audio" to "录音").forEach { (key, label) ->
+                                listOf("all" to "全部", "doc" to "资料", "audio" to "录音").forEach { (key, label) ->
                                     val selected = fileTypeFilter == key
                                     Surface(
-                                        shape = RoundedCornerShape(8.dp),
+                                        shape = RoundedCornerShape(KeJiRadius.Control),
                                         color = if (selected) MaterialTheme.colorScheme.primary else androidx.compose.ui.graphics.Color.Transparent,
                                         modifier = Modifier
                                             .weight(1f)
@@ -404,18 +398,6 @@ fun FilesScreen(
                             }
                         }
 
-                        Surface(
-                            color = MaterialTheme.colorScheme.background,
-                            shape = RoundedCornerShape(12.dp),
-                            modifier = Modifier.padding(10.dp).fillMaxWidth()
-                        ) {
-                            Text(
-                                text = "平板「文件管理 → 文档 → 课记Pad」内可直接查看同步后的录音与笔记。",
-                                style = MaterialTheme.typography.labelSmall,
-                                color = MaterialTheme.colorScheme.onSurfaceVariant,
-                                modifier = Modifier.padding(10.dp)
-                            )
-                        }
                     }
                 }
             }
@@ -426,12 +408,15 @@ fun FilesScreen(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
-                        .padding(18.dp),
+                        .clip(RoundedCornerShape(KeJiRadius.Container))
+                        .background(MaterialTheme.colorScheme.surface)
+                        .border(1.dp, MaterialTheme.colorScheme.outlineVariant, RoundedCornerShape(KeJiRadius.Container))
+                        .padding(16.dp),
                     verticalArrangement = Arrangement.spacedBy(12.dp)
                 ) {
                     if (!isWide) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { mobileShowFiles = false }) {
+                            TextButton(onClick = { mobileShowFiles = false }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("返回目录")
@@ -446,27 +431,41 @@ fun FilesScreen(
                         Column(modifier = Modifier.weight(1f)) {
                             Text(selectedFolder, style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.Bold)
                             Text(
-                                text = "共 ${shownFiles.size} 个本地文件（支持试听、分享、重命名与补跑 AI 总结）",
+                                text = "${shownFiles.size} 个文件 · $availableSpaceText",
                                 style = MaterialTheme.typography.bodySmall,
                                 color = MaterialTheme.colorScheme.onSurfaceVariant
                             )
                         }
-                        OutlinedButton(onClick = { refreshTick++ }, shape = RoundedCornerShape(12.dp)) {
-                            Icon(Icons.Default.Refresh, contentDescription = null, modifier = Modifier.size(16.dp))
-                            Spacer(Modifier.width(6.dp))
-                            Text("重新扫描")
+                        Row(verticalAlignment = Alignment.CenterVertically, horizontalArrangement = Arrangement.spacedBy(2.dp)) {
+                            Box {
+                                val options = mapOf("time" to "按显示日期", "modified" to "按文件修改", "size" to "按大小")
+                                TextButton(onClick = { sortExpanded = true },
+                                    contentPadding = PaddingValues(horizontal = 8.dp, vertical = 4.dp)) {
+                                    Text(options.getValue(fileSort) + " ▾", style = MaterialTheme.typography.bodySmall)
+                                }
+                                DropdownMenu(expanded = sortExpanded, onDismissRequest = { sortExpanded = false }) {
+                                    options.forEach { (key, label) ->
+                                        DropdownMenuItem(text = { Text(label) }, onClick = {
+                                            fileSort = key
+                                            sortExpanded = false
+                                        })
+                                    }
+                                }
+                            }
+                            IconButton(onClick = { refreshTick++ }) {
+                                Icon(Icons.Default.Refresh, contentDescription = "刷新文件")
+                            }
                         }
                     }
 
-                    Row(
-                        modifier = Modifier.fillMaxWidth(),
-                        horizontalArrangement = Arrangement.spacedBy(10.dp),
-                        verticalAlignment = Alignment.CenterVertically
-                    ) {
+                    Row(Modifier.fillMaxWidth()) {
                         OutlinedTextField(
+                            colors = androidx.compose.material3.OutlinedTextFieldDefaults.colors(
+                                unfocusedContainerColor = MaterialTheme.colorScheme.surfaceContainerLow,
+                                unfocusedBorderColor = androidx.compose.ui.graphics.Color.Transparent),
                             value = fileSearchQuery,
                             onValueChange = { fileSearchQuery = it },
-                            placeholder = { Text("搜索文件名或课程名...", style = MaterialTheme.typography.bodySmall) },
+                            placeholder = { Text("搜索文件或课程", style = MaterialTheme.typography.bodySmall) },
                             leadingIcon = { Icon(Icons.Default.Search, contentDescription = null, modifier = Modifier.size(18.dp)) },
                             trailingIcon = if (fileSearchQuery.isNotBlank()) {
                                 {
@@ -476,7 +475,7 @@ fun FilesScreen(
                                 }
                             } else null,
                             singleLine = true,
-                            shape = RoundedCornerShape(12.dp),
+                            shape = RoundedCornerShape(KeJiRadius.Card),
                             modifier = Modifier.weight(1f)
                         )
                     }
@@ -499,15 +498,28 @@ fun FilesScreen(
                             modifier = Modifier.fillMaxSize()
                         ) {
                             Box(contentAlignment = Alignment.Center, modifier = Modifier.padding(24.dp)) {
+                                val hasFilter = fileSearchQuery.isNotBlank() || fileTypeFilter != "all"
                                 KeJiEmptyState(
-                                    icon = Icons.Default.Folder,
-                                    title = "当前目录下暂无文件",
-                                    description = "开始录制一节课或导出任意 AI 笔记后，会自动按「课记Pad/学期/课程/」整理到这里。"
+                                    illustration = com.kejipad.app.R.drawable.kj_archive,
+                                    title = if (hasFilter) "没有匹配的文件" else "当前目录下暂无文件",
+                                    description = if (hasFilter) {
+                                        "当前搜索或类型筛选下没有结果，可一键清空筛选条件。"
+                                    } else {
+                                        "开始录制一节课或导出任意 AI 笔记后，会自动按「课记Pad/学期/课程/」整理到这里。"
+                                    },
+                                    actionLabel = if (hasFilter) "清除筛选" else "前往录音台",
+                                    onAction = {
+                                        if (hasFilter) {
+                                            fileSearchQuery = ""
+                                            fileTypeFilter = "all"
+                                        } else {
+                                            onOpenRecorder()
+                                        }
+                                    }
                                 )
                             }
                         }
                     } else {
-                        val dateFmt = remember { SimpleDateFormat("MM-dd HH:mm", Locale.getDefault()) }
                         Surface(
                             shape = RoundedCornerShape(KeJiRadius.Container),
                             color = MaterialTheme.colorScheme.surface,
@@ -520,12 +532,21 @@ fun FilesScreen(
                             ) {
                                 itemsIndexed(shownFiles, key = { _, it -> it.file.absolutePath }) { idx, item ->
                                     val isPlaying = playingPath == item.file.absolutePath
-                                    val isProcessing = processingPath == item.file.absolutePath
+                                    val note = linkedNotes[item.file.absolutePath]
+                                    val job = note?.id?.let(pendingById::get)
+                                    val isArchived = note?.isKnowledgeNote() == true
+                                    val isProcessing = note?.id?.let { it in fileTasks.busy } == true ||
+                                        organizingPath == item.file.absolutePath
+                                    val displayTime = libraryTime(note, item.importedAtMillis, item.lastModified)
+                                    val dateLabel = displayTime?.let { "${it.kind.label} ${formatLibraryDateTime(it.millis)}" } ?: "日期未知"
+                                    val modifiedLabel = if (fileSort == "modified" && item.lastModified > 0 &&
+                                        displayTime?.kind != com.kejipad.app.model.LibraryTimeKind.MODIFIED)
+                                        "文件修改于 ${formatLibraryDateTime(item.lastModified)}" else null
                                     val rowBg = when {
                                         isPlaying || isProcessing -> MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.22f)
                                         else -> MaterialTheme.colorScheme.surface
                                     }
-                                    Column(modifier = Modifier.fillMaxWidth().background(rowBg)) {
+                                    Column(modifier = Modifier.animateItem().fillMaxWidth().background(rowBg)) {
                                         Row(
                                             modifier = Modifier
                                                 .fillMaxWidth()
@@ -533,7 +554,7 @@ fun FilesScreen(
                                             verticalAlignment = Alignment.CenterVertically,
                                             horizontalArrangement = Arrangement.spacedBy(12.dp)
                                         ) {
-                                            val typeAccent = if (item.isAudio) MaterialTheme.colorScheme.primary else SuccessGreen
+                                            val typeAccent = if (item.isAudio) MaterialTheme.colorScheme.primary else keJiColors.success
                                             Surface(
                                                 shape = RoundedCornerShape(KeJiRadius.Control),
                                                 color = typeAccent.copy(alpha = 0.11f),
@@ -544,7 +565,7 @@ fun FilesScreen(
                                                         imageVector = if (item.isAudio) Icons.Default.AudioFile else Icons.Default.Description,
                                                         contentDescription = null,
                                                         modifier = Modifier.size(19.dp),
-                                                        tint = typeAccent
+                                                        tint = typeAccent.onTint(0.11f)
                                                     )
                                                 }
                                             }
@@ -568,27 +589,36 @@ fun FilesScreen(
                                                         modifier = Modifier.weight(1f, fill = false)
                                                     )
                                                     when {
-                                                        isProcessing -> KeJiStatusTag("总结中", KeJiStatusTone.PRIMARY)
                                                         isPlaying -> KeJiStatusTag("播放中", KeJiStatusTone.PRIMARY)
-                                                        !item.linkedNoteId.isNullOrBlank() -> KeJiStatusTag("已关联笔记", KeJiStatusTone.SUCCESS)
-                                                        item.isAudio -> KeJiStatusTag("未整理", KeJiStatusTone.NEUTRAL)
+                                                        job?.state == "RETRYING" -> KeJiStatusTag("等待重试", KeJiStatusTone.WARNING)
+                                                        isProcessing -> KeJiStatusTag("整理中", KeJiStatusTone.PRIMARY)
+                                                        note?.recordingKnowledge == RecordingKnowledge.MANUAL -> KeJiStatusTag("手动收录", KeJiStatusTone.SUCCESS)
+                                                        isArchived -> KeJiStatusTag("已收录", KeJiStatusTone.SUCCESS)
+                                                        note?.recordingKnowledge == RecordingKnowledge.NO_SPEECH -> KeJiStatusTag("未识别到内容", KeJiStatusTone.NEUTRAL)
+                                                        job?.state == "FAILED" || note?.recordingKnowledge == RecordingKnowledge.RETRY -> KeJiStatusTag("可重试", KeJiStatusTone.WARNING)
+                                                        job != null -> KeJiStatusTag("待整理", KeJiStatusTone.WARNING)
+                                                        item.isAudio -> KeJiStatusTag("仅录音", KeJiStatusTone.NEUTRAL)
                                                     }
                                                 }
                                                 Text(
-                                                    text = "$extLabel · ${item.courseName} · ${CourseStorageManager.formatSize(item.sizeBytes)} · ${dateFmt.format(Date(item.lastModified))}",
+                                                    text = listOfNotNull(dateLabel, note?.recordedDurationSec()?.let {
+                                                        if (it >= 60) "${it / 60} 分 ${it % 60} 秒" else "$it 秒"
+                                                    }).joinToString(" · "),
                                                     style = MaterialTheme.typography.labelSmall,
                                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
                                                     maxLines = 1,
                                                     overflow = TextOverflow.Ellipsis
                                                 )
+                                                Text(modifiedLabel ?: "$extLabel · ${item.courseName} · ${CourseStorageManager.formatSize(item.sizeBytes)}",
+                                                    style = MaterialTheme.typography.labelSmall,
+                                                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                                                    maxLines = 1, overflow = TextOverflow.Ellipsis)
                                             }
 
                                             var menuExpanded by remember(item.file.absolutePath) { mutableStateOf(false) }
                                             Row(horizontalArrangement = Arrangement.spacedBy(6.dp), verticalAlignment = Alignment.CenterVertically) {
                                                 if (item.isAudio) {
-                                                    OutlinedButton(
-                                                        shape = RoundedCornerShape(KeJiRadius.Control),
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                    TextButton(
                                                     onClick = { togglePreviewAudio(item) }
                                                 ) {
                                                     Icon(
@@ -600,32 +630,56 @@ fun FilesScreen(
                                                     Text(if (isPlaying) "暂停" else "试听", style = MaterialTheme.typography.labelMedium)
                                                 }
                                             } else {
-                                                OutlinedButton(
-                                                    shape = RoundedCornerShape(KeJiRadius.Control),
-                                                    contentPadding = PaddingValues(horizontal = 12.dp, vertical = 6.dp),
+                                                TextButton(
                                                     onClick = {
-                                                        val mime = CourseStorageManager.guessMimeType(item.file)
-                                                        CourseStorageManager.syncToPublicDocuments(context, item.file, item.semesterName, item.courseName, mime)
-                                                        CourseStorageManager.shareFile(context, item.file, mime)
+                                                        runCatching {
+                                                            com.kejipad.app.storage.HandoutImport.open(context, item.file)
+                                                        }.onFailure {
+                                                            feedback?.show("无法打开，请检查文件或安装对应的阅读器", KeJiStatusTone.ERROR)
+                                                        }
                                                     }
                                                 ) {
-                                                    Icon(Icons.Default.Share, contentDescription = null, modifier = Modifier.size(15.dp))
+                                                    Icon(Icons.AutoMirrored.Filled.OpenInNew, contentDescription = null, modifier = Modifier.size(15.dp))
                                                     Spacer(Modifier.width(4.dp))
-                                                    Text("分享", style = MaterialTheme.typography.labelMedium)
+                                                    Text("打开", style = MaterialTheme.typography.labelMedium)
                                                 }
                                             }
 
                                             Box {
-                                                IconButton(onClick = { menuExpanded = true }) {
-                                                    Icon(Icons.Default.MoreVert, contentDescription = "更多操作")
+                                                if (item.isAudio && !isArchived) {
+                                                    TextButton(onClick = { menuExpanded = true },
+                                                        contentPadding = PaddingValues(horizontal = 4.dp)) {
+                                                        Text("整理", style = MaterialTheme.typography.labelMedium)
+                                                    }
+                                                } else {
+                                                    IconButton(onClick = { menuExpanded = true }) {
+                                                        Icon(Icons.Default.MoreVert, contentDescription = "更多操作")
+                                                    }
                                                 }
                                                 DropdownMenu(
                                                     expanded = menuExpanded,
                                                     onDismissRequest = { menuExpanded = false }
                                                 ) {
-                                                    if (item.isAudio) {
+                                                    if (isArchived) {
                                                         DropdownMenuItem(
-                                                            text = { Text(if (isProcessing) "处理中..." else "补跑 AI 总结") },
+                                                            text = { Text("查看关联笔记") },
+                                                            leadingIcon = { Icon(Icons.AutoMirrored.Filled.MenuBook, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                                            onClick = {
+                                                                menuExpanded = false
+                                                                onOpenNote(note.id)
+                                                            }
+                                                        )
+                                                    }
+                                                    if (item.isAudio) {
+                                                        if (!isArchived) {
+                                                            DropdownMenuItem(
+                                                                text = { Text("手动收录到知识库") },
+                                                                enabled = !isProcessing,
+                                                                onClick = { menuExpanded = false; manualTarget = item }
+                                                            )
+                                                        }
+                                                        DropdownMenuItem(
+                                                            text = { Text(if (isProcessing) "处理中…" else "转写整理") },
                                                             leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                                             enabled = !isProcessing,
                                                             onClick = {
@@ -636,6 +690,7 @@ fun FilesScreen(
                                                     }
                                                     DropdownMenuItem(
                                                         text = { Text("改名 / 改课程") },
+                                                        enabled = !isProcessing,
                                                         leadingIcon = { Icon(Icons.Default.DriveFileRenameOutline, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                                         onClick = {
                                                             menuExpanded = false
@@ -649,12 +704,14 @@ fun FilesScreen(
                                                         onClick = {
                                                             menuExpanded = false
                                                             val mime = CourseStorageManager.guessMimeType(item.file)
-                                                            CourseStorageManager.syncToPublicDocuments(context, item.file, item.semesterName, item.courseName, mime)
+                                                            if (!CourseStorageManager.syncToPublicDocuments(context,item.file,item.semesterName,item.courseName,mime))
+                                                                Toast.makeText(context,"公共目录写入失败，仍可分享应用内副本",Toast.LENGTH_LONG).show()
                                                             CourseStorageManager.shareFile(context, item.file, mime)
                                                         }
                                                     )
                                                     DropdownMenuItem(
                                                         text = { Text("删除文件", color = MaterialTheme.colorScheme.error) },
+                                                        enabled = !isProcessing,
                                                         leadingIcon = { Icon(Icons.Default.Delete, contentDescription = null, tint = MaterialTheme.colorScheme.error, modifier = Modifier.size(18.dp)) },
                                                         onClick = {
                                                             menuExpanded = false
@@ -682,10 +739,32 @@ fun FilesScreen(
     }
     }
 
+    manualTarget?.let { target ->
+        var memo by remember(target) { mutableStateOf("") }
+        val linked = linkedNotes[target.file.absolutePath]
+        KeJiAlertDialog(
+            onDismissRequest = { manualTarget = null },
+            title = { Text("手动收录录音") },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+                    Text("保留原音并添加一条知识笔记，不会发起 AI 转写。可附一句重点，方便日后查找。",
+                        style = MaterialTheme.typography.bodySmall)
+                    OutlinedTextField(value = memo, onValueChange = { memo = it },
+                        label = { Text("随手记（可选）") }, modifier = Modifier.fillMaxWidth(), minLines = 2)
+                }
+            },
+            confirmButton = { Button(onClick = {
+                manualTarget = null
+                organizeAudio(target, linked?.courseName ?: target.courseName, move = false, manualMemo = memo)
+            }) { Text("收录") } },
+            dismissButton = { TextButton(onClick = { manualTarget = null }) { Text("取消") } }
+        )
+    }
+
     summarizeTarget?.let { target ->
-        var chosenCourse by remember(target) { mutableStateOf(target.courseName) }
+        var chosenCourse by remember(target) { mutableStateOf(linkedNotes[target.file.absolutePath]?.courseName ?: target.courseName) }
         var syncFolderMove by remember(target) { mutableStateOf(true) }
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = { summarizeTarget = null },
             title = { Text("确认课程归属并 AI 总结", fontWeight = FontWeight.Bold) },
             text = {
@@ -694,7 +773,7 @@ fun FilesScreen(
                     verticalArrangement = Arrangement.spacedBy(10.dp)
                 ) {
                     Text(
-                        text = "文件：${target.file.name}\n如果录错了课，直接点选下方正确课程名再总结，AI 会按正确课程与术语词表整理提纲。",
+                        text = "文件：${target.file.name}\n识别到有效内容才会收录；短句会保留逐字稿。也可返回选择「手动收录」。",
                         style = MaterialTheme.typography.bodySmall,
                         color = MaterialTheme.colorScheme.onSurfaceVariant
                     )
@@ -703,7 +782,8 @@ fun FilesScreen(
                         onValueChange = { chosenCourse = it },
                         label = { Text("目标课程名称") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(KeJiRadius.Card)
                     )
                     if (courseNameCandidates.isNotEmpty()) {
                         FlowRow(
@@ -713,7 +793,7 @@ fun FilesScreen(
                             courseNameCandidates.take(12).forEach { cname ->
                                 val selected = chosenCourse.trim() == cname
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control),
                                     color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.background,
                                     border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
                                     modifier = Modifier.clickable { chosenCourse = cname }
@@ -746,11 +826,11 @@ fun FilesScreen(
                 Button(onClick = {
                     val c = chosenCourse.trim().ifBlank { target.courseName }
                     summarizeTarget = null
-                    launchAiSummarizeForFile(target, c, moveToCourseFolder = syncFolderMove)
-                }) { Text("开始转写与总结") }
+                    organizeAudio(target, c, move = syncFolderMove)
+                }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("开始转写与总结") }
             },
             dismissButton = {
-                TextButton(onClick = { summarizeTarget = null }) { Text("取消") }
+                TextButton(onClick = { summarizeTarget = null }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
             }
         )
     }
@@ -758,7 +838,7 @@ fun FilesScreen(
     renameTarget?.let { target ->
         var newName by remember(target) { mutableStateOf(target.file.nameWithoutExtension) }
         var targetCourse by remember(target) { mutableStateOf(target.courseName) }
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = { renameTarget = null },
             title = { Text("重命名与调整归属课程", fontWeight = FontWeight.Bold) },
             text = {
@@ -771,14 +851,16 @@ fun FilesScreen(
                         onValueChange = { newName = it },
                         label = { Text("新文件名（自动保留 .${target.file.extension} 后缀）") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(KeJiRadius.Card)
                     )
                     OutlinedTextField(
                         value = targetCourse,
                         onValueChange = { targetCourse = it },
                         label = { Text("归属课程文件夹（录错课时直接改课）") },
                         singleLine = true,
-                        modifier = Modifier.fillMaxWidth()
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(KeJiRadius.Card)
                     )
                     if (courseNameCandidates.isNotEmpty()) {
                         FlowRow(
@@ -788,7 +870,7 @@ fun FilesScreen(
                             courseNameCandidates.take(12).forEach { cname ->
                                 val selected = targetCourse.trim() == cname
                                 Surface(
-                                    shape = RoundedCornerShape(999.dp),
+                                    shape = RoundedCornerShape(KeJiRadius.Control),
                                     color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.background,
                                     border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
                                     modifier = Modifier.clickable {
@@ -841,16 +923,16 @@ fun FilesScreen(
                         }
                     }
                     renameTarget = null
-                }) { Text("保存更改") }
+                }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("保存更改") }
             },
             dismissButton = {
-                TextButton(onClick = { renameTarget = null }) { Text("取消") }
+                TextButton(onClick = { renameTarget = null }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
             }
         )
     }
 
     deleteTarget?.let { target ->
-        AlertDialog(
+        KeJiAlertDialog(
             onDismissRequest = { deleteTarget = null },
             title = { Text("确认删除本地文件？", fontWeight = FontWeight.Bold) },
             text = {
@@ -872,7 +954,12 @@ fun FilesScreen(
                             player = null
                             playingPath = ""
                         }
-                        target.file.delete()
+                        if (!AppRepository.deleteUnsharedFile(target.file)) {
+                            Toast.makeText(context, "未删除，请检查录音状态、共享引用或文件权限", Toast.LENGTH_LONG).show()
+                            deleteTarget = null
+                            return@Button
+                        }
+                        CourseStorageManager.forgetFileImport(context, target.file)
                         if (target.isAudio) {
                             AppRepository.detachNoteAudioByPath(context, path)
                         }
@@ -883,15 +970,25 @@ fun FilesScreen(
                             Toast.LENGTH_LONG
                         ).show()
                         deleteTarget = null
-                    }
+                    },
+                    shape = RoundedCornerShape(KeJiRadius.Control)
                 ) { Text("确认删除") }
             },
             dismissButton = {
-                TextButton(onClick = { deleteTarget = null }) { Text("取消") }
+                TextButton(onClick = { deleteTarget = null }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
             }
         )
     }
 }
+
+private fun readAudioDuration(file: File): Int = runCatching {
+    val probe = android.media.MediaMetadataRetriever()
+    try {
+        val millis = probe.apply { setDataSource(file.absolutePath) }
+            .extractMetadata(android.media.MediaMetadataRetriever.METADATA_KEY_DURATION)?.toLongOrNull() ?: 0L
+        (millis / 1000L).coerceIn(0L, Int.MAX_VALUE.toLong()).toInt()
+    } finally { probe.release() }
+}.getOrDefault(0)
 
 @Composable
 private fun FolderTreeRow(
@@ -901,12 +998,10 @@ private fun FolderTreeRow(
     onClick: () -> Unit
 ) {
     Surface(
-        shape = RoundedCornerShape(12.dp),
-        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.6f) else MaterialTheme.colorScheme.background,
-        border = BorderStroke(
-            width = if (selected) 1.5.dp else 1.dp,
-            color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant
-        ),
+        shape = RoundedCornerShape(KeJiRadius.Card),
+        color = if (selected) MaterialTheme.colorScheme.primaryContainer.copy(alpha = 0.55f)
+            else androidx.compose.ui.graphics.Color.Transparent,
+        border = if (selected) BorderStroke(1.dp, MaterialTheme.colorScheme.primary.copy(alpha = 0.45f)) else null,
         modifier = Modifier.fillMaxWidth().clickable(onClick = onClick)
     ) {
         Row(
@@ -921,8 +1016,8 @@ private fun FolderTreeRow(
                 modifier = Modifier.size(20.dp)
             )
             Column(modifier = Modifier.weight(1f)) {
-                Text(title, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
-                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
+                Text(title, color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface, style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold, maxLines = 1, overflow = TextOverflow.Ellipsis)
+                Text(subtitle, style = MaterialTheme.typography.labelSmall, color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant, maxLines = 1)
             }
         }
     }

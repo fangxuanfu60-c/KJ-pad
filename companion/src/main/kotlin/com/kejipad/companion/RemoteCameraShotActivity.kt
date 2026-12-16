@@ -32,12 +32,12 @@ class RemoteCameraShotActivity : ComponentActivity() {
         if (!reqId.isNullOrBlank()) {
             val file = path?.let { File(it) }
             if (ok && file != null && file.exists() && file.length() > 0L) {
-                RemoteCameraCoordinator.submitCapturedPhoto(
+                val accepted = RemoteCameraCoordinator.submitCapturedPhoto(
                     requestId = reqId,
                     file = file,
                     takenWallMillis = System.currentTimeMillis()
                 )
-                Toast.makeText(this, "✓ 已拍好，正在传回平板", Toast.LENGTH_SHORT).show()
+                Toast.makeText(this, if (accepted) "✓ 已拍好，正在传回平板" else "本次拍照请求已失效", Toast.LENGTH_SHORT).show()
             } else {
                 runCatching { file?.delete() }
                 RemoteCameraCoordinator.failRequest(reqId, "手机端取消了拍照或未保存图片")
@@ -54,12 +54,31 @@ class RemoteCameraShotActivity : ComponentActivity() {
         if (savedInstanceState != null) {
             pendingRequestId = savedInstanceState.getString(KEY_REQ_ID)
             pendingPhotoPath = savedInstanceState.getString(KEY_PHOTO_PATH)
+            val savedReq = pendingRequestId
+            val active = RemoteCameraCoordinator.state.value.activeSession
+            if (savedReq.isNullOrBlank() || active == null || active.requestId != savedReq ||
+                active.state != RemoteCaptureState.CAPTURING
+            ) {
+                pendingRequestId = null
+                pendingPhotoPath = null
+                RemoteCameraCoordinator.isShotActivityActive = false
+                Toast.makeText(this, "拍照已中断，请回到平板重新点拍照", Toast.LENGTH_SHORT).show()
+                finishTransient()
+            }
             return
         }
 
         val reqId = intent?.getStringExtra(RemoteCameraCoordinator.EXTRA_APPROVE_REQUEST_ID)?.trim().orEmpty()
         if (reqId.isBlank()) {
             RemoteCameraCoordinator.isShotActivityActive = false
+            Toast.makeText(this, "未找到拍照请求，请在平板重新发起", Toast.LENGTH_SHORT).show()
+            finishTransient()
+            return
+        }
+
+        if (RemoteCameraCoordinator.isScreenLocked(this)) {
+            RemoteCameraCoordinator.isShotActivityActive = false
+            Toast.makeText(this, "请先解锁手机，再点一下通知拍照", Toast.LENGTH_LONG).show()
             finishTransient()
             return
         }
@@ -69,13 +88,19 @@ class RemoteCameraShotActivity : ComponentActivity() {
             (session.state != RemoteCaptureState.PENDING_CONFIRM && session.state != RemoteCaptureState.CAPTURING)
         ) {
             RemoteCameraCoordinator.isShotActivityActive = false
+            Toast.makeText(this, "拍照请求已过期，请回到平板重新点拍照", Toast.LENGTH_SHORT).show()
             finishTransient()
             return
         }
 
-        val approved = RemoteCameraCoordinator.approveRequest(reqId)
+        val approved = if (session.state == RemoteCaptureState.CAPTURING) {
+            session
+        } else {
+            RemoteCameraCoordinator.approveRequest(reqId)
+        }
         if (approved == null || approved.state != RemoteCaptureState.CAPTURING) {
             RemoteCameraCoordinator.isShotActivityActive = false
+            Toast.makeText(this, "没连上这次拍照请求，请回到平板重试", Toast.LENGTH_SHORT).show()
             finishTransient()
             return
         }

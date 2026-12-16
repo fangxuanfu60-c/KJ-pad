@@ -104,7 +104,12 @@ internal object CloudAsrClient {
         settings: AppSettings,
         courseKeywords: String,
         existingTaskId: String = "",
-        onTaskSubmitted: ((String) -> Unit)? = null
+        onTaskSubmitted: ((String) -> Unit)? = null,
+        onProgress: (Int) -> Unit = {},
+        checkpoint: File? = null,
+        onBlankPart: (Int) -> Unit = {},
+        onBlankRange: ((BlankAsrRange) -> Unit)? = null,
+        onTimestampedResult: () -> Unit = {}
     ): Result<List<TranscriptSegment>> = withContext(Dispatchers.IO) {
         runCatchingCancellable {
             val readyLocalDir = settings.localAsrModelDir.trim()
@@ -116,13 +121,17 @@ internal object CloudAsrClient {
                 if (readyLocalDir == null) {
                     error("尚未下载或配置端侧离线语音模型，请前往「设置 → 语音转文字 ASR」按需下载 SenseVoice 模型")
                 }
-                return@runCatchingCancellable LocalSherpaAsrEngine.transcribeAudioFile(readyLocalDir, audioFile)
+                return@runCatchingCancellable LocalSherpaAsrEngine.transcribeAudioFile(
+                    readyLocalDir, audioFile, settings.localAsrLanguage, onProgress, checkpoint, onBlankPart, onBlankRange
+                )
             }
             val base = settings.asrBaseUrl.trim().trimEnd('/')
             val model = settings.asrModel.trim()
             if (base.isBlank() || (settings.asrApiKey.trim().isBlank() && settings.asrAppId.trim().isBlank())) {
                 if (readyLocalDir != null) {
-                    return@runCatchingCancellable LocalSherpaAsrEngine.transcribeAudioFile(readyLocalDir, audioFile)
+                    return@runCatchingCancellable LocalSherpaAsrEngine.transcribeAudioFile(
+                        readyLocalDir, audioFile, settings.localAsrLanguage, onProgress, checkpoint, onBlankPart, onBlankRange
+                    )
                 }
                 error("请先在设置页填写语音转文字请求地址（Base URL）与 API Key，或下载端侧 SenseVoice 离线模型")
             }
@@ -131,23 +140,50 @@ internal object CloudAsrClient {
                 when {
                     base.contains("xfyun.cn", ignoreCase = true) && !base.contains("/v1") ->
                         transcribeIflytek(audioFile, settings, courseKeywords)
+                            .also { onTimestampedResult() }
 
                     shouldUseDashScopeFileTrans(base, model) ->
-                        transcribeDashScopeFileTrans(audioFile, settings, existingTaskId, onTaskSubmitted)
+                        transcribeDashScopeFileTrans(audioFile, settings, existingTaskId, onTaskSubmitted, onProgress)
+                            .also { onTimestampedResult() }
 
                     (base.contains("compatible-mode", ignoreCase = true) || base.endsWith("/chat/completions")) &&
                         (model.contains("qwen", ignoreCase = true) ||
                             model.contains("audio", ignoreCase = true) ||
                             model.contains("gemini", ignoreCase = true)) ->
-                        transcribeAliyunBailian(audioFile, settings, courseKeywords)
+                        if (checkpoint != null && base.contains("compatible-mode") &&
+                            model.contains("qwen",true) && audioFile.extension.equals("m4a",true) &&
+                            audioFile.length() > 4L * 1024 * 1024) {
+                            val missing = mutableListOf<BlankAsrRange>()
+                            val output = mutableListOf<TranscriptSegment>()
+                            val cache = LectureParts(checkpoint)
+                            val source = "cloud-v2:"+audioFingerprint(audioFile)+"|"+courseKeywords
+                            splitM4a(audioFile,checkpoint) { part,start,end ->
+                                val startSec = (start/1000000).toInt().coerceAtLeast(0)
+                                val endSec = (end/1000000).toInt().coerceAtLeast(startSec)
+                                val text = cache.loadOrGenerate(source,"asr:$start-$end",base+model,acceptEmpty = true) {
+                                    val result = transcribeAliyunBailian(part,settings,courseKeywords)
+                                    result.joinToString(" ") { it.text }
+                                }
+                                if (text.isNotBlank()) output.add(TranscriptSegment(startSec,text))
+                                else {
+                                    missing.add(BlankAsrRange(startSec, endSec))
+                                }
+                                onProgress(endSec)
+                            }
+                            missing.forEach { onBlankPart(it.startSec); onBlankRange?.invoke(it) }
+                            output
+                        } else transcribeAliyunBailian(audioFile, settings, courseKeywords)
 
                     else -> transcribeOpenAiCompatible(audioFile, settings, courseKeywords)
+                            .also { onTimestampedResult() }
                 }
             } catch (e: kotlinx.coroutines.CancellationException) {
                 throw e
             } catch (cloudErr: Throwable) {
                 if (readyLocalDir != null) {
-                    LocalSherpaAsrEngine.transcribeAudioFile(readyLocalDir, audioFile)
+                    LocalSherpaAsrEngine.transcribeAudioFile(
+                        readyLocalDir, audioFile, settings.localAsrLanguage, onProgress, checkpoint, onBlankPart, onBlankRange
+                    )
                 } else {
                     throw cloudErr
                 }
@@ -240,7 +276,8 @@ internal object CloudAsrClient {
         audioFile: File,
         settings: AppSettings,
         existingTaskId: String = "",
-        onTaskSubmitted: ((String) -> Unit)? = null
+        onTaskSubmitted: ((String) -> Unit)? = null,
+        onProgress: (Int) -> Unit = {}
     ): List<TranscriptSegment> {
         val apiKey = settings.asrApiKey.trim()
         if (apiKey.isBlank()) error("尚未填写阿里云百炼 ASR API Key")
@@ -334,6 +371,7 @@ internal object CloudAsrClient {
             }
             delay(pollInterval)
             attempt++
+            if (attempt % 5 == 0) onProgress(-((System.currentTimeMillis() - (deadlineMs - ASYNC_POLL_WINDOW_MS)) / 1000).toInt())
 
             val pollReq = Request.Builder()
                 .url("$origin/api/v1/tasks/$taskId")

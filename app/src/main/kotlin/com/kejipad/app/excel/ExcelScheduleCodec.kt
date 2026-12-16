@@ -643,7 +643,7 @@ object ExcelScheduleCodec {
     private fun fromMinutes(total: Int): String =
         String.format(Locale.US, "%02d:%02d", (total / 60).coerceIn(0, 23), (total % 60).coerceIn(0, 59))
 
-    private fun parseMatrixSchedule(
+    internal fun parseMatrixSchedule(
         grid: List<List<String>>,
         startRow: Int,
         dayCols: Map<Int, Int>,
@@ -659,11 +659,37 @@ object ExcelScheduleCodec {
             val row = grid[r]
             val col0 = row.getOrNull(0)?.trim().orEmpty()
             val timeMatch = Regex("(\\d{2}:\\d{2})\\s*[-~]\\s*(\\d{2}:\\d{2})").find(col0)
-            val rowNums = if (timeMatch != null && !col0.contains("中午")) {
+            val noonLabel = "中午" in col0 || "午休" in col0
+            val explicitNums = if (timeMatch != null) {
                 val beforeTime = col0.substringBefore(timeMatch.value)
-                Regex("\\d+").findAll(beforeTime).mapNotNull { it.value.toIntOrNull() }.toList()
+                Regex("\\d+").findAll(beforeTime).mapNotNull { it.value.toIntOrNull() }.filter { it in 1..15 }.toList()
             } else emptyList()
+            val noonStart = timeMatch?.groupValues?.get(1)?.let { com.kejipad.app.model.parseScheduleClock(it) }
+            val noonEnd = timeMatch?.groupValues?.get(2)?.let { com.kejipad.app.model.parseScheduleClock(it) }
+            val exactNoon = noonLabel && noonStart != null && noonEnd != null && noonEnd > noonStart
+            val rowNums = explicitNums.ifEmpty {
+                // Numeric position is display-only. The visible/source clock always wins for a timed noon row.
+                if (!exactNoon) emptyList() else listOfNotNull(
+                    (slots.firstOrNull { com.kejipad.app.model.parseScheduleClock(it.startTime)?.let { t -> t >= checkNotNull(noonStart) } == true }
+                        ?: slots.lastOrNull())?.id?.toIntOrNull()
+                )
+            }
 
+            if (noonLabel && (!exactNoon || rowNums.isEmpty())) {
+                // The row contains no reliable interval; preserve class names for confirmation, not an invented alarm.
+                for (colIdx in dayCols.keys) {
+                    val cell = row.getOrNull(colIdx).orEmpty()
+                    for (block in cell.split(Regex("\\r?\\n\\s*\\r?\\n"))) {
+                        val lines = block.lines().map { it.trim() }.filter { it.isNotEmpty() }
+                        val name = lines.firstOrNull() ?: continue
+                        extraUnscheduled.add(UnscheduledCourse(
+                            id = "u_${UUID.randomUUID().toString().take(8)}", code = "", name = name,
+                            teacher = lines.getOrNull(1).orEmpty(), className = "原表中午，待确认时间", groupInfo = col0
+                        ))
+                    }
+                }
+                continue
+            }
             if (rowNums.isEmpty()) {
                 val rowText = row.filter { it.isNotBlank() }.joinToString(" ")
                 if (rowText.contains(";") && rowText.contains("周")) {
@@ -723,8 +749,10 @@ object ExcelScheduleCodec {
                     val activeWeeks = parseActiveWeeks(weeksText)
                     val (sw, ew, wt) = parseWeeksRange(weeksText)
 
-                    val startTime = resolveSlotTime(startNode, slots, isEnd = false)
-                    val endTime = resolveSlotTime(endNode, slots, isEnd = true)
+                    val startTime = if (exactNoon) checkNotNull(timeMatch).groupValues[1]
+                        else resolveSlotTime(startNode, slots, isEnd = false)
+                    val endTime = if (exactNoon) checkNotNull(timeMatch).groupValues[2]
+                        else resolveSlotTime(endNode, slots, isEnd = true)
 
                     val teacherLine = lines.getOrNull(1)?.takeIf { it != weekSectionLine } ?: "授课教师"
                     val roomLine = lines.lastOrNull { l -> l != lines[0] && l != teacherLine && l != weekSectionLine }
@@ -751,7 +779,8 @@ object ExcelScheduleCodec {
                             weekType = wt,
                             activeWeeks = activeWeeks,
                             spanSlots = step,
-                            colorIndex = colorIdx
+                            colorIndex = colorIdx,
+                            autoRecord = !exactNoon
                         )
                     )
                 }
