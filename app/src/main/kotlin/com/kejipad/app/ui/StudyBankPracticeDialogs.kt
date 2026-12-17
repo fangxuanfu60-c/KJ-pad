@@ -1,5 +1,6 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import com.kejipad.app.ui.theme.onTint
 import com.kejipad.app.ui.theme.keJiColors
 import android.media.MediaPlayer
@@ -49,7 +50,6 @@ import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.automirrored.filled.Undo
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CheckCircle
 import androidx.compose.material.icons.filled.ChevronLeft
 import androidx.compose.material.icons.filled.ChevronRight
@@ -431,7 +431,7 @@ internal fun StudyPracticeStage(
                             verticalAlignment = Alignment.CenterVertically,
                             horizontalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Icon(Icons.Default.AutoAwesome, null, modifier = Modifier.size(15.dp), tint = cs.primary)
+                            Icon(KeJiAiGlyphs.Conversation, null, modifier = Modifier.size(15.dp), tint = cs.primary)
                             Text(
                                 text = "题内助教追问",
                                 style = MaterialTheme.typography.labelMedium,
@@ -1386,7 +1386,7 @@ private fun CardFooterRow(
                     Spacer(Modifier.width(6.dp))
                     Text("正在从原声精编…", style = MaterialTheme.typography.labelMedium)
                 } else {
-                    Icon(Icons.Default.AutoAwesome, null, Modifier.size(15.dp))
+                    Icon(KeJiAiGlyphs.Practice, null, Modifier.size(15.dp))
                     Spacer(Modifier.width(4.dp))
                     Text("本地速刷 · AI 原声精编本讲", style = MaterialTheme.typography.labelMedium)
                 }
@@ -2159,7 +2159,7 @@ private fun ProvenanceCard(
                                 horizontalArrangement = Arrangement.spacedBy(4.dp)
                             ) {
                                 Icon(
-                                    Icons.Default.AutoAwesome,
+                                    KeJiAiGlyphs.Conversation,
                                     contentDescription = null,
                                     modifier = Modifier.size(13.dp),
                                     tint = if (inlineAiExpanded) cs.onPrimary else cs.primary

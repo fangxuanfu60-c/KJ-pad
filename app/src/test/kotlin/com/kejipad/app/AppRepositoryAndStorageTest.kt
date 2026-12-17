@@ -198,7 +198,7 @@ class AppRepositoryAndStorageTest {
                 notes = listOf(
                     ClassNote(
                         id = "n_conflict",
-                        courseName = "景观生态学",
+                        courseName = "拟例课10",
                         title = "本地旧版标题",
                         createdAtText = "2026-11-20",
                         room = "2-209",
@@ -216,7 +216,7 @@ class AppRepositoryAndStorageTest {
                   "notes": [
                     {
                       "id": "n_conflict",
-                      "courseName": "景观生态学",
+                      "courseName": "拟例课10",
                       "title": "备份新版标题",
                       "createdAtText": "2026-11-20",
                       "room": "2-209",
@@ -224,7 +224,7 @@ class AppRepositoryAndStorageTest {
                     },
                     {
                       "id": "n_new",
-                      "courseName": "土地资源学",
+                      "courseName": "拟例课04",
                       "title": "新增知识库笔记",
                       "createdAtText": "2026-11-21",
                       "room": "2-135",
@@ -807,7 +807,7 @@ class AppRepositoryAndStorageTest {
                     customPromptPresets = listOf(
                         com.kejipad.app.model.PromptPreset(
                             id = "pp_eco",
-                            name = "环境经济学专项",
+                            name = "拟例课11专项",
                             summaryPrompt = "自定义总结{{course}}",
                             companionPrompt = "自定义陪学{{course}}",
                             floatingPrompt = "自定义浮窗{{course}}",
@@ -822,7 +822,7 @@ class AppRepositoryAndStorageTest {
             assertEquals("pp_eco", AppRepository.settings.value.activePromptPresetId)
             assertEquals(1, AppRepository.settings.value.customPromptPresets.size)
             assertEquals("环境案例命题", AppRepository.settings.value.customPromptPresets.single().studyQuestionPrompt)
-            assertEquals("环境经济学专项", AppRepository.settings.value.customPromptPresets.first().name)
+            assertEquals("拟例课11专项", AppRepository.settings.value.customPromptPresets.first().name)
             assertEquals("自定义陪学{{course}}", AppRepository.settings.value.companionPrompt)
 
             // 验证旧配置 v1 中遗留的 preferTavilyWhenConfigured=true 经加载后安全迁回原生联网优先（false）

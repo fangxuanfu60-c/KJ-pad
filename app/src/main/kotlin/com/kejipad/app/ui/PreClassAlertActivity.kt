@@ -190,7 +190,7 @@ class PreClassAlertActivity : ComponentActivity() {
             currentWeek = AppRepository.activeSemester.value.currentWeek,
             mergeEnabled = settings.mergeConsecutiveClasses
         )
-        val mergedNote = if (mergedEnd != target.endTime) "连堂已自动合并至 $mergedEnd" else "下课自动停止"
+        val mergedNote = if (mergedEnd != target.endTime) "连堂 · 手动结束" else "手动结束"
         val submitted = ClassRecordingService.startRecording(
             context = this,
             courseId = target.id,
@@ -198,7 +198,7 @@ class PreClassAlertActivity : ComponentActivity() {
             teacher = target.teacher,
             room = target.room,
             endTime = mergedEnd,
-            scheduleDesc = "授课教师：${target.teacher} · 定时：${target.startTime}-$mergedEnd（$mergedNote）"
+            scheduleDesc = "授课教师：${target.teacher} · 课表：${target.startTime}-$mergedEnd（$mergedNote）"
         )
         if (submitted && !isAuto) {
             startActivity(

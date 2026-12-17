@@ -15,6 +15,7 @@ internal const val TRANSCRIBE = "录音整理"
 internal const val MERGE = "合并分段"
 internal const val EXTRA = "回答命题"
 internal const val DOC = NoteBatchWorker.DOCS
+internal const val DERIVE = "按模板另存"
 internal const val QUIZ = NoteBatchWorker.BANK
 internal data class Plan(val id: String, val steps: List<String>, val sources: List<String> = emptyList(),
     val trash: Boolean = false, val auto: Boolean = false, val turn: String = "") {
@@ -29,7 +30,7 @@ internal fun stageOf(job: WorkInfo): Stage? {
     fun value(prefix: String) = job.tags.find { it.startsWith(prefix) }?.removePrefix(prefix).orEmpty()
     val legacy = value("kejipad_transcribe_")
     val note = value("note:").ifBlank { legacy }.ifBlank { return null }
-    val action = listOf(MERGE,DOC,QUIZ,EXTRA,TRANSCRIBE,RECORD_ONLY,SUMMARY_ONLY).firstOrNull { it in job.tags }
+    val action = listOf(MERGE,DOC,QUIZ,EXTRA,TRANSCRIBE,RECORD_ONLY,SUMMARY_ONLY,DERIVE).firstOrNull { it in job.tags }
         ?: if (legacy.isNotEmpty() && !job.state.isFinished) TRANSCRIBE else return null
     val reason = job.outputData.getString("reason")
     val pending = !job.state.isFinished

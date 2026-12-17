@@ -36,7 +36,9 @@ data class CourseItem(
     val autoRecord: Boolean = true,
     val skipWeekNumber: Int = -1,
     val skippedWeeks: Set<Int> = emptySet(),
-    val keywords: String = ""
+    val keywords: String = "",
+    val lecturePromptPresetId: String? = null,
+    val lecturePromptOverrides: Map<Int, String> = emptyMap()
 ) {
     fun isActiveInWeek(week: Int): Boolean {
         if (activeWeeks.isNotEmpty()) {
@@ -184,7 +186,9 @@ data class ClassNote(
     val deletedAtMillis: Long = 0L,
     val classAffairsMarkdown: String = "",
     val recordingKnowledge: RecordingKnowledge? = null,
-    val savedAtMillis: Long = 0L
+    val savedAtMillis: Long = 0L,
+    val lecturePromptSnapshot: LecturePromptSnapshot? = null,
+    val derivedFromNoteId: String? = null
 )
 
 data class SemesterData(
@@ -496,13 +500,44 @@ sourceQuote单独保存能够支持答案的原始材料片段，忠实保留原
 - 用户明确要求详细解释时，允许充分展开。"""
 
 
+    private const val CHAPTER_PRESET_ID = "builtin_chapter_lecture"
+    private const val CHAPTER_RECORD_PROMPT = """整理《{{course}}》的课堂记录，课程术语参考：{{keywords}}。
+按讲授主线分主题，用能说明内容的短标题。交代概念、条件、推导或操作步骤；例题保留已给出的题设、关键过程与结论。不要为了凑章节重复同一内容。
+若老师回到前一个主题，把能看到的重复并入原主题，补记新条件或例子。后文明确纠正前文时，以已证实的纠正为主，原误解只在有助理解时简述；无法裁定的冲突并列，不自行选边。
+保留与课程相关的师生问答、纠错、拖堂讲授和课间答疑；预计课间只供参考，无关闲聊可略。作业、考试和课程通知按既定课堂事务区块另列，原文有题目、提交方式、期限、时间或地点才写。
+优先使用逐字稿，并用课件核对术语与公式；只有输入中确有对应原句和可靠时间标记时才复制时间戳。不要推测说话者、补造引用或补齐看不到的录音段。"""
+    private const val CHAPTER_SUMMARY_PROMPT = """把《{{course}}》整理成便于复习的分章讲义，课程术语参考：{{keywords}}。
+按知识主题组织章节，不按录音切片罗列。每章先写核心问题和结论，再写有依据的定义、适用条件、公式及符号、推导或操作步骤；例题提炼题设、解法和易错点。无对应材料的层次不写，不照抄整段对话。
+将可见材料里反复出现的同一主题并为一处，补充后来讲到的新点；教师明确修正的说法优先，未分辨清楚的冲突保留差异。保留能帮助理解知识的课堂答疑和课间答疑，无关闲聊略去。考试方式、作业期限等行政事项留在配套课堂记录，讲义只保留知识性考点，不把老师重复强调升级为必考。
+逐字稿优先；用课件核对术语与公式，不把补充说明写成老师原话。原文和可靠时间标记同时对应才复制时间戳，没有就不标，不补造页码、来源或未见章节。"""
+
     val BUILT_IN_PRESETS = listOf(
         PromptPreset("default", "教材精讲 · 考点掌握", DEFAULT_SUMMARY_PROMPT,
-            DEFAULT_COMPANION_PROMPT, DEFAULT_FLOATING_PROMPT, builtIn = true)
+            DEFAULT_COMPANION_PROMPT, DEFAULT_FLOATING_PROMPT, builtIn = true),
+        PromptPreset(CHAPTER_PRESET_ID, "分章讲义", CHAPTER_SUMMARY_PROMPT,
+            DEFAULT_COMPANION_PROMPT, DEFAULT_FLOATING_PROMPT, builtIn = true,
+            recordPrompt = CHAPTER_RECORD_PROMPT),
+        activityPreset("builtin_meeting", "组会",
+            """围绕议题保存讨论脉络和提出的不同观点；区分意见、备选方案、未决争议与已确认的决定，不能把建议升格成决议。记录实际约定的后续事项；负责人和时间只在原话明确时写，不能猜。没有记录的内容不补。""",
+            """按议题整理讨论、已确认的决定、未决事项和后续待办。有明确共识才列决定；待办只列实际约定的任务，负责人和期限缺失则留空。不要把组会默认当科研汇报或实务会议。"""),
+        activityPreset("builtin_talk", "讲座",
+            """按讲座推进记录主题、主讲人的论点、支持它的例证与论证、明确提出的问题和答复。保留出现在材料里的延伸阅读或后续活动，不代填书目、出处、姓名、时间或网址；保留讲者观点与听众提问的区别。""",
+            """按主题用「论点—论据/例证—结论或启发」整理讲座要点，分开写实质问答和原材料出现的后续资源。例证不是普遍结论；讲者的观点、现场信息和核实过的事实不要混写，不添加未提到的推荐。"""),
+        activityPreset("builtin_practicum", "实验课",
+            """实验课也可以是人文分析、语言练习、创作、田野观察、技能实训或理工实践。逐项写下可依据资料还原的完整操作流程，不只列目标或概括结果。先标任务与准备/前置条件，再按实际操作顺序编号：每步写具体动作、操作对象和已明确的输入、材料/工具及判断标准；在对应步骤保留分支、纠错、检查点和关键警示，最后记录观察、产出、反馈与限制。课堂边讲边做或稍后补充步骤时，把同一任务的零散内容归位到原流程；只保留有依据的适用条件和先后关系，标明是示范、计划或实际完成。若准备、顺序、某步做法或判定标准没讲清，指出具体缺哪一段，不补编。同时记录课堂实际讲到的原理与步骤依据（为何这么做、为什么先后有别），以及实际给出的范例、规范、评分标准和对照材料；把“怎么判断做对了”的可观察标准写到相关步骤或结果检查点。例如创作课可用老师点出的构图对照，语言练习可用课堂的示范复述和评价准则，田野课可用现场讲解的记录规范；这些只是可能的形式，不得补编例子、标准或材料。原理或步骤理由没讲就标未说明，不把课外知识冒充课堂讲授。不预设仪器、定量数据、代码、科研假设或理工报告体例。""",
+            """为每项任务写可照着复练的完整操作流程：先写任务和准备/前置条件，再按实际先后编号写全已给出的关键步骤，具体说明每步做什么、如何判断；输入、工具或材料只有资料出现才列。分支条件、纠错办法、检查点、警示与不可颠倒的先后应放回对应步骤，最后写明观察、产出、反馈与限制。把课间答疑、示范中打断的解释、教师后来补说的步骤归到同一任务；仅在原话支持时说明这些补充适用于什么情况。明确区分示范、计划和实际产出。缺口直接标明在哪一步、哪一环节，或哪些顺序无法确定，不编造。另整理实际讲过的原理、关键步骤的依据和“怎么判断做对”的标准，让复练者知道为何这么做、如何自查。把课堂给出的示范范例、规范、评分标准或对照材料附在相关步骤，区分示范与必须达标的要求。例如语言练习的示范复述与评议准则、创作练习的构图对照、田野练习的记录规范，只在材料确有时才列；无证不编，不把外部知识冒充课堂内容。语言复述、创作迭代、访谈/田野观察、人文分析、实训与理工都用该任务自身的表达，不硬套仪器、量化数据、代码或理工 SOP。""")
     )
 
-    fun allPresets(customPresets: List<PromptPreset>) =
-        BUILT_IN_PRESETS + customPresets.filterNot { it.id == "default" }
+    private fun activityPreset(id: String, label: String, record: String, summary: String): PromptPreset {
+        val shared = """资料对应《{{course}}》，关键词仅供参考：{{keywords}}。只依据提供的材料，保留明确纠正和有用答疑。预计课间仅供参考，与内容有关的信息保留，无关闲聊略去。只有原话与时间可靠对应才标时，不猜说话人；通知按原文明示内容保留，不补期限、地点或提交方式。"""
+        return PromptPreset(id, label, "$summary\n$shared", DEFAULT_COMPANION_PROMPT,
+            DEFAULT_FLOATING_PROMPT, builtIn = true, recordPrompt = "$record\n$shared")
+    }
+
+    fun allPresets(customPresets: List<PromptPreset>): List<PromptPreset> {
+        val custom = customPresets.filterNot { it.id == "default" }
+        return BUILT_IN_PRESETS.filterNot { preset -> custom.any { it.id == preset.id } } + custom
+    }
 
     // Fingerprints of retired v1–v3 text, used only to avoid backing up unchanged defaults.
     private val retiredHashes = setOf(
@@ -554,7 +589,7 @@ sourceQuote单独保存能够支持答案的原始材料片段，忠实保留原
 
     fun migratePromptSettings(settings: AppSettings): AppSettings {
         if (settings.promptCatalogVersion >= CURRENT_CATALOG_VERSION) return settings
-        val preset = BUILT_IN_PRESETS.single()
+        val preset = BUILT_IN_PRESETS.first { it.id == "default" }
         val current = PromptPreset("legacy_manual", "升级前手动设置", settings.summaryPrompt,
             settings.companionPrompt, settings.floatingPrompt, recordPrompt = settings.recordPrompt,
             studyQuestionPrompt = settings.studyQuestionPrompt)
@@ -681,7 +716,9 @@ data class AppSettings(
     val remoteCameraPin: String = "",
     val remoteCameraDeviceName: String = "",
     val remoteCameraBtAddress: String = "",
-    val remoteCameraBtName: String = ""
+    val remoteCameraBtName: String = "",
+    // Transient output style resolved from the recording snapshot; not a stored app preference.
+    val lectureActivityStyle: Boolean? = null
 )
 
 data class ExcelImportResult(
@@ -712,6 +749,10 @@ data class StoredFileItem(
     val importedAtMillis: Long? = null
 )
 
+data class ScheduledClassBreak(val startWallMs: Long, val endWallMs: Long) {
+    fun containsWallTime(wallMs: Long): Boolean = wallMs >= startWallMs && wallMs < endWallMs
+}
+
 data class PendingTranscriptionJob(
     val noteId: String,
     val semesterId: String,
@@ -725,7 +766,11 @@ data class PendingTranscriptionJob(
     val dashScopeTaskId: String = "",
     val state: String = "PENDING",
     val lastError: String = "",
-    val updatedAt: Long = 0L
+    val updatedAt: Long = 0L,
+    /** Schedule snapshot at recording start. Not saved in the note or used to edit ASR. */
+    val scheduledBreaks: List<ScheduledClassBreak> = emptyList(),
+    // Only a newly captured class opts in, with its local date/zone frozen. Legacy/manual jobs default off.
+    val academicTaskZoneId: String = ""
 )
 
 enum class BackupConflictPolicy {

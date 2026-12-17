@@ -104,7 +104,8 @@ class ClassRecordingService : Service() {
                 val room = intent.getStringExtra(EXTRA_ROOM) ?: "教室"
                 val endTime = intent.getStringExtra(EXTRA_END_TIME) ?: ""
                 val scheduleDesc = intent.getStringExtra(EXTRA_SCHEDULE_DESC) ?: "正在录制课堂内容"
-                startForegroundAndRecord(courseId, courseName, teacher, room, endTime, scheduleDesc)
+                startForegroundAndRecord(courseId, courseName, teacher, room, endTime, scheduleDesc,
+                    intent.getStringExtra(EXTRA_PROMPT_SEMESTER_ID), intent.getIntExtra(EXTRA_PROMPT_WEEK, 0))
             }
             ACTION_PAUSE_RESUME -> togglePauseResume()
             ACTION_SET_WIDGET_PAUSED -> {
@@ -191,7 +192,9 @@ class ClassRecordingService : Service() {
         teacher: String,
         room: String,
         endTime: String,
-        scheduleDesc: String
+        scheduleDesc: String,
+        promptSemesterId: String?,
+        promptWeek: Int
     ) {
         if (RecordingSessionManager.state.value.isRecording || isStopping) return
 
@@ -202,7 +205,7 @@ class ClassRecordingService : Service() {
             Manifest.permission.RECORD_AUDIO
         ) == PackageManager.PERMISSION_GRANTED
         if (!hasMicPermission) {
-            RecordingSessionManager.setError("未授予麦克风权限，无法启动后台录音，请在「设置 → ZUI 保活自检」或权限弹窗中授权")
+            RecordingSessionManager.setError("麦克风权限未开启。请在系统的应用权限中允许「课记 Pad」使用麦克风，再回到录音台开始。")
             stopSelf()
             return
         }
@@ -237,8 +240,12 @@ class ClassRecordingService : Service() {
         currentFile = file
 
         val settings = AppRepository.settings.value
-        val course = AppRepository.courses.value.find { it.id == courseId }
+        val course = sem.courses.find { it.id == courseId }
         val keywords = course?.keywords.orEmpty()
+        val templateWeek = promptWeek.takeIf {
+            promptSemesterId == sem.id && it in 1..30 && course?.isActiveInWeek(it) == true
+        } ?: effectiveWeek
+        val lecturePromptSnapshot = com.kejipad.app.model.CoursePromptPolicy.freeze(settings, sem.courses, courseId, templateWeek)
         val isLocalOffline = settings.asrEngineMode == "local_sherpa"
         val hasAsr = isLocalOffline || settings.asrApiKey.isNotBlank() || settings.asrApiSecret.isNotBlank()
 
@@ -280,28 +287,11 @@ class ClassRecordingService : Service() {
         } else {
             endTime
         }
-        val baseStopAtMillis = if (effectiveEndTime.isNotBlank()) {
-            ClassAlarmScheduler.computeCourseEndMillis(effectiveEndTime)
-        } else {
-            0L
-        }
-        val stopAtMillis = if (effectiveEndTime.isNotBlank()) {
-            val todayDayIdx = course?.dayOfWeek ?: ((java.util.Calendar.getInstance().get(java.util.Calendar.DAY_OF_WEEK) + 5) % 7)
-            ClassAlarmScheduler.computeAutoStopWithOvertimeGraceMillis(
-                baseStopAtMillis = baseStopAtMillis,
-                graceMinutes = settings.overtimeGraceMinutes,
-                currentDayOfWeek = todayDayIdx,
-                allCourses = AppRepository.courses.value,
-                currentWeek = effectiveWeek,
-                excludeCourseId = course?.id.orEmpty()
-            )
-        } else {
-            baseStopAtMillis
-        }
-        val plannedSec = if (stopAtMillis > 0L)
-            ((stopAtMillis - System.currentTimeMillis()) / 1000L).toInt().coerceAtLeast(60) else 0
-        if (stopAtMillis > 0L) ClassAlarmScheduler.scheduleAutoStop(this, stopAtMillis)
-        else ClassAlarmScheduler.cancelAutoStop(this)
+        val nowMs = System.currentTimeMillis()
+        val recordingClockZone = java.time.ZoneId.systemDefault()
+        val classEndsAt = scheduledEndReferenceMillis(course, effectiveEndTime, nowMs, recordingClockZone, effectiveWeek)
+        val plannedSec = if (classEndsAt > 0L) ((classEndsAt - nowMs) / 1000L).toInt().coerceAtLeast(0) else 0
+        ClassAlarmScheduler.cancelLegacyAutoStop(this)
 
         val useWs = shouldUseRealtimeWsStream(settings)
         val liveHint = when {
@@ -313,17 +303,21 @@ class ClassRecordingService : Service() {
             else -> "实时听讲中（约每 ${formatChunkLabel(settings.liveChunkSeconds)} 整段识别，句尾自然切分）"
         }
 
-        val nowMs = System.currentTimeMillis()
-        val resumeAnchors = if (oneTimeLecture || stopAtMillis == 0L) emptyList() else RecordedSpanMapper.computeSessionResumeAnchors(
+        val resumeAnchors = if (classEndsAt == 0L) emptyList() else RecordedSpanMapper.computeSessionResumeAnchors(
             courseId = courseId,
             courseName = courseName,
             allCourses = AppRepository.courses.value,
             slots = AppRepository.slots.value,
             currentWeek = effectiveWeek,
             mergeEnabled = settings.mergeConsecutiveClasses,
-            plannedStopAtMillis = stopAtMillis,
+            scheduledClassEndAtMillis = classEndsAt,
             sessionStartWallMs = nowMs
         )
+        val scheduledBreaks = if (classEndsAt == 0L) emptyList() else
+            com.kejipad.app.storage.ScheduledBreakContext.fromSchedule(
+                courseId, AppRepository.courses.value, AppRepository.slots.value, effectiveWeek,
+                settings.mergeConsecutiveClasses, nowMs, recordingClockZone
+            )
         RecordingSessionManager.beginSession(
             courseId = courseId,
             courseName = courseName,
@@ -334,14 +328,15 @@ class ClassRecordingService : Service() {
             audioPath = file.absolutePath,
             liveEnabled = pcmStarted && settings.liveTranscriptEnabled,
             liveHint = liveHint,
-            plannedStopAtMillis = stopAtMillis,
+            scheduledClassEndAtMillis = classEndsAt,
             nowMillis = nowMs,
-            resumeAnchors = resumeAnchors
+            resumeAnchors = resumeAnchors,
+            scheduledBreaks = scheduledBreaks,
+            recordingClockZone = recordingClockZone,
+            lecturePromptSnapshot = lecturePromptSnapshot
         )
 
-        if (oneTimeLecture) RecordingRecovery.clear(this)
-        else RecordingRecovery.begin(this,courseId,courseName,teacher,room,endTime,scheduleDesc,
-            if (stopAtMillis == 0L) Long.MAX_VALUE else stopAtMillis)
+        RecordingRecovery.begin(this, if (classEndsAt == 0L) Long.MAX_VALUE else classEndsAt)
         startLoops(courseName)
     }
 
@@ -551,6 +546,14 @@ class ClassRecordingService : Service() {
                 mr.setAudioEncodingBitRate(targetBitRate)
                 mr.setAudioChannels(1)
                 mr.setOutputFile(outFile.absolutePath)
+                mr.setOnErrorListener { failed, _, _ ->
+                    scope.launch(Dispatchers.Main) {
+                        if (failed === fallbackMediaRecorder && RecordingSessionManager.state.value.isRecording && !isStopping) {
+                            RecordingSessionManager.setError("录音设备中断，正在尝试保存已录部分")
+                            stopRecordingAndProcess()
+                        }
+                    }
+                }
                 mr.prepare()
                 mr.start()
                 fallbackMediaRecorder = mr
@@ -695,9 +698,9 @@ class ClassRecordingService : Service() {
                         buildNotification(
                             courseName = courseName,
                             contentText = "${formatDuration(sec)} · " + when {
-                                st.plannedStopAtMillis > 0L -> "正在录音"
+                                st.scheduledClassEndAtMillis in 1..nowMs -> "已到课表下课时间 · 仍在录音"
                                 sec >= 3600 -> "已录超过 1 小时 · 不需要时请手动结束"
-                                else -> "手动结束"
+                                else -> "正在录音 · 手动结束"
                             },
                             isPaused = false,
                             autoResumeArmed = false
@@ -746,7 +749,7 @@ class ClassRecordingService : Service() {
         RecordingSessionManager.dismissManualCutDialog()
         stopRealtimeStream()
         FloatingCaptionService.stop(this)
-        ClassAlarmScheduler.cancelAutoStop(this)
+        ClassAlarmScheduler.cancelLegacyAutoStop(this)
         ClassAlarmScheduler.cancelAutoResume(this)
 
         // P0：先停录制器（此后不再产生新分片），再完整排空 liveChunkChannel，
@@ -810,6 +813,8 @@ class ClassRecordingService : Service() {
                     trailingPartialSec = snapshot.livePartialSec,
                     trailingPartialText = snapshot.livePartialText,
                     recordedSpans = finalSpans,
+                    scheduledBreaks = snapshot.scheduledBreaks,
+                    lecturePromptSnapshot = snapshot.lecturePromptSnapshot,
                     targetSemesterId = lockedSemId,
                     targetSemesterName = lockedSemName,
                     targetWeek = lockedWeek
@@ -837,6 +842,8 @@ class ClassRecordingService : Service() {
         trailingPartialSec: Int = 0,
         trailingPartialText: String = "",
         recordedSpans: List<RecordedSpan> = emptyList(),
+        scheduledBreaks: List<com.kejipad.app.model.ScheduledClassBreak> = emptyList(),
+        lecturePromptSnapshot: com.kejipad.app.model.LecturePromptSnapshot? = null,
         targetSemesterId: String = "",
         targetSemesterName: String = "",
         targetWeek: Int = 0
@@ -855,6 +862,8 @@ class ClassRecordingService : Service() {
 
         val sizeMb = String.format(Locale.US, "%.2f MB", audioFile.length() / (1024f * 1024f))
         val sessionStartWall = recordedSpans.firstOrNull()?.wallStartMs ?: System.currentTimeMillis()
+        val capturedZone = java.time.ZoneId.systemDefault()
+        val capturedDay = java.time.Instant.ofEpochMilli(sessionStartWall).atZone(capturedZone).toLocalDate()
         val createdAt = SimpleDateFormat("yyyy-MM-dd E HH:mm", Locale.CHINA).format(Date(sessionStartWall))
         val noteId = sessionNoteId.ifBlank { "n_${UUID.randomUUID().toString().take(8)}" }
 
@@ -914,7 +923,7 @@ class ClassRecordingService : Service() {
 
         val placeholderNote = ClassNote(
             scheduleCourseId = courseId,
-            lessonDate = com.kejipad.app.model.lessonDay(sessionStartWall),
+            lessonDate = capturedDay.toString(),
             id = noteId,
             courseName = courseName,
             title = prevNote?.title ?: "第 $semWeek 周 · $courseName 课堂笔记",
@@ -938,7 +947,8 @@ class ClassRecordingService : Service() {
             // Explicit in-class archives and existing edits must stay visible independently of ASR.
             recordingKnowledge = prevNote?.recordingKnowledge
                 ?: if (prevNote?.isKnowledgeNote() == true) RecordingKnowledge.MANUAL else RecordingKnowledge.PENDING,
-            savedAtMillis = prevNote?.savedAtMillis ?: 0L
+            savedAtMillis = prevNote?.savedAtMillis ?: 0L,
+            lecturePromptSnapshot = lecturePromptSnapshot ?: prevNote?.lecturePromptSnapshot
         )
         val persisted = AppRepository.persistRecordedTranscription(
             this,
@@ -955,7 +965,9 @@ class ClassRecordingService : Service() {
                 durationSec = durationSec,
                 week = semWeek,
                 state = "PENDING",
-                updatedAt = System.currentTimeMillis()
+                updatedAt = System.currentTimeMillis(),
+                scheduledBreaks = scheduledBreaks,
+                academicTaskZoneId = capturedZone.id.takeIf { courseId.isNotBlank() && recordedSpans.isNotEmpty() }.orEmpty()
             )
         )
         if (!persisted) return
@@ -1056,8 +1068,9 @@ class ClassRecordingService : Service() {
     }
 
     override fun onTaskRemoved(rootIntent: Intent?) {
-        if (RecordingSessionManager.state.value.isRecording && !isStopping) {
-            runCatching { RecordingRecovery.touch(this, false) }
+        val session = RecordingSessionManager.state.value
+        if (session.isRecording && !isStopping) {
+            runCatching { RecordingRecovery.touch(this, session.isPaused) }
         }
         super.onTaskRemoved(rootIntent)
     }
@@ -1117,6 +1130,8 @@ class ClassRecordingService : Service() {
         const val EXTRA_ROOM = "extra_room"
         const val EXTRA_END_TIME = "extra_end_time"
         const val EXTRA_SCHEDULE_DESC = "extra_schedule_desc"
+        private const val EXTRA_PROMPT_SEMESTER_ID = "extra_prompt_semester"
+        private const val EXTRA_PROMPT_WEEK = "extra_prompt_week"
 
         private fun recordingDenied(context: Context) {
             if (RecordingSessionManager.state.value.isRecording) return
@@ -1132,7 +1147,9 @@ class ClassRecordingService : Service() {
             teacher: String,
             room: String,
             endTime: String,
-            scheduleDesc: String
+            scheduleDesc: String,
+            promptSemesterId: String? = null,
+            promptWeek: Int = 0
         ): Boolean {
             if (RecordingSessionManager.state.value.isRecording) return false
             RecordingSessionManager.setError(null)
@@ -1144,6 +1161,10 @@ class ClassRecordingService : Service() {
                 putExtra(EXTRA_ROOM, room)
                 putExtra(EXTRA_END_TIME, endTime)
                 putExtra(EXTRA_SCHEDULE_DESC, scheduleDesc)
+                if (promptSemesterId != null && promptWeek in 1..30) {
+                    putExtra(EXTRA_PROMPT_SEMESTER_ID, promptSemesterId)
+                    putExtra(EXTRA_PROMPT_WEEK, promptWeek)
+                }
             }
             return try {
                 ContextCompat.startForegroundService(context, intent)
@@ -1262,9 +1283,11 @@ class ClassRecordingService : Service() {
             val res = DeepSeekAndAsrClient.summarizeWithDeepSeek(
                 courseName = snap.courseName,
                 keywords = courseKeywords,
-                transcriptText = DeepSeekAndAsrClient.formatTranscriptCompactForLlm(orderedSegments),
+                transcriptText = DeepSeekAndAsrClient.formatTranscriptCompactForLlm(
+                    orderedSegments, breakRanges = RecordingSessionManager.scheduledBreakAudioRanges(snap)
+                ),
                 bookmarks = snap.bookmarks,
-                settings = settings
+                settings = snap.lecturePromptSnapshot?.applyTo(settings) ?: settings
             )
             return res.onSuccess { md ->
                 val stamp = String.format(Locale.US, "%02d:%02d:%02d", snap.elapsedSec / 3600, (snap.elapsedSec % 3600) / 60, snap.elapsedSec % 60)

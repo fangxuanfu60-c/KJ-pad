@@ -72,6 +72,16 @@ internal object CloudAsrClient {
         return match?.groupValues?.get(1) ?: "https://dashscope.aliyuncs.com"
     }
 
+    internal fun buildDashScopeFileTransPayload(model: String, fileUrl: String): JSONObject =
+        JSONObject().apply {
+            put("model", model)
+            put("input", JSONObject().apply {
+                put("file_urls", JSONArray().apply { put(fileUrl) })
+            })
+            // Qwen Audio 3.1 FileTrans requires parameters even when no options are set.
+            if (model.equals(BuiltInAsrPreset.MODEL, ignoreCase = true)) put("parameters", JSONObject())
+        }
+
     fun parseDashScopeTranscriptionJson(rawJson: String): List<TranscriptSegment> {
         if (rawJson.isBlank()) return emptyList()
         val root = JSONObject(rawJson)
@@ -334,12 +344,7 @@ internal object CloudAsrClient {
             }
 
             val ossUrl = "oss://$ossKey"
-            val submitPayload = JSONObject().apply {
-                put("model", model)
-                put("input", JSONObject().apply {
-                    put("file_urls", JSONArray().apply { put(ossUrl) })
-                })
-            }
+            val submitPayload = buildDashScopeFileTransPayload(model, ossUrl)
             val submitReq = Request.Builder()
                 .url("$origin/api/v1/services/audio/asr/transcription")
                 .addHeader("Authorization", "Bearer $apiKey")

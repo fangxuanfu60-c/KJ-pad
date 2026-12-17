@@ -216,7 +216,8 @@ object DeepSeekAndAsrClient {
         onRecordDone: (suspend (Result<String>) -> Unit)? = null,
         checkpoint: java.io.File? = null,
         progress: suspend (String) -> Unit = {},
-        onlyRecord: Boolean = false, onlySummary: Boolean = false
+        onlyRecord: Boolean = false, onlySummary: Boolean = false,
+        nominateAcademicTaskEvidence: Boolean = false
     ): DualLectureOutput = ClassroomAskClient.generateDualLectureDocuments(
         courseName = courseName,
         keywords = keywords,
@@ -225,7 +226,8 @@ object DeepSeekAndAsrClient {
         settings = settings,
         ocrNotesBlock = ocrNotesBlock,
         savedQaBlock = savedQaBlock,
-        onRecordDone = onRecordDone, checkpoint = checkpoint, progress = progress, onlyRecord = onlyRecord, onlySummary = onlySummary
+        onRecordDone = onRecordDone, checkpoint = checkpoint, progress = progress, onlyRecord = onlyRecord, onlySummary = onlySummary,
+        nominateAcademicTaskEvidence = nominateAcademicTaskEvidence
     )
 
     suspend fun parseScheduleWithDeepSeek(
@@ -251,8 +253,9 @@ object DeepSeekAndAsrClient {
 
     internal fun formatTranscriptCompactForLlm(
         segments: List<TranscriptSegment>,
-        maxChars: Int = Int.MAX_VALUE
-    ): String = ClassroomAskClient.formatTranscriptCompactForLlm(segments, maxChars)
+        maxChars: Int = Int.MAX_VALUE,
+        breakRanges: List<com.kejipad.app.storage.BreakAudioRange> = emptyList()
+    ): String = ClassroomAskClient.formatTranscriptCompactForLlm(segments, maxChars, breakRanges)
 
     internal fun buildCacheFriendlySystemPrompt(
         baseSystemPrompt: String,

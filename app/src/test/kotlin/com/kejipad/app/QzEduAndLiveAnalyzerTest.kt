@@ -26,8 +26,8 @@ class QzEduAndLiveAnalyzerTest {
     fun parseQzEduWebViewExtractedJson() {
         val mockJsOutput = """
             {
-              "term": "2026-2027-1",
-              "availableTerms": ["2026-2027-2", "2026-2027-1", "2025-2026-2"],
+              "term": "2036-2037-1",
+              "availableTerms": ["2036-2037-2", "2036-2037-1", "2035-2036-2"],
               "slotsMeta": [
                 "1、2节\n(01,02)\n07:40-09:20",
                 "3、4节\n(03,04)\n09:45-11:25",
@@ -38,43 +38,43 @@ class QzEduAndLiveAnalyzerTest {
               "items": [
                 {
                   "day": 3,
-                  "name": "景观生态学",
-                  "teacher": "朱丽蓉",
+                  "name": "虚构课程1",
+                  "teacher": "示例教师2",
                   "weekRaw": "1-4,6-8(周)[03-04节]",
-                  "room": "(观澜湖)2-209",
+                  "room": "示例教室3",
                   "rowHeader": "3、4节\n09:45-11:25"
                 },
                 {
                   "day": 0,
-                  "name": "国土空间规划原理",
-                  "teacher": "曾杰",
+                  "name": "虚构课程4",
+                  "teacher": "示例教师5",
                   "weekRaw": "7-10,12-17(周)[09-10-11节]",
-                  "room": "(观澜湖)2-226",
+                  "room": "示例教室6",
                   "rowHeader": "9、10、11节\n19:20-21:55"
                 },
                 {
                   "day": 1,
-                  "name": "房地产经纪",
-                  "teacher": "王湃",
+                  "name": "虚构课程7",
+                  "teacher": "示例教师8",
                   "weekRaw": "15-16(周)[05-06-07-08节]",
-                  "room": "3-B413",
+                  "room": "示例教室9",
                   "rowHeader": "5、6节\n14:30-16:10"
                 }
               ],
               "unscheduled": [
-                "土地资源学实习 宋晓丽 1-4周"
+                "虚构实践10 示例字段11 1-4周"
               ]
             }
         """.trimIndent()
 
         val result = QzEduHtmlParser.parseExtractedJson(mockJsOutput, AppRepository.defaultPeriodSlots())
 
-        assertEquals("2026-2027-1", result.detectedSemesterName)
+        assertEquals("2036-2037-1", result.detectedSemesterName)
         assertEquals(3, result.availableTerms.size)
         assertEquals(3, result.scheduledCourses.size)
 
         val landscape = result.scheduledCourses[0]
-        assertEquals("景观生态学", landscape.name)
+        assertEquals("虚构课程1", landscape.name)
         assertEquals(3, landscape.startNode)
         assertEquals(2, landscape.step)
         assertTrue(landscape.isActiveInWeek(6))
@@ -93,7 +93,7 @@ class QzEduAndLiveAnalyzerTest {
         assertEquals("18:15", realty.endTime)
 
         assertEquals(1, result.unscheduledCourses.size)
-        assertEquals("土地资源学实习", result.unscheduledCourses[0].name)
+        assertEquals("虚构实践10", result.unscheduledCourses[0].name)
     }
 
     @Test
@@ -102,9 +102,9 @@ class QzEduAndLiveAnalyzerTest {
             <html>
             <body>
               <select id="xnxq01id" name="xnxq01id">
-                <option value="2026-2027-2">2026-2027-2</option>
-                <option value="2026-2027-1" selected="selected">2026-2027-1</option>
-                <option value="2025-2026-2">2025-2026-2</option>
+                <option value="2036-2037-2">2036-2037-2</option>
+                <option value="2036-2037-1" selected="selected">2036-2037-1</option>
+                <option value="2035-2036-2">2035-2036-2</option>
               </select>
               <table id="kbtable">
                 <tr>
@@ -120,28 +120,28 @@ class QzEduAndLiveAnalyzerTest {
                 <tr>
                   <th>第一大节<br/>07:40-09:20</th>
                   <td>
-                    <div id="a-1" class="kbcontent1">高等数学</div>
+                    <div id="a-1" class="kbcontent1">虚构课程7</div>
                     <div id="a-2" style="display: none;" class="kbcontent">
-                      国土空间规划原理<br/>
-                      <font title="老师">曾杰</font><br/>
+                      虚构课程8<br/>
+                      <font title="老师">示例教师1</font><br/>
                       <font title="周次(节次)">1-5,7-10(周)[01-02节]</font><br/>
-                      <font title="教室">(观澜湖)2-226</font><br/>
+                      <font title="教室">示例教室2</font><br/>
                       ---------------------<br/>
-                      景观生态学<br/>
-                      <font title="老师">朱丽蓉</font><br/>
+                      虚构课程9<br/>
+                      <font title="老师">示例教师3</font><br/>
                       <font title="周次">11-16(周)</font>
                       <font title="节次">[01-02节]</font><br/>
-                      <font title="教室">(观澜湖)2-209</font>
+                      <font title="教室">示例教室4</font>
                     </div>
                   </td>
                   <td>&nbsp;</td>
                   <td>&nbsp;</td>
                   <td>
                     <div id="b-2" style="display:none;" class="kbcontent">
-                      遥感技术与应用<br/>
-                      <font title="老师">谷秀兰</font><br/>
+                      虚构课程10<br/>
+                      <font title="老师">示例教师5</font><br/>
                       <font title="周次(节次)">9-10,12-13(周)[09-10-11节]</font><br/>
-                      <font title="教室">(观澜湖)2-224</font>
+                      <font title="教室">示例教室6</font>
                     </div>
                   </td>
                   <td>&nbsp;</td>
@@ -149,7 +149,7 @@ class QzEduAndLiveAnalyzerTest {
                   <td>&nbsp;</td>
                 </tr>
                 <tr>
-                  <td colspan="8">备注：土地资源学实习 宋晓丽 1-4周; 国土空间规划原理实习 曾杰 5-6周;</td>
+                  <td colspan="8">备注：虚构实践11 示例字段12 1-4周; 虚构实践13 示例教师1 5-6周;</td>
                 </tr>
               </table>
             </body>
@@ -158,14 +158,14 @@ class QzEduAndLiveAnalyzerTest {
 
         val result = QzEduHtmlParser.parseRawHtml(sampleHtml, AppRepository.defaultPeriodSlots())
 
-        assertEquals("2026-2027-1", result.detectedSemesterName)
-        assertEquals(listOf("2026-2027-2", "2026-2027-1", "2025-2026-2"), result.availableTerms)
+        assertEquals("2036-2037-1", result.detectedSemesterName)
+        assertEquals(listOf("2036-2037-2", "2036-2037-1", "2035-2036-2"), result.availableTerms)
         assertEquals(3, result.scheduledCourses.size)
 
         val c1 = result.scheduledCourses[0]
-        assertEquals("国土空间规划原理", c1.name)
-        assertEquals("曾杰", c1.teacher)
-        assertEquals("(观澜湖)2-226", c1.room)
+        assertEquals("虚构课程8", c1.name)
+        assertEquals("示例教师1", c1.teacher)
+        assertEquals("示例教室2", c1.room)
         assertEquals(0, c1.dayOfWeek)
         assertEquals(1, c1.startNode)
         assertEquals(2, c1.step)
@@ -173,14 +173,14 @@ class QzEduAndLiveAnalyzerTest {
         assertFalse(c1.isActiveInWeek(6))
 
         val c2 = result.scheduledCourses[1]
-        assertEquals("景观生态学", c2.name)
-        assertEquals("朱丽蓉", c2.teacher)
+        assertEquals("虚构课程9", c2.name)
+        assertEquals("示例教师3", c2.teacher)
         assertEquals(1, c2.startNode)
         assertEquals(2, c2.step)
         assertTrue(c2.isActiveInWeek(12))
 
         val c3 = result.scheduledCourses[2]
-        assertEquals("遥感技术与应用", c3.name)
+        assertEquals("虚构课程10", c3.name)
         assertEquals(3, c3.dayOfWeek)
         assertEquals(9, c3.startNode)
         assertEquals(3, c3.step)
@@ -201,15 +201,15 @@ class QzEduAndLiveAnalyzerTest {
     @Test
     fun deriveJsxsdTimetableUrlWorksForDirectAndWebVpn() {
         assertEquals(
-            "https://jxgl.hainanu.edu.cn/jsxsd/xskb/xskb_list.do",
-            QzEduHtmlParser.deriveJsxsdTimetableUrl("https://jxgl.hainanu.edu.cn/jsxsd/framework/xsMainV.htmlx")
+            "https://jxgl.school-test.invalid/jsxsd/xskb/xskb_list.do",
+            QzEduHtmlParser.deriveJsxsdTimetableUrl("https://jxgl.school-test.invalid/jsxsd/framework/xsMainV.htmlx")
         )
         assertEquals(
-            "https://webvpn.hainanu.edu.cn/https/77726476706e/jsxsd/xskb/xskb_list.do",
-            QzEduHtmlParser.deriveJsxsdTimetableUrl("https://webvpn.hainanu.edu.cn/https/77726476706e/jsxsd/framework/xsMainV.htmlx")
+            "https://webvpn.school-test.invalid/https/synthetic-routee/jsxsd/xskb/xskb_list.do",
+            QzEduHtmlParser.deriveJsxsdTimetableUrl("https://webvpn.school-test.invalid/https/synthetic-routee/jsxsd/framework/xsMainV.htmlx")
         )
-        assertTrue(QzEduHtmlParser.isPostLoginFrameworkUrl("https://jxgl.hainanu.edu.cn/jsxsd/framework/xsMainV.htmlx"))
-        assertFalse(QzEduHtmlParser.isPostLoginFrameworkUrl("https://jxgl.hainanu.edu.cn/jsxsd/xskb/xskb_list.do"))
+        assertTrue(QzEduHtmlParser.isPostLoginFrameworkUrl("https://jxgl.school-test.invalid/jsxsd/framework/xsMainV.htmlx"))
+        assertFalse(QzEduHtmlParser.isPostLoginFrameworkUrl("https://jxgl.school-test.invalid/jsxsd/xskb/xskb_list.do"))
     }
 
     @Test
@@ -294,7 +294,7 @@ class QzEduAndLiveAnalyzerTest {
         RecordingSessionManager.beginSession(
             courseId = "c_plan",
             courseName = "国土空间规划原理",
-            teacher = "曾杰",
+            teacher = "拟例师乙",
             room = "2-226",
             scheduleDesc = "",
             plannedDurationSec = 5400,
@@ -346,9 +346,9 @@ class QzEduAndLiveAnalyzerTest {
     fun resolveContextCoursePicksRecentEndedCourseOverInactiveFirstCourse() {
         val cInactive = CourseItem(
             id = "c_land",
-            name = "景观生态学",
-            teacher = "朱丽蓉",
-            room = "(观澜湖)2-209",
+            name = "拟例课10",
+            teacher = "拟例师丙",
+            room = "MOCK-R01",
             dayOfWeek = 0,
             slotId = "1",
             startTime = "07:40",
@@ -368,7 +368,7 @@ class QzEduAndLiveAnalyzerTest {
         )
         val cTonight = CourseItem(
             id = "c_rs",
-            name = "遥感技术与应用",
+            name = "拟例课12",
             teacher = "谷秀兰",
             room = "(观澜湖)2-224",
             dayOfWeek = 4, // 周五
@@ -400,7 +400,7 @@ class QzEduAndLiveAnalyzerTest {
         assertTrue(
             QzEduHtmlParser.isLoginOrAuthPage(
                 "<html><body>请登录</body></html>",
-                "https://webvpn.hainanu.edu.cn/login"
+                "https://webvpn.school-test.invalid/login"
             )
         )
     }
@@ -413,16 +413,16 @@ class QzEduAndLiveAnalyzerTest {
                 <tr><th>节次</th><th>星期一</th><th>星期二</th><th>星期三</th><th>星期四</th><th>星期五</th></tr>
                 <tr>
                   <th>1-2节<br/>07:40-09:20</th>
-                  <td><div class="kbcontent">概率论<br/><font title="老师">李老师</font><br/><font title="周次">1-16(周)</font><br/><font title="教室">1-101</font></div></td>
+                  <td><div class="kbcontent">虚构课程3<br/><font title="老师">示例教师1</font><br/><font title="周次">1-16(周)</font><br/><font title="教室">示例教室2</font></div></td>
                   <td></td><td></td><td></td><td></td>
                 </tr>
                 <tr>
                   <th>5-6节<br/>14:30-16:10</th>
-                  <td><div class="kbcontent">概率论<br/><font title="老师">李老师</font><br/><font title="周次">1-16(周)</font><br/><font title="教室">1-101</font></div></td>
+                  <td><div class="kbcontent">虚构课程3<br/><font title="老师">示例教师1</font><br/><font title="周次">1-16(周)</font><br/><font title="教室">示例教室2</font></div></td>
                   <td></td><td></td><td></td><td></td>
                 </tr>
                 <tr>
-                  <td colspan="6">备注：测绘实习 王老师 1-2周；地理实习 赵老师 3-4周；</td>
+                  <td colspan="6">备注：虚构实践4 示例字段5 1-2周；虚构实践6 示例字段7 3-4周；</td>
                 </tr>
               </table>
             </body></html>
@@ -443,10 +443,10 @@ class QzEduAndLiveAnalyzerTest {
                   <th rowspan="2">上午<br/>1-2节</th>
                   <td rowspan="2">
                     <div class="kbcontent">
-                      <div><span>环境经济学</span></div>
-                      <font title="老师">刘教授</font><br/>
+                      <div><span>虚构课程5</span></div>
+                      <font title="老师">示例教师1</font><br/>
                       <font title="周次(节次)">1-16(周)[01-02节]</font><br/>
-                      <font title="教室">2-305</font>
+                      <font title="教室">示例教室2</font>
                     </div>
                   </td>
                   <td></td><td></td><td></td><td></td>
@@ -454,10 +454,10 @@ class QzEduAndLiveAnalyzerTest {
                 <tr>
                   <td>
                     <div class="kbcontent">
-                      景观生态学<br/>
-                      <font title="老师">朱丽蓉</font><br/>
+                      虚构课程6<br/>
+                      <font title="老师">示例教师3</font><br/>
                       <font title="周次(节次)">1-16(周)[03-04节]</font><br/>
-                      <font title="教室">2-209</font>
+                      <font title="教室">示例教室4</font>
                     </div>
                   </td>
                   <td></td><td></td><td></td>
@@ -466,8 +466,8 @@ class QzEduAndLiveAnalyzerTest {
             </body></html>
         """.trimIndent()
         val res = QzEduHtmlParser.parseRawHtml(html, AppRepository.defaultPeriodSlots())
-        val econ = res.scheduledCourses.find { it.name == "环境经济学" }
-        val land = res.scheduledCourses.find { it.name == "景观生态学" }
+        val econ = res.scheduledCourses.find { it.name == "虚构课程5" }
+        val land = res.scheduledCourses.find { it.name == "虚构课程6" }
         assertTrue(econ != null && econ.dayOfWeek == 0)
         // 第二行第1列被 rowspan 占用，td 首个元素应顺延映射至 星期二(dayOfWeek=1)
         assertTrue(land != null && land.dayOfWeek == 1)
@@ -475,11 +475,11 @@ class QzEduAndLiveAnalyzerTest {
 
     @Test
     fun b5EduTlsTrustManagerChecksTrustedHostWhitelist() {
-        val whitelist = setOf("jxgl.hainanu.edu.cn", "WebVpn.HainanU.edu.cn")
-        assertTrue(EduTlsTrustManager.isHostTrusted("https://jxgl.hainanu.edu.cn/jsxsd/", whitelist))
-        assertTrue(EduTlsTrustManager.isHostTrusted("webvpn.hainanu.edu.cn", whitelist))
-        assertFalse(EduTlsTrustManager.isHostTrusted("https://evil.example.com/login", whitelist))
-        assertFalse(EduTlsTrustManager.isHostTrusted("https://jxgl.hainanu.edu.cn/jsxsd/", emptySet()))
+        val whitelist = setOf("jxgl.school-test.invalid", "webvpn.school-test.invalid")
+        assertTrue(EduTlsTrustManager.isHostTrusted("https://jxgl.school-test.invalid/jsxsd/", whitelist))
+        assertTrue(EduTlsTrustManager.isHostTrusted("webvpn.school-test.invalid", whitelist))
+        assertFalse(EduTlsTrustManager.isHostTrusted("https://other.invalid/login", whitelist))
+        assertFalse(EduTlsTrustManager.isHostTrusted("https://jxgl.school-test.invalid/jsxsd/", emptySet()))
         assertFalse(EduTlsTrustManager.isHostTrusted(null, whitelist))
     }
 }

@@ -1,5 +1,6 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import com.kejipad.app.ui.theme.onTint
 import com.kejipad.app.ui.theme.keJiColors
 import com.kejipad.app.ui.theme.KeJiRadius
@@ -44,7 +45,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Alarm
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
@@ -55,7 +55,6 @@ import androidx.compose.material.icons.filled.KeyboardArrowDown
 import androidx.compose.material.icons.filled.MoreHoriz
 import androidx.compose.material.icons.filled.PhoneAndroid
 import androidx.compose.material.icons.filled.Psychology
-import androidx.compose.material.icons.outlined.AutoAwesome
 import androidx.compose.material.icons.outlined.Devices
 import androidx.compose.material.icons.outlined.Alarm
 import androidx.compose.material.icons.automirrored.outlined.MenuBook
@@ -107,6 +106,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.text.input.PasswordVisualTransformation
 import androidx.compose.ui.unit.dp
 import androidx.core.content.ContextCompat
+import com.kejipad.app.ai.BuiltInAsrPreset
 import com.kejipad.app.ai.DeepSeekAndAsrClient
 import com.kejipad.app.ai.LocalSherpaAsrEngine
 import com.kejipad.app.ai.OfflineDownloadPhase
@@ -443,12 +443,13 @@ fun SettingsScreen(
     val oemProfile = remember { OemKeepAliveHelper.detectProfile() }
 
     val sections = listOf(
-        "AI 与语音接口" to Icons.Outlined.AutoAwesome,
+        "AI 与语音接口" to KeJiAiGlyphs.Connections,
         "外设联动与保活" to Icons.Outlined.Devices,
         "录音与课表提醒" to Icons.Outlined.Alarm,
         "外观与阅读" to Icons.Outlined.Palette,
         "提示词" to Icons.Outlined.Terminal,
-        "学期数据" to Icons.Outlined.School
+        "学期数据" to Icons.Outlined.School,
+        "使用帮助" to Icons.AutoMirrored.Outlined.MenuBook
     )
 
     @Composable
@@ -535,6 +536,11 @@ fun SettingsScreen(
                         liveAsrMode = liveAsrMode, onLiveAsrMode = { liveAsrMode = it },
                         liveAsrModel = liveAsrModel, onLiveAsrModel = { liveAsrModel = it },
                         profiles = asrProfiles,
+                        onSaveBuiltInAsr = { key ->
+                            val saved = BuiltInAsrPreset.saveAsProfile(settings, "mp_" + java.util.UUID.randomUUID(), key)
+                            AppRepository.updateSettings(context, saved, reschedule = false)
+                            feedback.showSmart(context, "已保存语音方案，当前配置未切换", Toast.LENGTH_SHORT)
+                        },
                         activeProfileId = activeAsrProfileId,
                         onSaveNewProfile = {
                             profileNameDraft = "${asrModel.trim().ifBlank { "语音识别" }} 方案"
@@ -615,6 +621,7 @@ fun SettingsScreen(
                     onUpdateSettings = { AppRepository.updateSettings(context, it, reschedule = false) }
                 )
             }
+            6 -> FirstRunGuideSettingsCard(modifier = Modifier.fillMaxWidth())
             else -> SemesterDataCard(
                 modifier = Modifier.fillMaxWidth(),
                 onNewSemester = { showRestoreConfirm = true },
@@ -1298,6 +1305,7 @@ private fun AsrConfigCard(
     liveAsrModel: String,
     onLiveAsrModel: (String) -> Unit,
     profiles: List<SavedModelProfile>,
+    onSaveBuiltInAsr: (String) -> Unit,
     activeProfileId: String?,
     onSaveNewProfile: () -> Unit,
     onApplyProfile: (SavedModelProfile) -> Unit,
@@ -1313,6 +1321,8 @@ private fun AsrConfigCard(
     val feedback = LocalKeJiFeedback.current
     val dlState by LocalSherpaAsrEngine.downloadState.collectAsState()
     val punctDlState by LocalSherpaAsrEngine.punctDownloadState.collectAsState()
+    var showBuiltInAsrDialog by remember { mutableStateOf(false) }
+    var offlineSource by rememberSaveable { mutableIntStateOf(0) }
     var mirrorUrlDraft by remember { mutableStateOf(LocalSherpaAsrEngine.DEFAULT_SENSEVOICE_INT8_URL) }
     var punctUrlDraft by remember { mutableStateOf(LocalSherpaAsrEngine.DEFAULT_PUNCT_INT8_URL) }
     var modelScanTick by remember { mutableIntStateOf(0) }
@@ -1323,6 +1333,32 @@ private fun AsrConfigCard(
     val readyPunctFile = remember(readyLocalModel, punctDlState.phase, modelScanTick) {
         readyLocalModel?.rootDir?.let { LocalSherpaAsrEngine.resolveReadyPunctModelFileFromAsrDir(it) }
             ?: LocalSherpaAsrEngine.resolveReadyPunctModelFile(LocalSherpaAsrEngine.defaultPunctDir(context))
+    }
+
+    if (showBuiltInAsrDialog) {
+        var presetKey by remember { mutableStateOf("") }
+        KeJiAlertDialog(
+            onDismissRequest = { showBuiltInAsrDialog = false },
+            title = { Text(BuiltInAsrPreset.NAME) },
+            text = {
+                Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
+                    Text("保存到方案列表后可按需切换，不会自动启用或测试连接。", style = MaterialTheme.typography.bodySmall)
+                    Text(BuiltInAsrPreset.BASE_URL, style = MaterialTheme.typography.labelSmall)
+                    Text(BuiltInAsrPreset.MODEL, style = MaterialTheme.typography.labelSmall)
+                    OutlinedTextField(value = presetKey, onValueChange = { presetKey = it },
+                        label = { Text("此方案的百炼 API Key") }, visualTransformation = PasswordVisualTransformation(),
+                        singleLine = true, modifier = Modifier.fillMaxWidth())
+                }
+            },
+            confirmButton = {
+                Button(enabled = presetKey.isNotBlank(), onClick = {
+                    onSaveBuiltInAsr(presetKey)
+                    presetKey = ""
+                    showBuiltInAsrDialog = false
+                }) { Text("保存为独立方案") }
+            },
+            dismissButton = { TextButton(onClick = { showBuiltInAsrDialog = false }) { Text("取消") } }
+        )
     }
 
     Surface(
@@ -1352,6 +1388,27 @@ private fun AsrConfigCard(
 
             if (asrEngineMode == "local_sherpa") {
                 var showAdvancedOfflinePaths by rememberSaveable { mutableStateOf(false) }
+                Text("离线模型下载源", style = MaterialTheme.typography.titleSmall)
+                ServicePicker(listOf("GitHub（默认）", "大陆镜像"), offlineSource) { offlineSource = it }
+                Text("两路都校验同版官方文件；失败可手动换源，已就绪的模型不会覆盖。",
+                    style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                if ((readyLocalModel == null || readyPunctFile == null) &&
+                    dlState.phase !in setOf(OfflineDownloadPhase.DOWNLOADING, OfflineDownloadPhase.EXTRACTING) &&
+                    punctDlState.phase !in setOf(OfflineDownloadPhase.DOWNLOADING, OfflineDownloadPhase.EXTRACTING)) {
+                    Button(
+                        onClick = {
+                            if (readyLocalModel == null) LocalSherpaAsrEngine.startDownloadModel(
+                                context, useMainlandMirror = offlineSource == 1
+                            ) { readyDir -> onOfflineModelReady(readyDir) }
+                            if (readyPunctFile == null) LocalSherpaAsrEngine.startDownloadPunctModel(
+                                context, useMainlandMirror = offlineSource == 1
+                            ) { modelScanTick++ }
+                        },
+                        modifier = Modifier.fillMaxWidth(),
+                        shape = RoundedCornerShape(KeJiRadius.Control)
+                    ) { Text("一键下载缺少的离线模型") }
+                }
+
                 Surface(
                     shape = RoundedCornerShape(KeJiRadius.Card),
                     color = if (readyLocalModel != null) keJiColors.success.copy(alpha = 0.08f) else MaterialTheme.colorScheme.surfaceVariant.copy(alpha = 0.45f),
@@ -1377,15 +1434,16 @@ private fun AsrConfigCard(
                                     Text("取消下载")
                                 }
                             } else {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (readyLocalModel == null) Button(
                                         onClick = {
-                                            LocalSherpaAsrEngine.startDownloadModel(context = context, downloadUrl = mirrorUrlDraft) { readyDir ->
+                                            LocalSherpaAsrEngine.startDownloadModel(context = context, downloadUrl = mirrorUrlDraft,
+                                                useMainlandMirror = offlineSource == 1) { readyDir ->
                                                 onOfflineModelReady(readyDir)
                                             }
                                         },
                                         shape = RoundedCornerShape(KeJiRadius.Control)
-                                    ) { Text(if (readyLocalModel != null) "重新下载" else "一键下载 (~228 MB)") }
+                                    ) { Text("下载识别模型（约 163 MB）") }
                                     if (readyLocalModel != null) {
                                         OutlinedButton(
                                             onClick = {
@@ -1441,15 +1499,16 @@ private fun AsrConfigCard(
                                     Text("取消下载")
                                 }
                             } else {
-                                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                    Button(
+                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
+                                    if (readyPunctFile == null) Button(
                                         onClick = {
-                                            LocalSherpaAsrEngine.startDownloadPunctModel(context = context, downloadUrl = punctUrlDraft) {
+                                            LocalSherpaAsrEngine.startDownloadPunctModel(context = context, downloadUrl = punctUrlDraft,
+                                                useMainlandMirror = offlineSource == 1) {
                                                 modelScanTick++
                                             }
                                         },
                                         shape = RoundedCornerShape(KeJiRadius.Control)
-                                    ) { Text(if (readyPunctFile != null) "重新下载" else "下载标点包") }
+                                    ) { Text("下载标点包（约 65 MB）") }
                                     if (readyPunctFile != null) {
                                         OutlinedButton(
                                             onClick = {
@@ -1494,7 +1553,7 @@ private fun AsrConfigCard(
                             OutlinedTextField(
                                 value = mirrorUrlDraft,
                                 onValueChange = { mirrorUrlDraft = it },
-                                label = { Text("主模型下载地址") },
+                                label = { Text("识别模型 HTTPS 镜像（同版本）") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(KeJiRadius.Card)
@@ -1502,7 +1561,7 @@ private fun AsrConfigCard(
                             OutlinedTextField(
                                 value = punctUrlDraft,
                                 onValueChange = { punctUrlDraft = it },
-                                label = { Text("标点模型下载地址") },
+                                label = { Text("标点模型 HTTPS 镜像（同版本）") },
                                 singleLine = true,
                                 modifier = Modifier.fillMaxWidth(),
                                 shape = RoundedCornerShape(KeJiRadius.Card)
@@ -1529,6 +1588,9 @@ private fun AsrConfigCard(
                         TextButton(onClick=onSaveNewProfile) { Text("＋ 新建方案") }
                         TextButton(onClick={showCloudEditConfig=!showCloudEditConfig}) { Text(if(showCloudEditConfig) "收起参数" else "配置接口") }
                     }
+
+                        OutlinedButton(onClick = { showBuiltInAsrDialog = true }, modifier = Modifier.fillMaxWidth(),
+                            shape = RoundedCornerShape(KeJiRadius.Control)) { Text("内置方案：Qwen Audio 3.1 · 分段识别") }
 
                         ApiSchemeListSection(
                             profiles = profiles,
@@ -1662,14 +1724,9 @@ private fun RecordingAndScheduleCard(
                 onUpdateSettings(settings.copy(leadMinutes = leads[it]))
             }
             HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = .55f))
-            Text("下课拖堂宽限", fontWeight = FontWeight.Medium)
-            val graces = listOf(0, 3, 5, 10)
-            ServicePicker(
-                graces.map { if (it == 0) "准点停" else "延 $it 分钟" },
-                graces.indexOf(settings.overtimeGraceMinutes).coerceAtLeast(0)
-            ) {
-                onUpdateSettings(settings.copy(overtimeGraceMinutes = graces[it]))
-            }
+            Text("录音手动结束", fontWeight = FontWeight.Medium)
+            Text("下课时间仅供参考。要结束录音，请在录音台或通知里点「结束并总结」。",
+                style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
         }
 
             // 2. 学期教学周与节假日校准（折叠）
@@ -2470,9 +2527,6 @@ private fun OemKeepAliveCard(
                 context.startActivity(Intent(Settings.ACTION_MANAGE_OVERLAY_PERMISSION, Uri.parse("package:${context.packageName}")))
             }.onFailure { OemKeepAliveHelper.openAppDetails(context) }
         }),
-        Triple(profile.batteryTitle, profile.batteryDesc, batteryOk to {
-            OemKeepAliveHelper.openBatteryOptimization(context, profile.family)
-        }),
         Triple(profile.backgroundPopupTitle, profile.backgroundPopupDesc, false to {
             OemKeepAliveHelper.openOemBackgroundAndAutostart(context, profile.family)
         })
@@ -2530,6 +2584,19 @@ private fun OemKeepAliveCard(
                 }
             }
             if (ready > 0) TextButton(onClick = { expanded = !expanded }) { Text(if (expanded) "收起已开启项" else "查看已开启的 $ready 项") }
+            if (!batteryOk || expanded) {
+                Row(
+                    modifier = Modifier.fillMaxWidth(),
+                    verticalAlignment = Alignment.CenterVertically
+                ) {
+                    Column(modifier = Modifier.weight(1f)) {
+                        Text(profile.batteryTitle + "（可选）", style = MaterialTheme.typography.labelLarge)
+                        Text(profile.batteryDesc, style = MaterialTheme.typography.bodySmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
+                    }
+                    TextButton(onClick = { OemKeepAliveHelper.openBatterySettings(context) }) { Text("查看") }
+                }
+            }
         }
     }
 }

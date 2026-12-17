@@ -1,5 +1,6 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import kotlinx.coroutines.isActive
 import com.kejipad.app.model.isAutomatic
 
@@ -71,7 +72,6 @@ import androidx.compose.material.icons.automirrored.filled.FormatListBulleted
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.CleaningServices
 import androidx.compose.material.icons.filled.Close
@@ -433,6 +433,8 @@ fun NotesScreen(
     initialNoteId: String = "",
     initialSeekSec: Int? = null,
     initialQuote: String = "",
+    initialStudySemesterId: String = "",
+    initialRecordBlockIdx: Int? = null,
     fromStudyConcept: String = "",
     noteIdNonce: Int = 0,
     isActiveTab: Boolean = true,
@@ -467,10 +469,11 @@ fun NotesScreen(
             notesVm.selectCourseFilter(initialCourseFilter)
         }
     }
-    LaunchedEffect(initialNoteId, noteIdNonce) {
-        if (initialNoteId.isNotBlank()) {
-            notesVm.openNoteById(initialNoteId)
-        }
+    var studyRouteOpenedNonce by rememberSaveable { mutableIntStateOf(-1) }
+    val studyRoute = fromStudyConcept.isNotBlank() && initialStudySemesterId.isNotBlank() && initialNoteId.isNotBlank()
+    val enforceSameLesson = studyRoute && (studyRouteOpenedNonce != noteIdNonce || selectedNoteId == initialNoteId)
+    LaunchedEffect(studyRoute, noteIdNonce, selectedNoteId) {
+        if (studyRoute && selectedNoteId == initialNoteId) studyRouteOpenedNonce = noteIdNonce
     }
 
     val scopedEntries by notesVm.scopedEntries.collectAsState()
@@ -482,10 +485,12 @@ fun NotesScreen(
             .sortedBy { it.note.knowledgeDateSortMillis() }.let { if(newest) it.reversed() else it }
     }
 
-    LaunchedEffect(filteredEntries) {
-        notesVm.ensureValidSelection(filteredEntries)
+    LaunchedEffect(filteredEntries, enforceSameLesson) {
+        if (!enforceSameLesson) notesVm.ensureValidSelection(filteredEntries)
     }
-    val currentEntry = filteredEntries.find { it.note.id == selectedNoteId } ?: filteredEntries.firstOrNull()
+    val currentEntry = if (enforceSameLesson) filteredEntries.firstOrNull {
+        it.semesterId == initialStudySemesterId && it.note.id == initialNoteId
+    } else filteredEntries.find { it.note.id == selectedNoteId } ?: filteredEntries.firstOrNull()
     val currentNote = currentEntry?.note
 
     val audioExistsMap by notesVm.audioExistsMap.collectAsState()
@@ -530,10 +535,12 @@ fun NotesScreen(
     var studyBannerSec by rememberSaveable { mutableStateOf<Int?>(null) }
     var searchJump by remember { mutableIntStateOf(0) }
     var studyBannerQuote by rememberSaveable { mutableStateOf("") }
+    var studyRecordBlockIdx by rememberSaveable { mutableStateOf<Int?>(null) }
     LaunchedEffect(initialNoteId, noteIdNonce) {
         if (initialNoteId.isNotBlank()) {
             period=LectureRange()
             notesVm.openNoteById(initialNoteId)
+            studyRecordBlockIdx = initialRecordBlockIdx.takeIf { studyRoute }
             if (initialSeekSec != null) {
                 subTab = 1
                 recordSubMode = 1
@@ -543,9 +550,10 @@ fun NotesScreen(
                 studyBannerSec = initialSeekSec
                 studyBannerQuote = initialQuote
             } else {
-                subTab = 0
+                subTab = if (studyRoute) 1 else 0
+                if (studyRoute) recordSubMode = 0
                 pendingScrollSeekSec = null
-                studyBannerNoteId = if (fromStudyConcept.isNotBlank()) initialNoteId else ""
+                studyBannerNoteId = if (studyRoute) initialNoteId else ""
                 studyBannerConcept = fromStudyConcept
                 studyBannerSec = null
                 studyBannerQuote = initialQuote
@@ -1126,6 +1134,11 @@ fun NotesScreen(
         }
     }
 
+    fun lectureSettingsFor(note: ClassNote): com.kejipad.app.model.AppSettings {
+        val owner = semesters.firstOrNull { sem -> sem.notes.any { it.id == note.id } }
+        return com.kejipad.app.model.CoursePromptPolicy.forNote(settings, owner, note)
+    }
+
     fun retranscribeNoteAudio(note: ClassNote, alsoRewriteOutline: Boolean = false) {
         if (isRetranscribing || isSummarizing) return
         val audioFile = File(note.audioPath)
@@ -1157,7 +1170,7 @@ fun NotesScreen(
                         keywords = kw,
                         transcriptText = rawTxt,
                         bookmarks = note.anchors,
-                        settings = settings,
+                        settings = lectureSettingsFor(note),
                         ocrNotesBlock = ocrBlock,
                         savedQaBlock = com.kejipad.app.model.savedAnswers(note, settings)
                     )
@@ -1493,161 +1506,22 @@ fun NotesScreen(
         }
     }
 
-    fun rewriteNoteDocuments(
-        targetNote: ClassNote,
-        mode: String // "outline" | "record" | "both"
-    ) {
+    var deriveRequest by remember { mutableStateOf<Pair<ClassNote, String>?>(null) }
+    fun rewriteNoteDocuments(targetNote: ClassNote, mode: String) {
         if (isSummarizing || isRetranscribing || targetNote.id in tasks.busy) return
-        if (targetNote.transcript.isNotEmpty()) {
-            val action = when (mode) {
-                "record" -> RECORD_ONLY
-                "outline" -> SUMMARY_ONLY
-                else -> DOC
-            }
-            LectureQueue.submit(context,listOf(Plan(targetNote.id,listOf(action))))
+        if (targetNote.transcript.none { it.text.isNotBlank() }) {
+            feedback.showSmart(context, "还没有逐字稿。先用「重新转写」取得逐字稿，再按模板另存。", Toast.LENGTH_LONG)
             return
         }
-        scope.launch {
-            isSummarizing = true
-            val kw = courses.find { it.name == targetNote.courseName }?.keywords.orEmpty()
-            var segments = targetNote.transcript
-            val hasAudio = targetNote.audioPath.isNotBlank() && File(targetNote.audioPath).exists()
-            if (segments.isEmpty() && hasAudio) {
-                val asr = DeepSeekAndAsrClient.transcribeAudio(File(targetNote.audioPath), settings, kw)
-                if (asr.isSuccess) segments = asr.getOrDefault(emptyList())
-                else {
-                    isSummarizing = false
-                    feedback.showSmart(context, "ASR 失败：${asr.exceptionOrNull()?.message}", Toast.LENGTH_LONG)
-                    return@launch
-                }
-            }
-            val rawText = if (segments.isNotEmpty()) {
-                DeepSeekAndAsrClient.formatTranscriptCompactForLlm(segments)
-            } else {
-                targetNote.lectureRecordMarkdown.ifBlank { targetNote.summaryMarkdown }
-            }
-            val enrichedAttachments = DeepSeekAndAsrClient.ensureSlideAttachmentsAnalyzed(
-                attachments = targetNote.attachments,
-                courseName = targetNote.courseName,
-                keywords = kw,
-                transcriptSegments = segments,
-                referenceDayMillis = targetNote.recordedSpans.firstOrNull()?.wallStartMs,
-                settings = settings
-            )
-            val workingNote = if (enrichedAttachments != targetNote.attachments) {
-                targetNote.copy(attachments = enrichedAttachments).also {
-                    AppRepository.updateNoteAcrossSemesters(context, it)
-                }
-            } else {
-                targetNote
-            }
-            val ocrBlock = DeepSeekAndAsrClient.formatSlidesOcrBlock(enrichedAttachments)
-            when (mode) {
-                "record" -> {
-                    val rec = DeepSeekAndAsrClient.generateLectureRecordWithDeepSeek(
-                        courseName = workingNote.courseName,
-                        keywords = kw,
-                        transcriptText = rawText,
-                        bookmarks = workingNote.anchors,
-                        settings = settings,
-                        ocrNotesBlock = ocrBlock,
-                        savedQaBlock = com.kejipad.app.model.savedAnswers(workingNote, settings)
-                    )
-                    isSummarizing = false
-                    rec.onSuccess { md ->
-                        val nextTitle = AiPromptCatalog.buildConciseNoteTitle(
-                            week = AppRepository.resolveEffectiveWeek(activeSemester),
-                            courseName = workingNote.courseName,
-                            summaryMarkdown = workingNote.summaryMarkdown,
-                            recordMarkdown = md,
-                            existingTitle = workingNote.title
-                        )
-                        AppRepository.updateNoteAcrossSemesters(
-                            context,
-                            workingNote.copy(
-                                title = nextTitle,
-                                lectureRecordMarkdown = md,
-                                transcript = segments,
-                                metricsText = "${settings.deepseekModel} 课堂记录已更新"
-                            )
-                        )
-                        feedback.showSmart(context, "已生成/重写「课堂记录」", Toast.LENGTH_SHORT)
-                    }.onFailure { err ->
-                        feedback.showSmart(context, "课堂记录生成失败：${err.message}", Toast.LENGTH_LONG)
-                    }
-                }
-                "both" -> {
-                    val dual = DeepSeekAndAsrClient.generateDualLectureDocuments(
-                        courseName = workingNote.courseName,
-                        keywords = kw,
-                        transcriptText = rawText,
-                        bookmarks = workingNote.anchors,
-                        settings = settings,
-                        ocrNotesBlock = ocrBlock,
-                        savedQaBlock = com.kejipad.app.model.savedAnswers(workingNote, settings)
-                    )
-                    isSummarizing = false
-                    val nextSummary = dual.summaryResult.getOrDefault(workingNote.summaryMarkdown)
-                    val nextRecord = dual.recordResult.getOrDefault(workingNote.lectureRecordMarkdown)
-                    val nextTitle = if (dual.summaryResult.isSuccess || dual.recordResult.isSuccess) {
-                        AiPromptCatalog.buildConciseNoteTitle(
-                            week = AppRepository.resolveEffectiveWeek(activeSemester),
-                            courseName = workingNote.courseName,
-                            summaryMarkdown = nextSummary,
-                            recordMarkdown = nextRecord,
-                            existingTitle = workingNote.title
-                        )
-                    } else {
-                        workingNote.title
-                    }
-                    val nextNote = workingNote.copy(
-                        title = nextTitle,
-                        summaryMarkdown = nextSummary,
-                        lectureRecordMarkdown = nextRecord,
-                        transcript = segments,
-                        status = if (dual.summaryResult.isSuccess && dual.recordResult.isSuccess) "双文档已总结" else workingNote.status,
-                        metricsText = "${settings.deepseekModel} 双文档更新完成"
-                    )
-                    AppRepository.updateNoteAcrossSemesters(context, nextNote)
-                    feedback.showSmart(context, if (dual.summaryResult.isSuccess && dual.recordResult.isSuccess) "已同步更新「课程讲义」与「课堂记录」"
-                        else "部分文档更新成功，请检查网络或配置", Toast.LENGTH_SHORT)
-                }
-                else -> {
-                    val sum = DeepSeekAndAsrClient.summarizeWithDeepSeek(
-                        courseName = workingNote.courseName,
-                        keywords = kw,
-                        transcriptText = rawText,
-                        bookmarks = workingNote.anchors,
-                        settings = settings,
-                        ocrNotesBlock = ocrBlock,
-                        savedQaBlock = com.kejipad.app.model.savedAnswers(workingNote, settings)
-                    )
-                    isSummarizing = false
-                    sum.onSuccess { md ->
-                        val nextTitle = AiPromptCatalog.buildConciseNoteTitle(
-                            week = AppRepository.resolveEffectiveWeek(activeSemester),
-                            courseName = workingNote.courseName,
-                            summaryMarkdown = md,
-                            recordMarkdown = workingNote.lectureRecordMarkdown,
-                            existingTitle = workingNote.title
-                        )
-                        AppRepository.updateNoteAcrossSemesters(
-                            context,
-                            workingNote.copy(
-                                title = nextTitle,
-                                summaryMarkdown = md,
-                                transcript = segments,
-                                status = "已整理",
-                                metricsText = "${settings.deepseekModel} 课程讲义已更新"
-                            )
-                        )
-                        feedback.showSmart(context, "已按「课程讲义」重新整理完成", Toast.LENGTH_SHORT)
-                    }.onFailure { err ->
-                        feedback.showSmart(context, "总结失败：${err.message}", Toast.LENGTH_LONG)
-                    }
-                }
-            }
-        }
+        deriveRequest = targetNote to mode
+    }
+    deriveRequest?.let { (source, mode) ->
+        DerivedLectureDialog(source, mode, PromptDefaults.allPresets(settings.customPromptPresets),
+            onDismiss = { deriveRequest = null },
+            onSubmit = { choice ->
+                deriveRequest = null
+                LectureQueue.submit(context, listOf(Plan(source.id, listOf(DERIVE), turn = "$mode|$choice")))
+            })
     }
 
     fun resolveTargetSemesterIdForCourse(courseName: String): String {
@@ -2250,7 +2124,7 @@ fun NotesScreen(
                                 }
                             }
                             if (transcriptGrouping.blocks.isEmpty()) {
-                                subTab = if (currentNote.lectureRecordMarkdown.isNotBlank()) {
+                                subTab = if (currentNote.lectureRecordMarkdown.isNotBlank() || studyRoute) {
                                     recordSubMode = 0
                                     1
                                 } else 0
@@ -2471,8 +2345,8 @@ fun NotesScreen(
                                                         Text(
                                                             when {
                                                                 isSummarizing -> "正在整理…"
-                                                                subTab == 1 -> "重新整理「课堂记录」"
-                                                                else -> "重新整理「课程讲义」"
+                                                                subTab == 1 -> "按模板另存「课堂记录」"
+                                                                else -> "按模板另存「课程讲义」"
                                                             }
                                                         )
                                                     },
@@ -2487,17 +2361,24 @@ fun NotesScreen(
                                                     }
                                                 )
                                                 DropdownMenuItem(
-                                                    text = { Text(if (currentNote.id in tasks.busy) "后台处理中 · 查看任务记录" else "同步重整「课程讲义 + 课堂记录」") },
+                                                    text = { Text(if (currentNote.id in tasks.busy) "后台处理中 · 查看任务记录" else "按模板另存「课程讲义 + 课堂记录」") },
                                                     enabled = !isSummarizing && !isRetranscribing && currentNote.id !in tasks.busy,
-                                                    leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) },
+                                                    leadingIcon = { Icon(KeJiAiGlyphs.Transcript, contentDescription = null, modifier = Modifier.size(18.dp), tint = MaterialTheme.colorScheme.primary) },
                                                     onClick = {
                                                         showMoreActionsMenu = false
-                                                        if (activePendingJob != null) TranscribeAndSummarizeWorker.enqueue(context,currentNote.id)
-                                                        else if (currentNote.transcript.isEmpty() && hasLocalAudio) TranscribeAndSummarizeWorker.fromExisting(context,currentNote)
-                                                        else if (currentNote.transcript.isEmpty()) rewriteNoteDocuments(currentNote, mode = "both")
-                                                        else NoteBatchWorker.enqueue(context, listOf(currentNote.id),docs=true,bank=false)
+                                                        rewriteNoteDocuments(currentNote, mode = "both")
                                                     }
                                                 )
+                                                currentNote.derivedFromNoteId?.let { sourceId ->
+                                                    val sourceExists = semesters.any { sem -> sem.notes.any { it.id == sourceId } }
+                                                    if (sourceExists) DropdownMenuItem(
+                                                        text = { Text("查看原笔记 / 录音") },
+                                                        onClick = {
+                                                            showMoreActionsMenu = false
+                                                            notesVm.selectNote(sourceId, true)
+                                                        }
+                                                    )
+                                                }
                                                 HorizontalDivider()
                                                 DropdownMenuItem(
                                                     text = { Text("编辑标题与正文") },
@@ -3142,7 +3023,7 @@ fun NotesScreen(
                                                             horizontalAlignment = Alignment.CenterHorizontally,
                                                             verticalArrangement = Arrangement.Center
                                                         ) {
-                                                            Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
+                                                            Icon(KeJiAiGlyphs.Transcript, contentDescription = null, modifier = Modifier.size(28.dp), tint = MaterialTheme.colorScheme.primary)
                                                             Spacer(Modifier.height(10.dp))
                                                             Text("该历史笔记暂未单独生成「课堂记录」", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                                             Spacer(Modifier.height(6.dp))
@@ -3174,6 +3055,8 @@ fun NotesScreen(
                                                             markdown = currentNote.lectureRecordMarkdown,
                                                             onTimestampClick = ::seekToSec,
                                                             modifier = Modifier.fillMaxSize(),
+                                                            listState = androidx.compose.runtime.key(currentNote.id, noteIdNonce) { rememberLazyListState() },
+                                                            studyRecordBlockIdx = studyRecordBlockIdx.takeIf { studyRoute && currentEntry.semesterId == initialStudySemesterId && currentNote.id == initialNoteId },
                                                             readingConfig = settings.toStudyReadingConfig(
                                                                 memorizeMode = false,
                                                                 slideAttachments = currentNote.attachments,

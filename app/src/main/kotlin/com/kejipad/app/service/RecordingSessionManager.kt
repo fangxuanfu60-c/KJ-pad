@@ -62,18 +62,20 @@ data class RecordingUiState(
     val courseName: String = "课堂笔记",
     val teacher: String = "授课教师",
     val room: String = "教室",
-    val scheduleDesc: String = "准备就绪（下课自动停止并提交处理）",
+    val scheduleDesc: String = "准备就绪 · 录音由你手动结束",
     val elapsedSec: Int = 0,
     val plannedDurationSec: Int = 5400,
     val audioLevel: Float = 0f,
     val consecutiveQuietSec: Int = 0,
-    val plannedStopAtMillis: Long = 0L,
+    val scheduledClassEndAtMillis: Long = 0L,
     val wallNowMillis: Long = 0L,
     val currentAudioPath: String = "",
     val recordedSpans: List<RecordedSpan> = emptyList(),
     val activeSpanWallStartMs: Long = 0L,
     val activeSpanAudioStartSec: Int = 0,
     val resumeAnchors: List<PeriodBoundaryAnchor> = emptyList(),
+    val scheduledBreaks: List<com.kejipad.app.model.ScheduledClassBreak> = emptyList(),
+    val recordingClockZone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
     val nextAutoResumeAtMillis: Long = 0L,
     val nextAutoResumeLabel: String = "",
     val autoResumeCancelledThisPause: Boolean = false,
@@ -103,7 +105,8 @@ data class RecordingUiState(
     val manualCutDialog: ManualCutQuestionDialogState = ManualCutQuestionDialogState(),
     val pipelineStatus: String? = null,
     val pipelineProgress: Float = 0f,
-    val lastError: String? = null
+    val lastError: String? = null,
+    val lecturePromptSnapshot: com.kejipad.app.model.LecturePromptSnapshot? = null
 )
 
 object RecordingSessionManager {
@@ -135,9 +138,12 @@ object RecordingSessionManager {
         audioPath: String,
         liveEnabled: Boolean,
         liveHint: String,
-        plannedStopAtMillis: Long = 0L,
+        scheduledClassEndAtMillis: Long = 0L,
         nowMillis: Long = System.currentTimeMillis(),
-        resumeAnchors: List<PeriodBoundaryAnchor> = emptyList()
+        resumeAnchors: List<PeriodBoundaryAnchor> = emptyList(),
+        scheduledBreaks: List<com.kejipad.app.model.ScheduledClassBreak> = emptyList(),
+        recordingClockZone: java.time.ZoneId = java.time.ZoneId.systemDefault(),
+        lecturePromptSnapshot: com.kejipad.app.model.LecturePromptSnapshot? = null
     ) {
         mainAskJob?.cancel()
         floatingAskJob?.cancel()
@@ -157,13 +163,16 @@ object RecordingSessionManager {
                 scheduleDesc = scheduleDesc,
                 elapsedSec = 0,
                 plannedDurationSec = plannedDurationSec,
-                plannedStopAtMillis = plannedStopAtMillis,
+                scheduledClassEndAtMillis = scheduledClassEndAtMillis,
                 wallNowMillis = nowMillis,
                 currentAudioPath = audioPath,
                 recordedSpans = emptyList(),
                 activeSpanWallStartMs = nowMillis,
                 activeSpanAudioStartSec = 0,
                 resumeAnchors = resumeAnchors,
+                scheduledBreaks = scheduledBreaks,
+                recordingClockZone = recordingClockZone,
+                lecturePromptSnapshot = lecturePromptSnapshot,
                 nextAutoResumeAtMillis = 0L,
                 nextAutoResumeLabel = "",
                 autoResumeCancelledThisPause = false,
@@ -327,8 +336,8 @@ object RecordingSessionManager {
     }
 
     fun computeRemainingSeconds(st: RecordingUiState = _state.value): Int {
-        if (st.plannedStopAtMillis > 0L && st.wallNowMillis > 0L) {
-            return ((st.plannedStopAtMillis - st.wallNowMillis) / 1000L).toInt().coerceAtLeast(0)
+        if (st.scheduledClassEndAtMillis > 0L && st.wallNowMillis > 0L) {
+            return ((st.scheduledClassEndAtMillis - st.wallNowMillis) / 1000L).toInt().coerceAtLeast(0)
         }
         return (st.plannedDurationSec - st.elapsedSec).coerceAtLeast(0)
     }
@@ -857,6 +866,9 @@ object RecordingSessionManager {
      * 充分利用 DeepSeek-V4.1-Flash 的 1M 上下文与前缀缓存能力：
      * 按时间正序固化已结束段落并用分钟级紧凑时间戳压缩（省约 15%~20% Token 且保护已讲前半段前缀稳定命中缓存）。
      */
+    internal fun scheduledBreakAudioRanges(state: RecordingUiState) =
+        com.kejipad.app.storage.ScheduledBreakContext.audioRanges(state.scheduledBreaks, buildLiveSpansSnapshot(state))
+
     fun buildLectureContextForAi(maxSentences: Int = 1200, maxChars: Int = 90_000): String {
         val st = _state.value
         val finalizedSegments = st.liveFeed
@@ -869,7 +881,9 @@ object RecordingSessionManager {
         } else {
             finalizedSegments
         }
-        return DeepSeekAndAsrClient.formatTranscriptCompactForLlm(allSegments, maxChars = maxChars)
+        return DeepSeekAndAsrClient.formatTranscriptCompactForLlm(
+            allSegments, maxChars = maxChars, breakRanges = scheduledBreakAudioRanges(st)
+        )
     }
 
     internal data class IncrementalLiveTurn(
@@ -896,7 +910,9 @@ object RecordingSessionManager {
         attachments: List<SlideAttachment> = emptyList(),
         alreadySentSlideIds: Set<String> = emptySet(),
         liveSpans: List<RecordedSpan> = emptyList(),
-        quotedExcerpt: String? = null
+        quotedExcerpt: String? = null,
+        breakRanges: List<com.kejipad.app.storage.BreakAudioRange> = emptyList(),
+        partialInScheduledBreak: Boolean = false
     ): IncrementalLiveTurn {
         val effectiveIncludeContext = includeContext || isQuickTeacherQuestion
         val cleanQuote = quotedExcerpt?.trim().orEmpty()
@@ -910,7 +926,9 @@ object RecordingSessionManager {
         } else emptyList()
         val deltaSegments = deltaItems.map { TranscriptSegment(it.timeSec, it.text) }
         val deltaCompact = if (deltaSegments.isNotEmpty()) {
-            DeepSeekAndAsrClient.formatTranscriptCompactForLlm(deltaSegments, maxChars = maxDeltaChars)
+            DeepSeekAndAsrClient.formatTranscriptCompactForLlm(
+                deltaSegments, maxChars = maxDeltaChars, breakRanges = breakRanges
+            )
         } else ""
         val deltaSlides = if (effectiveIncludeContext) {
             attachments.filter {
@@ -947,7 +965,9 @@ object RecordingSessionManager {
                 }
             }
             if (cleanPartial.isNotBlank()) {
-                append("【老师刚说到的实时尾句】").append(cleanPartial).append("\n\n")
+                append("【实时尾句】")
+                if (partialInScheduledBreak) append(com.kejipad.app.storage.SCHEDULED_BREAK_CUE).append(' ')
+                append(cleanPartial).append("\n\n")
             }
             if (cleanQuote.isNotBlank()) {
                 append("【用户本次划选引用的 AI 回复句（请紧扣它解答/延伸）】\n")
@@ -957,7 +977,7 @@ object RecordingSessionManager {
             if (isQuickTeacherQuestion && hasCtx) {
                 append("\n（提示：请优先结合上方及前文课堂语音实录与课件解析，自动忽略‘有没有同学回答一下上节课’等点名垫话，直接识别并解答老师抛出的实质专业问题。）")
             } else if (isRecencyQuery && hasCtx) {
-                append("\n（时效权重提示：用户询问的是老师此刻正在讲或刚才讲的内容，请高权重聚焦实录末尾最近 1~3 分钟及【老师刚说到的实时尾句】作答，切勿从头到尾总结整节课。）")
+                append("\n（时效权重提示：优先查最近 1~3 分钟及【实时尾句】；若只有闲聊，回到最近明确的教学内容，不从头总结。）")
             }
         }
         return IncrementalLiveTurn(
@@ -1036,6 +1056,7 @@ object RecordingSessionManager {
                 id = noteId,
                 courseName = st.courseName,
                 scheduleCourseId = st.courseId,
+                lecturePromptSnapshot = st.lecturePromptSnapshot,
                 lessonDate = com.kejipad.app.model.lessonDay(spansSnap.firstOrNull()?.wallStartMs ?: System.currentTimeMillis()),
                 title = "第 $currentWeek 周 · ${st.courseName} 课堂笔记",
                 createdAtText = java.text.SimpleDateFormat("yyyy-MM-dd E HH:mm", java.util.Locale.CHINA).format(java.util.Date()),
@@ -1116,6 +1137,7 @@ object RecordingSessionManager {
                 id = noteId,
                 courseName = st.courseName,
                 scheduleCourseId = st.courseId,
+                lecturePromptSnapshot = st.lecturePromptSnapshot,
                 lessonDate = com.kejipad.app.model.lessonDay(spansSnap.firstOrNull()?.wallStartMs ?: System.currentTimeMillis()),
                 title = "第 $currentWeek 周 · ${st.courseName} 课堂笔记",
                 createdAtText = java.text.SimpleDateFormat("yyyy-MM-dd E HH:mm", java.util.Locale.CHINA).format(java.util.Date()),
@@ -1315,6 +1337,8 @@ object RecordingSessionManager {
             }
 
             val refreshedState = _state.value
+            val breakRanges = if (isIsolatedVisionTurn || !(includeContext || isQuickTeacherQuestion)) emptyList()
+                else scheduledBreakAudioRanges(refreshedState)
             val incrementalTurn = if (isIsolatedVisionTurn) {
                 IncrementalLiveTurn(
                     wireUserPrompt = displayQuestion,
@@ -1333,7 +1357,11 @@ object RecordingSessionManager {
                     attachments = refreshedState.attachments,
                     alreadySentSlideIds = refreshedState.sentSlideIdsToMainChat,
                     liveSpans = buildLiveSpansSnapshot(refreshedState),
-                    quotedExcerpt = cleanQuote
+                    quotedExcerpt = cleanQuote,
+                    breakRanges = breakRanges,
+                    partialInScheduledBreak = breakRanges.any { refreshedState.livePartialSec in it } ||
+                        (refreshedState.livePartialSec in (refreshedState.elapsedSec - 1)..refreshedState.elapsedSec &&
+                            refreshedState.scheduledBreaks.any { it.containsWallTime(refreshedState.wallNowMillis) })
                 )
             }
 

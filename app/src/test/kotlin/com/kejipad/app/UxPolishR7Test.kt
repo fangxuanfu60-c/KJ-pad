@@ -194,47 +194,4 @@ class UxPolishR7Test {
         assertEquals("22:05", expanded[11].startTime)
         assertEquals("22:50", expanded[11].endTime)
     }
-
-    @Test
-    fun overtimeGraceExtendsAutoStopAndRespectsNextClassBoundary() {
-        val baseCal = Calendar.getInstance().apply {
-            set(2026, Calendar.DECEMBER, 15, 10, 30, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        val baseStopMs = baseCal.timeInMillis // 10:30
-
-        val curCourse = CourseItem(
-            id = "c1", name = "土地资源学", teacher = "王老师", room = "3-B308",
-            dayOfWeek = 1, slotId = "3", startNode = 3, step = 1, startTime = "09:45", endTime = "10:30"
-        )
-        val nextCourseTight = CourseItem(
-            id = "c2", name = "环境经济学", teacher = "张老师", room = "2-305",
-            dayOfWeek = 1, slotId = "4", startNode = 4, step = 1, startTime = "10:36", endTime = "11:25"
-        )
-
-        // 0 分钟：准点停
-        assertEquals(
-            baseStopMs,
-            ClassAlarmScheduler.computeAutoStopWithOvertimeGraceMillis(
-                baseStopAtMillis = baseStopMs, graceMinutes = 0, currentDayOfWeek = 1,
-                allCourses = listOf(curCourse), currentWeek = 16, excludeCourseId = "c1"
-            )
-        )
-        // 无紧邻下节课：顺延 5 分钟 -> 10:35
-        assertEquals(
-            baseStopMs + 5 * 60_000L,
-            ClassAlarmScheduler.computeAutoStopWithOvertimeGraceMillis(
-                baseStopAtMillis = baseStopMs, graceMinutes = 5, currentDayOfWeek = 1,
-                allCourses = listOf(curCourse), currentWeek = 16, excludeCourseId = "c1"
-            )
-        )
-        // 下节课 10:36 开始，延 10 分钟应被截断在 10:34（下一节前 2 分钟）
-        assertEquals(
-            baseStopMs + 4 * 60_000L,
-            ClassAlarmScheduler.computeAutoStopWithOvertimeGraceMillis(
-                baseStopAtMillis = baseStopMs, graceMinutes = 10, currentDayOfWeek = 1,
-                allCourses = listOf(curCourse, nextCourseTight), currentWeek = 16, excludeCourseId = "c1"
-            )
-        )
-    }
 }

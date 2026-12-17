@@ -135,7 +135,7 @@ class DeepSeekClassroomStreamTest {
             isPaused = true,
             elapsedSec = 600,
             plannedDurationSec = plannedSec,
-            plannedStopAtMillis = stopAtMs,
+            scheduledClassEndAtMillis = stopAtMs,
             wallNowMillis = afterPauseWallMs
         )
         assertEquals(3900, RecordingSessionManager.computeRemainingSeconds(st))
@@ -523,25 +523,25 @@ class DeepSeekClassroomStreamTest {
             floatingPrompt = "极简回答，不带占位符测试"
         )
         val renderedCompanion = DeepSeekAndAsrClient.buildClassroomSystemPrompt(
-            courseName = "环境经济学",
+            courseName = "拟例课11",
             keywords = "庇古税, 外部性",
             compactFloatingMode = false,
             settings = customSettings
         )
-        assertTrue(renderedCompanion.contains("环境经济学"))
+        assertTrue(renderedCompanion.contains("拟例课11"))
         assertTrue(renderedCompanion.contains("庇古税, 外部性"))
         assertFalse(renderedCompanion.contains("{{course}}"))
 
         // 当用户自定义浮窗 Prompt 漏写 {{course}} 时，系统自动锁定前置课程名避免丢上下文
         val renderedFloating = DeepSeekAndAsrClient.buildClassroomSystemPrompt(
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             keywords = "",
             compactFloatingMode = true,
             settings = customSettings
         )
-        assertTrue(renderedFloating.startsWith("当前课程：《土地资源学》"))
+        assertTrue(renderedFloating.startsWith("当前课程：《拟例课04》"))
         assertTrue(renderedFloating.contains("极简回答，不带占位符测试"))
-        assertEquals(1, PromptDefaults.BUILT_IN_PRESETS.size)
+        assertEquals("default", PromptDefaults.BUILT_IN_PRESETS.first().id)
     }
 
     @Test
@@ -873,7 +873,7 @@ class DeepSeekClassroomStreamTest {
         assertTrue(DeepSeekAndAsrClient.countEffectiveTranscriptChars("[00:00] 我是林德志，测试一下") >= 8)
 
         val prompt = DeepSeekAndAsrClient.buildSummaryUserContent(
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             keywords = "占补平衡",
             anchorsBlock = "无特别标记锚点",
             transcriptText = "[00:00] 我是林德志，这个离线的模型有这种效果。"
@@ -1065,7 +1065,7 @@ class DeepSeekClassroomStreamTest {
         )
         val res = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
             question = "2026年最新地籍调查标准是什么？",
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             keywords = "",
             lectureContext = "",
             history = emptyList(),
@@ -1115,7 +1115,7 @@ class DeepSeekClassroomStreamTest {
         )
         val res = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
             question = "2026年最新制图标准是什么？",
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             keywords = "",
             lectureContext = "",
             history = emptyList(),
@@ -1261,7 +1261,7 @@ class DeepSeekClassroomStreamTest {
         )
         val res = com.kejipad.app.ai.ClassroomAskClient.streamClassroomAskWithDeepSeek(
             question = "2026年最新地籍调查规范是什么？",
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             keywords = "",
             lectureContext = "",
             history = emptyList(),

@@ -32,7 +32,7 @@ class NoteExportEngineTest {
             courseName = "数值分析\u0000",
             title = "第 1 周\u0007 · 误差与复杂度\u001F",
             createdAtText = "2026-11-27 10:00",
-            room = "3-A101",
+            room = "MOCK-R03",
             summaryMarkdown = """
                 ### 一、数学幂次与代码块
                 计算复杂度为 2**3 次方，且保留行内代码 `**bold**` 原始符号。[05:15]
@@ -167,7 +167,7 @@ class NoteExportEngineTest {
     fun exportTranscriptToTxtSupportsWithAndWithoutTimestampsAndEmptyFallback() {
         val noteWithTranscript = ClassNote(
             id = "n_asr_txt",
-            courseName = "遥感技术与应用",
+            courseName = "拟例课12",
             title = "第 13 周 · 多源信息复合",
             createdAtText = "2026-11-27 周五 20:59",
             room = "(观澜湖)2-224",
@@ -181,7 +181,7 @@ class NoteExportEngineTest {
         val baosWithTs = ByteArrayOutputStream()
         NoteExportEngine.exportTranscriptToTxt(baosWithTs, noteWithTranscript, includeTimestamps = true)
         val txtWithTs = baosWithTs.toByteArray().toString(Charsets.UTF_8)
-        assertTrue(txtWithTs.contains("课程：遥感技术与应用"))
+        assertTrue(txtWithTs.contains("课程：拟例课12"))
         assertTrue(txtWithTs.contains("【ASR 课堂逐字稿】（共 3 段）"))
         assertTrue(txtWithTs.contains("[00:15] 今天我们讲解多源影像的几何配准流程。"))
         assertTrue(txtWithTs.contains("[01:35] 注意 Base Image 应选具有几何基础的 SPOT 影像。"))
@@ -217,7 +217,7 @@ class NoteExportEngineTest {
 
         val note = ClassNote(
             id = "n_tbl",
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             title = "分类沿革表",
             createdAtText = "2026-11-30",
             room = "3-B308",
@@ -471,7 +471,7 @@ class NoteExportEngineTest {
     fun parseMarkdownBlocksAndExportSeparateLectureRecordVsSummaryOutlineWithSlides() {
         val note = ClassNote(
             id = "n_record_slides",
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             title = "地籍调查",
             createdAtText = "2026-12-11 08:00",
             room = "2-135",

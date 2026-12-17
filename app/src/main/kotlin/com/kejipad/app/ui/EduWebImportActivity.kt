@@ -85,7 +85,10 @@ import com.kejipad.app.model.ExcelImportResult
 import com.kejipad.app.ui.theme.KeJiPadTheme
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.launch
+import kotlinx.coroutines.suspendCancellableCoroutine
 import kotlinx.coroutines.withContext
+import kotlinx.coroutines.withTimeoutOrNull
+import kotlin.coroutines.resume
 
 private const val DESKTOP_CHROME_UA =
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/124.0.0.0 Safari/537.36"
@@ -122,15 +125,9 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
     val slots by AppRepository.slots.collectAsState()
     val activeSemester by AppRepository.activeSemester.collectAsState()
 
-    var urlInput by remember {
-        val savedUrl = settings.lastEduUrl.trim()
-        val initialUrl = if (savedUrl.contains("jwgl.hainanu.edu.cn", ignoreCase = true)) {
-            ""
-        } else {
-            savedUrl
-        }
-        mutableStateOf(initialUrl)
-    }
+    // Do not persist captured pages or prefill a previous institution/session address.
+    var urlInput by remember { mutableStateOf("") }
+    var pageGeneration by remember { mutableIntStateOf(0) }
     var pageProgress by remember { mutableIntStateOf(100) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
     val activeTempWebViews = remember { mutableListOf<WebView>() }
@@ -169,62 +166,54 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
     fun navigateTo(rawUrl: String) {
         val normalized = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
         urlInput = normalized
-        AppRepository.updateSettings(context, settings.copy(lastEduUrl = normalized), reschedule = false)
         webViewRef?.loadUrl(normalized)
     }
 
-    fun collectCookiesFor(currentUrl: String, timetableUrl: String): String {
-        val cm = CookieManager.getInstance()
-        cm.flush()
-        val parts = linkedSetOf<String>()
-        listOf(timetableUrl, currentUrl).forEach { u ->
-            cm.getCookie(u)?.split(";")?.map { it.trim() }?.filter { it.isNotBlank() }?.forEach {
-                parts.add(it)
-            }
-        }
-        return parts.joinToString("; ")
-    }
-
-    /**
-     * 后台直拉强智 /jsxsd/xskb/xskb_list.do，无视 xsMainV.htmlx 白屏/慢渲染，1~2 秒直接解析课表。
-     */
     fun fetchViaBackendEndpoint(targetTerm: String? = null) {
-        val currentUrl = webViewRef?.url?.ifBlank { urlInput } ?: urlInput
-        val timetableUrl = QzEduHtmlParser.deriveJsxsdTimetableUrl(currentUrl)
-            ?: QzEduHtmlParser.deriveJsxsdTimetableUrl(urlInput)
-            ?: "https://jxgl.hainanu.edu.cn/jsxsd/xskb/xskb_list.do"
-        val cookieHeader = collectCookiesFor(currentUrl, timetableUrl)
+        val sourceView = webViewRef
+        val generation = pageGeneration
+        val timetableUrl = QzEduHtmlParser.deriveJsxsdTimetableUrl(sourceView?.url)
+        if (sourceView == null || timetableUrl == null) {
+            isFetching = false
+            Toast.makeText(context, "请先打开并登录本校教务课表页，再抓取。", Toast.LENGTH_LONG).show()
+            return
+        }
+        // The browser supplies only the cookies scoped to the actual school timetable URL.
+        // Never combine cookies from the current route and a different target.
+        val cookieHeader = CookieManager.getInstance().getCookie(timetableUrl).orEmpty()
 
         isFetching = true
         scope.launch {
-            val trusted = settings.trustedEduHosts + sessionTrustedHosts
-            val result = withContext(Dispatchers.IO) {
-                QzEduHtmlParser.fetchTimetableHtmlWithCookies(
-                    timetableUrl = timetableUrl,
-                    cookieHeader = cookieHeader,
-                    userAgent = DESKTOP_CHROME_UA,
-                    targetTerm = targetTerm,
-                    trustedHosts = trusted
-                ).map { html ->
-                    QzEduHtmlParser.parseRawHtml(html, slots)
+            try {
+                val trusted = settings.trustedEduHosts + sessionTrustedHosts
+                val result = withContext(Dispatchers.IO) {
+                    QzEduHtmlParser.fetchTimetableHtmlWithCookies(
+                        timetableUrl = timetableUrl,
+                        cookieHeader = cookieHeader,
+                        userAgent = DESKTOP_CHROME_UA,
+                        targetTerm = targetTerm,
+                        trustedHosts = trusted
+                    ).mapCatching { html ->
+                        QzEduHtmlParser.parseRawHtml(html, slots)
+                    }
                 }
-            }
-            isFetching = false
-            result.onSuccess { parsed ->
-                if (parsed.scheduledCourses.isNotEmpty() || parsed.availableTerms.isNotEmpty()) {
-                    importPreview = parsed
-                } else {
-                    Toast.makeText(context, parsed.diagnosticMessage, Toast.LENGTH_LONG).show()
+                if (webViewRef !== sourceView || pageGeneration != generation) return@launch
+                result.onSuccess { parsed ->
+                    if (parsed.scheduledCourses.isNotEmpty() || parsed.availableTerms.isNotEmpty()) {
+                        importPreview = parsed
+                    } else {
+                        Toast.makeText(context, parsed.diagnosticMessage, Toast.LENGTH_LONG).show()
+                    }
+                }.onFailure {
+                    // Backend exceptions can contain the page address. Show only an actionable generic error.
+                    Toast.makeText(context, "未取得课表。请在当前页确认登录后重试，或使用文件导入。", Toast.LENGTH_LONG).show()
                 }
-            }.onFailure { err ->
-                Toast.makeText(context, "后台直拉课表失败：${err.message}", Toast.LENGTH_LONG).show()
+            } finally {
+                isFetching = false
             }
         }
     }
 
-    /**
-     * 双引擎一键抓取：先瞬间扫描当前页 DOM；若未发现课表（例如卡在 xsMainV.htmlx），自动转后台直拉 xskb_list.do。
-     */
     fun triggerOneClickCapture() {
         val wv = webViewRef
         if (wv == null) {
@@ -232,16 +221,34 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
             return
         }
         if (isFetching) return
+        val generation = pageGeneration
         isFetching = true
-        CookieManager.getInstance().flush()
-        wv.evaluateJavascript(QzEduHtmlParser.EXTRACT_JS) { evalRes ->
-            val domParsed = QzEduHtmlParser.parseExtractedJson(evalRes ?: "", slots)
-            if (domParsed.scheduledCourses.isNotEmpty()) {
-                isFetching = false
-                importPreview = domParsed
-            } else {
-                // DOM 中未检测到课表时，直接携带当前 WebView 的登录态 Cookie 后台直拉 xskb_list.do
-                fetchViaBackendEndpoint(targetTerm = null)
+        scope.launch {
+            var handedOff = false
+            try {
+                val current = { webViewRef === wv && pageGeneration == generation }
+                val domParsed = QzEduHtmlParser.captureStableDom(slots, isCurrentPage = current, evaluate = {
+                    withTimeoutOrNull(700L) {
+                        suspendCancellableCoroutine<String> { continuation ->
+                            try {
+                                wv.evaluateJavascript(QzEduHtmlParser.EXTRACT_JS) { value ->
+                                    if (continuation.isActive) continuation.resume(value.orEmpty())
+                                }
+                            } catch (_: IllegalStateException) {
+                                if (continuation.isActive) continuation.resume("")
+                            }
+                        }
+                    }.orEmpty()
+                }) ?: return@launch
+                if (!current()) return@launch
+                if (domParsed.scheduledCourses.isNotEmpty() || domParsed.availableTerms.isNotEmpty()) {
+                    importPreview = domParsed
+                } else {
+                    fetchViaBackendEndpoint()
+                    handedOff = true
+                }
+            } finally {
+                if (!handedOff) isFetching = false
             }
         }
     }
@@ -349,9 +356,9 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                 ) {
                     Text(
                         text = if (loggedInDetected) {
-                            "已检测到教务登录态！已自动跳过卡顿主框架直达课表页，直接点击右下角【一键抓取课表】即可秒速导入（无需等待首页加载）"
+                            "已打开教务课表入口。确认登录后点「一键抓取课表」，导入前会显示预览。"
                         } else {
-                            "提示：输入学号密码登录后会自动直达轻量课表页；即使页面白屏或未加载完，登录后直接点右下角【一键抓取课表】也可后台秒抓"
+                            "请在本校教务网页完成登录，再打开个人课表并抓取。应用不会记住本次访问网址。"
                         },
                         style = MaterialTheme.typography.labelMedium,
                         color = if (loggedInDetected) keJiColors.success.onTint(0.14f) else MaterialTheme.colorScheme.primary,
@@ -485,6 +492,9 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                             }
 
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                pageGeneration++
+                                importPreview = null
+                                loggedInDetected = false
                                 handlePotentialPostLogin(view, url)
                             }
 
@@ -541,7 +551,7 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                 },
                 text = {
                     Text(
-                        text = if (isFetching) "正在秒抓课表..." else "一键抓取课表",
+                        text = if (isFetching) "正在读取课表…" else "一键抓取课表",
                         fontWeight = FontWeight.Bold
                     )
                 },

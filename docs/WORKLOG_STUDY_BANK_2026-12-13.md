@@ -44,8 +44,8 @@
 - **构建与测试命令（PowerShell 5.1）**：
   ```powershell
   $env:JAVA_HOME = "D:\Android\jdk-21\jdk-21.0.13+9"
-  Set-Location "D:\WorkBuddy\2026-12-04-21-34-15\KeJiPad-redesign"
-  & "C:\Users\Administrator\.gradle\wrapper\dists\gradle-9.1.0-bin\a7zz1zpvyl3jaouarz82m4yky\gradle-9.1.0\bin\gradle.bat" :protocol:test :app:testDebugUnitTest :app:assembleDebug --console=plain
+  Set-Location "<local-workspace-path>"
+  & "<local-workspace-path>" :protocol:test :app:testDebugUnitTest :app:assembleDebug --console=plain
   ```
 - **验证结果**：`BUILD SUCCESSFUL in 30s`（`:protocol:test`、`:app:testDebugUnitTest` 含 `StudyQuestionEngineTest` 与 `StudyBankEngineTest` 全部通过，零编译警告）。
 - **真机部署**：已通过 `adb -s HA1YHKMZ install -r` 安装最新 `app/build/outputs/apk/debug/app-debug.apk` 并拉起运行（`PID: 24207`）。

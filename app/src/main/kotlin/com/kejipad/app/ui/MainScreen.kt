@@ -61,6 +61,8 @@ import androidx.compose.foundation.layout.Row
 import androidx.compose.foundation.layout.Spacer
 import androidx.compose.foundation.layout.WindowInsets
 import androidx.compose.foundation.layout.WindowInsetsSides
+import androidx.compose.foundation.layout.consumeWindowInsets
+import androidx.compose.foundation.layout.displayCutout
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.layout.fillMaxSize
 import androidx.compose.foundation.layout.fillMaxWidth
@@ -68,8 +70,8 @@ import androidx.compose.foundation.layout.imePadding
 import androidx.compose.foundation.layout.only
 import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
-import androidx.compose.foundation.layout.statusBarsPadding
 import androidx.compose.foundation.layout.systemBars
+import androidx.compose.foundation.layout.union
 import androidx.compose.foundation.layout.windowInsetsPadding
 import androidx.compose.foundation.shape.CircleShape
 import androidx.compose.foundation.shape.RoundedCornerShape
@@ -146,6 +148,7 @@ import com.kejipad.app.alarm.ClassAlarmScheduler
 import com.kejipad.app.data.AppRepository
 import com.kejipad.app.service.RecordingSessionManager
 import com.kejipad.app.ui.theme.KeJiLayout
+import com.kejipad.app.ui.theme.LocalKeJiUnobscuredWindowHeight
 import com.kejipad.app.ui.theme.KeJiRadius
 
 @Composable
@@ -177,6 +180,8 @@ fun MainAppScreen(
     var notesTargetNoteId by rememberSaveable { mutableStateOf("") }
     var notesTargetSeekSec by rememberSaveable { mutableStateOf<Int?>(null) }
     var notesTargetQuote by rememberSaveable { mutableStateOf("") }
+    var notesTargetSemesterId by rememberSaveable { mutableStateOf("") }
+    var notesTargetRecordBlock by rememberSaveable { mutableStateOf<Int?>(null) }
     var notesFromStudyConcept by rememberSaveable { mutableStateOf("") }
     var notesTargetNonce by rememberSaveable { mutableIntStateOf(0) }
     var studyTargetCourse by rememberSaveable { mutableStateOf("") }
@@ -277,6 +282,7 @@ fun MainAppScreen(
     }
 
     val motionAllowed by rememberKeJiMotionAllowed()
+    val safeSystemBars = WindowInsets.systemBars.union(WindowInsets.displayCutout)
     CompositionLocalProvider(
         LocalSelectionClearController provides selectionClearController,
         LocalKeJiFeedback provides feedbackController,
@@ -286,7 +292,7 @@ fun MainAppScreen(
             modifier = Modifier
                 .fillMaxSize()
                 .background(MaterialTheme.colorScheme.surface)
-                .imePadding()
+                .windowInsetsPadding(safeSystemBars.only(WindowInsetsSides.Horizontal))
                 .onPreviewKeyEvent { ev ->
                     if (ev.type == KeyEventType.KeyDown &&
                         (ev.isCtrlPressed || ev.isMetaPressed) &&
@@ -322,14 +328,15 @@ fun MainAppScreen(
                     }
                 }
         ) {
-        val isTabletWide = maxWidth >= KeJiLayout.NavigationRailWindowMin
+        val isTabletWide = KeJiLayout.useNavigationRail(maxWidth)
 
+        CompositionLocalProvider(LocalKeJiUnobscuredWindowHeight provides maxHeight) {
         if (isTabletWide) {
-            Row(modifier = Modifier.fillMaxSize()) {
+            Row(modifier = Modifier.fillMaxSize().imePadding()) {
                 NavigationRail(
-                    modifier = Modifier.width(84.dp),
+                    modifier = Modifier.width(KeJiLayout.NavigationRailWidth),
                     containerColor = MaterialTheme.colorScheme.surface,
-                    windowInsets = WindowInsets.systemBars.only(WindowInsetsSides.Vertical + WindowInsetsSides.Start),
+                    windowInsets = safeSystemBars.only(WindowInsetsSides.Vertical),
                     header = {
                         Column(
                             horizontalAlignment = Alignment.CenterHorizontally,
@@ -420,14 +427,14 @@ fun MainAppScreen(
                         onOpenCommandPalette = { showCommandPalette = true }
                     )
                 }
-                VerticalDivider(color = MaterialTheme.colorScheme.outlineVariant)
+                VerticalDivider(thickness = KeJiLayout.NavigationDividerWidth, color = MaterialTheme.colorScheme.outlineVariant)
 
                 Box(
                     modifier = Modifier
                         .weight(1f)
                         .fillMaxHeight()
                         .background(MaterialTheme.colorScheme.surface)
-                        .windowInsetsPadding(WindowInsets.systemBars.only(WindowInsetsSides.Top + WindowInsetsSides.End + WindowInsetsSides.Bottom))
+                        .windowInsetsPadding(safeSystemBars.only(WindowInsetsSides.Vertical))
                 ) {
                     KeepAliveTabHost(
                         selectedTab = selectedTab, quick = quickTabChange,
@@ -457,14 +464,14 @@ fun MainAppScreen(
                             }
                             selectedTab = 1
                         },
-                        onOpenNoteAt = { noteId, seekSec, quote, fromConcept ->
-                            if (noteId.isNotBlank()) {
-                                notesTargetNoteId = noteId
-                                notesTargetSeekSec = seekSec
-                                notesTargetQuote = quote
-                                notesFromStudyConcept = fromConcept
-                                notesTargetNonce++
-                            }
+                        onOpenNoteAt = { source, concept ->
+                            notesTargetNoteId = source.noteId
+                            notesTargetSemesterId = source.semesterId
+                            notesTargetRecordBlock = source.recordBlockIdx
+                            notesTargetSeekSec = source.transcriptSec
+                            notesTargetQuote = source.quote
+                            notesFromStudyConcept = concept
+                            notesTargetNonce++
                             selectedTab = 1
                         },
                         onReturnToStudy = {
@@ -484,6 +491,8 @@ fun MainAppScreen(
                         notesTargetNoteId = notesTargetNoteId,
                         notesTargetSeekSec = notesTargetSeekSec,
                         notesTargetQuote = notesTargetQuote,
+                        notesTargetSemesterId = notesTargetSemesterId,
+                        notesTargetRecordBlock = notesTargetRecordBlock,
                         notesFromStudyConcept = notesFromStudyConcept,
                         notesTargetNonce = notesTargetNonce,
                         studyTargetCourse = studyTargetCourse,
@@ -501,6 +510,8 @@ fun MainAppScreen(
             }
         } else {
             Scaffold(
+                modifier = Modifier.imePadding(),
+                contentWindowInsets = safeSystemBars.only(WindowInsetsSides.Vertical),
                 snackbarHost = { KeJiSnackbarHost(controller = feedbackController) },
                 topBar = {
                     NarrowUtilityTopBar(
@@ -514,7 +525,10 @@ fun MainAppScreen(
                 bottomBar = {
                     Column {
                         HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant)
-                        NavigationBar(containerColor = MaterialTheme.colorScheme.surface) {
+                        NavigationBar(
+                            containerColor = MaterialTheme.colorScheme.surface,
+                            windowInsets = safeSystemBars.only(WindowInsetsSides.Bottom)
+                        ) {
                             val barColors = NavigationBarItemDefaults.colors(
                                 selectedIconColor = MaterialTheme.colorScheme.primary,
                                 selectedTextColor = MaterialTheme.colorScheme.primary,
@@ -539,7 +553,7 @@ fun MainAppScreen(
                     }
                 }
             ) { innerPadding ->
-                Box(modifier = Modifier.fillMaxSize().padding(innerPadding)) {
+                Box(modifier = Modifier.fillMaxSize().padding(innerPadding).consumeWindowInsets(innerPadding)) {
                     KeepAliveTabHost(
                         selectedTab = selectedTab, quick = quickTabChange,
                         visitedTabs = visitedTabs,
@@ -568,14 +582,14 @@ fun MainAppScreen(
                             }
                             selectedTab = 1
                         },
-                        onOpenNoteAt = { noteId, seekSec, quote, fromConcept ->
-                            if (noteId.isNotBlank()) {
-                                notesTargetNoteId = noteId
-                                notesTargetSeekSec = seekSec
-                                notesTargetQuote = quote
-                                notesFromStudyConcept = fromConcept
-                                notesTargetNonce++
-                            }
+                        onOpenNoteAt = { source, concept ->
+                            notesTargetNoteId = source.noteId
+                            notesTargetSemesterId = source.semesterId
+                            notesTargetRecordBlock = source.recordBlockIdx
+                            notesTargetSeekSec = source.transcriptSec
+                            notesTargetQuote = source.quote
+                            notesFromStudyConcept = concept
+                            notesTargetNonce++
                             selectedTab = 1
                         },
                         onReturnToStudy = {
@@ -595,6 +609,8 @@ fun MainAppScreen(
                         notesTargetNoteId = notesTargetNoteId,
                         notesTargetSeekSec = notesTargetSeekSec,
                         notesTargetQuote = notesTargetQuote,
+                        notesTargetSemesterId = notesTargetSemesterId,
+                        notesTargetRecordBlock = notesTargetRecordBlock,
                         notesFromStudyConcept = notesFromStudyConcept,
                         notesTargetNonce = notesTargetNonce,
                         studyTargetCourse = studyTargetCourse,
@@ -606,6 +622,7 @@ fun MainAppScreen(
                     )
                 }
             }
+        }
         }
         if (showCommandPalette) {
             val paletteRecState by RecordingSessionManager.state.collectAsState()
@@ -767,7 +784,9 @@ private fun NarrowUtilityTopBar(
     }
 
     Surface(color = MaterialTheme.colorScheme.surface) {
-        Column(modifier = Modifier.fillMaxWidth().statusBarsPadding()) {
+        Column(modifier = Modifier.fillMaxWidth().windowInsetsPadding(
+            WindowInsets.systemBars.union(WindowInsets.displayCutout).only(WindowInsetsSides.Top)
+        )) {
             Row(
                 modifier = Modifier
                     .fillMaxWidth()
@@ -1077,7 +1096,7 @@ private fun KeepAliveTabHost(
     onOpenNoteForCourse: (String) -> Unit,
     onNotesToDefault: () -> Unit,
     onOpenNoteById: (String) -> Unit,
-    onOpenNoteAt: (String, Int?, String, String) -> Unit,
+    onOpenNoteAt: (StudyNoteSource, String) -> Unit,
     onReturnToStudy: () -> Unit,
     onOpenStudyForNote: (String, String) -> Unit,
     notesCourseFilter: String,
@@ -1085,6 +1104,8 @@ private fun KeepAliveTabHost(
     notesTargetNoteId: String,
     notesTargetSeekSec: Int?,
     notesTargetQuote: String,
+    notesTargetSemesterId: String,
+    notesTargetRecordBlock: Int?,
     notesFromStudyConcept: String,
     notesTargetNonce: Int,
     studyTargetCourse: String,
@@ -1133,6 +1154,8 @@ private fun KeepAliveTabHost(
                             initialNoteId = notesTargetNoteId,
                             initialSeekSec = notesTargetSeekSec,
                             initialQuote = notesTargetQuote,
+                            initialStudySemesterId = notesTargetSemesterId,
+                            initialRecordBlockIdx = notesTargetRecordBlock,
                             fromStudyConcept = notesFromStudyConcept,
                             noteIdNonce = notesTargetNonce,
                             isActiveTab = isSelected,

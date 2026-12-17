@@ -673,7 +673,8 @@ fun RichNoteLazyColumn(
     listState: LazyListState = rememberLazyListState(),
     readingConfig: StudyReadingConfig = StudyReadingConfig(),
     onBlocksReady: (List<MdBlock>) -> Unit = {},
-    headerContent: (@Composable () -> Unit)? = null
+    headerContent: (@Composable () -> Unit)? = null,
+    studyRecordBlockIdx: Int? = null
 ) {
     val palette = resolvePaperPalette(readingConfig.highlightColorHex, readingConfig.paperTone)
     val animatedPaperBg by animateColorAsState(
@@ -730,9 +731,14 @@ fun RichNoteLazyColumn(
         }
 
         else -> {
-            val matchedBlockIdx = remember(blocks, readingConfig.highlightQuote) {
+            val matchedBlockIdx = remember(blocks, readingConfig.highlightQuote, studyRecordBlockIdx) {
                 val needle = readingConfig.highlightQuote.trim()
-                if (needle.isEmpty()) -1 else {
+                if (studyRecordBlockIdx != null) {
+                    val key = com.kejipad.app.ui.studySourceKey(needle)
+                    val block = blocks.getOrNull(studyRecordBlockIdx)
+                    if (key.isNotEmpty() && block != null && key in com.kejipad.app.ui.studySourceKey(com.kejipad.app.ui.studyRecordBlockText(block)))
+                        studyRecordBlockIdx else -1
+                } else if (needle.isEmpty()) -1 else {
                     val keyProbe = needle.take(18)
                     blocks.indexOfFirst { block ->
                         val text = when (block) {

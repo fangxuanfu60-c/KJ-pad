@@ -1,5 +1,6 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import android.view.KeyEvent as AndroidKeyEvent
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.background
@@ -21,7 +22,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.FolderOpen
@@ -194,7 +194,7 @@ fun CommandPaletteDialog(
                     category = "题库考点",
                     title = q.conceptName,
                     subtitle = "${q.courseName} · ${q.questionType.label}",
-                    icon = Icons.Default.AutoAwesome,
+                    icon = KeJiAiGlyphs.Practice,
                     badge = q.questionType.label,
                     onExecute = { onOpenStudyQuestion(q.courseName, q.noteId, q.id) }
                 )

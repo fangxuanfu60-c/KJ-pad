@@ -16,6 +16,9 @@ import androidx.work.WorkerParameters
 import androidx.work.workDataOf
 import com.kejipad.app.ai.DeepSeekAndAsrClient
 import com.kejipad.app.data.AppRepository
+import com.kejipad.app.data.AcademicTaskStore
+import com.kejipad.app.model.academicTaskSignals
+import com.kejipad.app.model.stripAcademicTaskEvidence
 import com.kejipad.app.model.ClassNote
 import com.kejipad.app.model.RecordingKnowledge
 import com.kejipad.app.model.RecordingRecognition
@@ -131,7 +134,10 @@ class TranscribeAndSummarizeWorker(
                 update("ASR_DONE", warning)
                 transcribed = true
             }
-            val raw = DeepSeekAndAsrClient.formatTranscriptCompactForLlm(note.transcript)
+            val breakRanges = if (note.audioPath == job.audioPath && note.scheduleCourseId == job.courseId) {
+                com.kejipad.app.storage.ScheduledBreakContext.audioRanges(job.scheduledBreaks, note.recordedSpans)
+            } else emptyList()
+            val raw = DeepSeekAndAsrClient.formatTranscriptCompactForLlm(note.transcript, breakRanges = breakRanges)
             // Short, recognized speech can be a useful source; only skip speculative AI expansion.
             if (com.kejipad.app.ai.ClassroomAskClient.countEffectiveTranscriptChars(raw) < 12) {
                 val detail = "简短逐字稿已收录 · 未扩写"
@@ -143,14 +149,21 @@ class TranscribeAndSummarizeWorker(
             val slides = DeepSeekAndAsrClient.ensureSlideAttachmentsAnalyzed(note.attachments, note.courseName,
                 keywords,note.transcript,note.recordedSpans.firstOrNull()?.wallStartMs,settings)
             if (slides != note.attachments) save(note.copy(attachments = slides))
-            val output = DeepSeekAndAsrClient.generateDualLectureDocuments(note.courseName,keywords,raw,note.anchors,settings,
+            val contentSettings = com.kejipad.app.model.CoursePromptPolicy.forNote(settings, sem, note)
+            val taskCourse = sem.courses.singleOrNull { it.id == job.courseId }.takeIf {
+                job.academicTaskZoneId.isNotBlank() && job.semesterId == sem.id &&
+                    job.audioPath == note.audioPath && note.scheduleCourseId == job.courseId &&
+                    note.derivedFromNoteId == null && warning.isBlank()
+            }
+            val output = DeepSeekAndAsrClient.generateDualLectureDocuments(note.courseName,keywords,raw,note.anchors,contentSettings,
                 DeepSeekAndAsrClient.formatSlidesOcrBlock(slides), com.kejipad.app.model.savedAnswers(note,settings),
                 onRecordDone = { record ->
-                    val text = record.getOrThrow()
+                    val text = stripAcademicTaskEvidence(record.getOrThrow())
                     val recordBody = if (keepPriorEdits)
                         note.lectureRecordMarkdown.ifBlank { text } else text
                     save(note.copy(lectureRecordMarkdown = recordBody, status = "课堂记录已保存，提炼讲义中"))
-                }, checkpoint = dir, progress = ::phase)
+                }, checkpoint = dir, progress = ::phase,
+                nominateAcademicTaskEvidence = taskCourse != null)
             val summary = output.summaryResult.getOrThrow()
             val title = if (!keepPriorEdits &&
                 (note.title.endsWith("课堂录音") || note.title.endsWith("课堂笔记")))
@@ -161,6 +174,11 @@ class TranscribeAndSummarizeWorker(
                 note.knowledgeSummary().ifBlank { summary } else summary
             save(note.copy(title = title,summaryMarkdown = summaryBody, status = if (warning.isBlank()) "双文档已总结" else "已整理 · 转写待核对",
                 metricsText = "$source · ${settings.deepseekModel} 总结 · ${note.sizeMb}"))
+            currentCoroutineContext().ensureActive()
+            val taskSyncFailed = if (taskCourse == null) false else runCatching {
+                val signals = academicTaskSignals(output.recordResult.getOrThrow(), note, taskCourse, job.academicTaskZoneId, noteId)
+                AcademicTaskStore(ctx, sem.id).applySignals(signals)
+            }.isFailure
             AppRepository.changePendingAudioJob(ctx, noteId, job.audioPath) { null }
             if (warning.isNotBlank()) return Result.success(workDataOf("reason" to "$warning · 可在文件库补跑"))
             dir.deleteRecursively()
@@ -168,7 +186,8 @@ class TranscribeAndSummarizeWorker(
                 com.kejipad.app.ui.notes.LectureQueue.schedule(ctx,listOf(com.kejipad.app.ui.notes.Plan(
                     noteId, listOf(com.kejipad.app.ui.notes.QUIZ),auto = true)), completing = id)
             }
-            return Result.success(workDataOf("detail" to "$source · 记录和讲义已保存"))
+            val taskDetail = if (taskSyncFailed) " · 待办未同步" else ""
+            return Result.success(workDataOf("detail" to "$source · 记录和讲义已保存$taskDetail"))
         } catch (cancel: kotlinx.coroutines.CancellationException) {
             throw cancel
         } catch (e: Exception) {

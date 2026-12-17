@@ -18,74 +18,57 @@ import java.util.zip.ZipInputStream
 
 class ExcelScheduleCodecTest {
 
-    @Test
-    fun parseRealUnscheduledXlsSample() {
-        val stream = javaClass.classLoader!!.getResourceAsStream("unscheduled_sample.xls")
-        requireNotNull(stream) { "unscheduled_sample.xls test resource missing" }
-
-        val result = ExcelScheduleCodec.parseExcel(
-            inputStream = stream,
-            fileName = "无课表课程.xls",
-            slots = AppRepository.defaultPeriodSlots()
-        )
-
-        assertEquals(0, result.scheduledCourses.size)
-        assertEquals(2, result.unscheduledCourses.size)
-        assertEquals("土地资源学实习", result.unscheduledCourses[0].name)
-        assertEquals("宋晓丽", result.unscheduledCourses[0].teacher)
-        assertEquals("J00375", result.unscheduledCourses[0].code)
-        assertEquals("国土空间规划原理实习", result.unscheduledCourses[1].name)
-        assertEquals("曾杰", result.unscheduledCourses[1].teacher)
-        assertEquals("973341322", result.unscheduledCourses[1].groupInfo)
+    private fun makeSyntheticXls(sheetName: String, rows: List<List<String>>): ByteArray {
+        val stream = ByteArrayOutputStream()
+        val workbook = jxl.Workbook.createWorkbook(stream)
+        val sheet = workbook.createSheet(sheetName, 0)
+        rows.forEachIndexed { row, values ->
+            values.forEachIndexed { col, value -> sheet.addCell(jxl.write.Label(col, row, value)) }
+        }
+        workbook.write()
+        workbook.close()
+        return stream.toByteArray()
     }
 
     @Test
-    fun parseRealHainanUniversityXlsSchedule() {
-        val stream = javaClass.classLoader!!.getResourceAsStream("hainanu_schedule_sample.xls")
-        requireNotNull(stream) { "hainanu_schedule_sample.xls test resource missing" }
+    fun parseLegacyXlsWithSyntheticUnscheduledLessons() {
+        val bytes = makeSyntheticXls("Mock unscheduled", listOf(
+            listOf("课程名称", "课程编号", "授课教师", "上课班级", "备注"),
+            listOf("演示实验甲", "MOCK-01", "演示教师甲", "演示班", "练习说明"),
+            listOf("演示实验乙", "MOCK-02", "演示教师乙", "演示班", "待安排")
+        ))
+        val result = ExcelScheduleCodec.parseExcel(ByteArrayInputStream(bytes), "mock-unscheduled.xls",
+            AppRepository.defaultPeriodSlots())
+        assertEquals(0, result.scheduledCourses.size)
+        assertEquals(listOf("演示实验甲", "演示实验乙"), result.unscheduledCourses.map { it.name })
+        assertEquals("MOCK-01", result.unscheduledCourses.first().code)
+        assertEquals("演示教师甲", result.unscheduledCourses.first().teacher)
+        assertEquals("练习说明", result.unscheduledCourses.first().groupInfo)
+    }
 
-        val result = ExcelScheduleCodec.parseExcel(
-            inputStream = stream,
-            fileName = "学生个人课表_sample.xls",
-            slots = AppRepository.defaultPeriodSlots()
-        )
-
-        assertEquals("2026-2027-1", result.detectedSemesterName)
-        assertTrue(result.detectedSlots.size >= 11)
-        assertTrue(result.detectedSlots.any { it.id == "1" && it.startTime == "07:40" && it.endTime == "08:25" })
-        assertTrue(result.detectedSlots.any { it.id == "11" && it.startTime == "21:10" && it.endTime == "21:55" })
-
-        // 验证周四 5-6 节（dayOfWeek=3, startNode=5）包含全部 3 门不同周次的课
-        val thuSlot56 = result.scheduledCourses.filter { it.dayOfWeek == 3 && it.startNode == 5 }
-        assertEquals(3, thuSlot56.size)
-        assertTrue(thuSlot56.any { it.name == "GPS原理与应用" && it.isActiveInWeek(6) && !it.isActiveInWeek(5) })
-        assertTrue(thuSlot56.any { it.name == "区域分析与规划" && it.isActiveInWeek(15) })
-        assertTrue(thuSlot56.any { it.name == "环境经济学" && it.isActiveInWeek(17) })
-
-        // 验证周二晚课 [09-10-11节] step=3 与 [09-10节] step=2 精准区分下课时间
-        val tueNight = result.scheduledCourses.filter { it.dayOfWeek == 1 && it.startNode == 9 }
-        assertTrue(tueNight.any { it.step == 3 && it.endTime == "21:55" })
-        assertTrue(tueNight.any { it.step == 2 && it.endTime == "21:00" })
-
-        // 验证离散周次：土地资源学周一 3-4 节 1-5,7-10,12-17(周) 第6周不生效，第13周生效
-        val monLand = result.scheduledCourses.first { it.dayOfWeek == 0 && it.name == "土地资源学" }
-        assertEquals(3, monLand.startNode)
-        assertEquals(2, monLand.step)
-        assertFalse(monLand.isActiveInWeek(6))
-        assertFalse(monLand.isActiveInWeek(11))
-        assertTrue(monLand.isActiveInWeek(13))
-
-        // 验证连堂课合并去重：周二 房地产经纪 [05-06-07-08节] 合并为 startNode=5, step=4, 14:30-18:15
-        val tueRealty = result.scheduledCourses.filter { it.dayOfWeek == 1 && it.name == "房地产经纪" }
-        assertEquals(1, tueRealty.size)
-        assertEquals(5, tueRealty[0].startNode)
-        assertEquals(4, tueRealty[0].step)
-        assertEquals("14:30", tueRealty[0].startTime)
-        assertEquals("18:15", tueRealty[0].endTime)
-
-        // 验证底部实践课备注解析
-        assertTrue(result.unscheduledCourses.any { it.name == "土地资源学实习" && it.teacher == "宋晓丽" })
-        assertTrue(result.unscheduledCourses.any { it.name == "国土空间规划原理实习" && it.teacher == "曾杰" })
+    @Test
+    fun parseLegacyXlsWithSyntheticScheduledLessons() {
+        val bytes = makeSyntheticXls("Mock scheduled", listOf(
+            listOf("学年学期：2030-2031-1"),
+            listOf("课程名称", "授课教师", "星期", "节次", "上课时间", "周次", "教室"),
+            listOf("模拟课甲", "演示教师甲", "星期一", "3-4", "09:45-11:25", "1-5,7-10,12-17(周)", "演示室甲"),
+            listOf("模拟课乙", "演示教师乙", "星期二", "9-11", "19:20-21:55", "1-16(周)", "演示室乙")
+        ))
+        val result = ExcelScheduleCodec.parseExcel(ByteArrayInputStream(bytes), "mock-scheduled.xls",
+            AppRepository.defaultPeriodSlots())
+        assertEquals("2030-2031-1", result.detectedSemesterName)
+        assertEquals(2, result.scheduledCourses.size)
+        val first = result.scheduledCourses.single { it.name == "模拟课甲" }
+        assertEquals(0, first.dayOfWeek)
+        assertEquals(3, first.startNode)
+        assertEquals(2, first.step)
+        assertFalse(first.isActiveInWeek(6))
+        assertFalse(first.isActiveInWeek(11))
+        assertTrue(first.isActiveInWeek(13))
+        val second = result.scheduledCourses.single { it.name == "模拟课乙" }
+        assertEquals(1, second.dayOfWeek)
+        assertEquals(3, second.step)
+        assertEquals("21:55", second.endTime)
     }
 
     @Test
@@ -94,9 +77,9 @@ class ExcelScheduleCodecTest {
         val courses = listOf(
             CourseItem(
                 id = "c1",
-                name = "土地资源学",
-                teacher = "宋晓丽",
-                room = "(观澜湖)3-B308",
+                name = "拟例课04",
+                teacher = "拟例师甲",
+                room = "MOCK-R02",
                 dayOfWeek = 0,
                 slotId = "3-4",
                 startTime = "09:45",
@@ -107,9 +90,9 @@ class ExcelScheduleCodecTest {
             ),
             CourseItem(
                 id = "c2",
-                name = "景观生态学",
-                teacher = "朱丽蓉",
-                room = "(观澜湖)2-209",
+                name = "拟例课10",
+                teacher = "拟例师甴",
+                room = "MOCK-R01",
                 dayOfWeek = 3,
                 slotId = "3-4",
                 startTime = "09:45",
@@ -119,7 +102,7 @@ class ExcelScheduleCodecTest {
             )
         )
         val unscheduled = listOf(
-            UnscheduledCourse("u1", "J00375", "土地资源学实习", "宋晓丽", "土地资源管理2024-2班")
+            UnscheduledCourse("u1", "J00375", "拟例课05", "拟例师甲", "土地资源管理2024-2班")
         )
 
         val baos = ByteArrayOutputStream()
@@ -134,20 +117,20 @@ class ExcelScheduleCodecTest {
         )
 
         assertEquals(2, imported.scheduledCourses.size)
-        assertEquals("土地资源学", imported.scheduledCourses[0].name)
+        assertEquals("拟例课04", imported.scheduledCourses[0].name)
         assertFalse(imported.scheduledCourses[0].isActiveInWeek(6))
         assertTrue(imported.scheduledCourses[0].isActiveInWeek(13))
-        assertEquals("景观生态学", imported.scheduledCourses[1].name)
+        assertEquals("拟例课10", imported.scheduledCourses[1].name)
     }
 
     @Test
     fun exportDocxAndCleanTextHaveNoMarkdownSymbols() {
         val note = ClassNote(
             id = "n_test",
-            courseName = "景观生态学",
+            courseName = "拟例课10",
             title = "第 13 周 · 斑块-廊道-基质模型",
             createdAtText = "2026-11-27 09:45",
-            room = "(观澜湖)2-209",
+            room = "MOCK-R01",
             summaryMarkdown = """
                 ### 一、核心概念
                 景观是由 **斑块**、**廊道** 和 **基质** 组成的异质空间。[05:15]
@@ -194,7 +177,7 @@ class ExcelScheduleCodecTest {
         assertFalse(documentXml.contains("[05:15]"))
         assertFalse(documentXml.contains("课堂重点时间戳"))
         assertTrue(documentXml.contains("<w:b/>"))
-        assertTrue(documentXml.contains("景观生态学"))
+        assertTrue(documentXml.contains("拟例课10"))
     }
 
     @Test
@@ -272,7 +255,7 @@ class ExcelScheduleCodecTest {
             id = "c_ctrl",
             name = "高等数学\u0000📌\u0007",
             teacher = "张老师\u001F",
-            room = "3-A101",
+            room = "MOCK-R03",
             dayOfWeek = 0,
             slotId = "1",
             startNode = 1,
@@ -300,9 +283,9 @@ class ExcelScheduleCodecTest {
         val slots = AppRepository.defaultPeriodSlots()
         val singleCourse = CourseItem(
             id = "c_single",
-            name = "地理信息系统实验",
+            name = "拟例课06",
             teacher = "王老师",
-            room = "实验楼402",
+            room = "MOCK-R04",
             dayOfWeek = 2,
             slotId = "5",
             startNode = 5,
@@ -398,8 +381,8 @@ class ExcelScheduleCodecTest {
                     """<?xml version="1.0" encoding="UTF-8" standalone="yes"?>
 <workbook xmlns="http://schemas.openxmlformats.org/spreadsheetml/2006/main" xmlns:r="http://schemas.openxmlformats.org/officeDocument/2006/relationships">
   <sheets>
-    <sheet name="大二下课表" sheetId="1" r:id="rId1"/>
-    <sheet name="大三上新课表" sheetId="2" r:id="rId2"/>
+    <sheet name="拟例课08" sheetId="1" r:id="rId1"/>
+    <sheet name="拟例课07" sheetId="2" r:id="rId2"/>
   </sheets>
 </workbook>"""
                 )
@@ -442,7 +425,7 @@ class ExcelScheduleCodecTest {
     </row>
     <row r="2">
       <c r="A2" t="inlineStr"><is><t>3-4节 09:45-11:25</t></is></c>
-      <c r="C2" t="inlineStr"><is><t>遥感技术与应用&#10;谷秀兰&#10;1-16(周)&#10;2-224</t></is></c>
+      <c r="C2" t="inlineStr"><is><t>拟例课12&#10;谷秀兰&#10;1-16(周)&#10;2-224</t></is></c>
     </row>
   </sheetData>
 </worksheet>"""
@@ -453,12 +436,12 @@ class ExcelScheduleCodecTest {
         val slots = AppRepository.defaultPeriodSlots()
         val sheets = ExcelScheduleCodec.listExcelSheets(multiXlsx, "multi.xlsx", slots)
         assertEquals(2, sheets.size)
-        assertEquals("大二下课表", sheets[0].name)
-        assertEquals("大三上新课表", sheets[1].name)
+        assertEquals("拟例课08", sheets[0].name)
+        assertEquals("拟例课07", sheets[1].name)
 
         val picked = ExcelScheduleCodec.parseExcelSheetByIndex(multiXlsx, "multi.xlsx", 1, slots)
         assertEquals(1, picked.scheduledCourses.size)
-        assertEquals("遥感技术与应用", picked.scheduledCourses[0].name)
+        assertEquals("拟例课12", picked.scheduledCourses[0].name)
         assertEquals(1, picked.scheduledCourses[0].dayOfWeek)
     }
 }

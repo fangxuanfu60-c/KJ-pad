@@ -12,18 +12,26 @@ import androidx.activity.enableEdgeToEdge
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
+import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.setValue
 import androidx.core.content.ContextCompat
 import com.kejipad.app.alarm.ClassAlarmScheduler
 import com.kejipad.app.data.AppRepository
+import com.kejipad.app.service.RecordingRecovery
+import com.kejipad.app.service.RecordingRelaunch
 import com.kejipad.app.service.RecordingSessionManager
 import com.kejipad.app.storage.ExternalSlideIntakeHelper
+import com.kejipad.app.ui.FirstRunGuide
+import com.kejipad.app.ui.FirstRunGuideStore
 import com.kejipad.app.ui.MainAppScreen
+import com.kejipad.app.ui.shouldPresentFirstRunGuide
 import com.kejipad.app.ui.theme.KeJiPadTheme
 
 class MainActivity : ComponentActivity() {
 
     private var initialTabState by mutableIntStateOf(0)
+    private var showFirstRunGuide by mutableStateOf(false)
+    private val firstRunGuide by lazy { FirstRunGuideStore(this) }
 
     private val permissionLauncher = registerForActivityResult(
         ActivityResultContracts.RequestMultiplePermissions()
@@ -36,6 +44,7 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         requestMaxDisplayRefreshRate()
 
+        updateFirstRunGuide(intent)
         AppRepository.ensureInitialized(this)
         if (checkedRecovery.compareAndSet(false,true)) {
             val ctx = applicationContext
@@ -51,9 +60,6 @@ class MainActivity : ComponentActivity() {
         val restoredTab = savedInstanceState?.getInt(STATE_SELECTED_TAB, -1) ?: -1
         val incomingTab = takeInitialTab(intent)
         initialTabState = incomingTab ?: restoredTab.takeIf { it in 0..5 } ?: 5
-        if (intent.action != ACTION_OPEN_WIDGET_AGENDA && intent.action != ACTION_OPEN_WIDGET_RECORDER) {
-            requestBasicPermissions()
-        }
         handleIncomingShareIntent(intent)
 
         setContent {
@@ -63,14 +69,26 @@ class MainActivity : ComponentActivity() {
                     onTabChanged = { initialTabState = it },
                     onRequestMicAndNotif = ::requestBasicPermissions
                 )
+                if (showFirstRunGuide) FirstRunGuide(onClose = {
+                    firstRunGuide.finish()
+                    showFirstRunGuide = false
+                })
             }
         }
     }
 
     override fun onPostResume() {
         super.onPostResume()
-        if (intent.action == android.content.Intent.ACTION_MAIN &&
-            com.kejipad.app.service.RecordingRecovery.resume(this)) initialTabState = 2
+        if (intent.action != Intent.ACTION_MAIN) return
+        when (RecordingRecovery.takeInterruption(this)) {
+            RecordingRelaunch.NO_INTERRUPTION -> Unit
+            RecordingRelaunch.SUGGEST_MANUAL_START -> {
+                initialTabState = 2
+                Toast.makeText(this, "上次录音已中断。要继续，请手动开始录音。", Toast.LENGTH_LONG).show()
+            }
+            RecordingRelaunch.CHECK_SAVED_AUDIO ->
+                Toast.makeText(this, "上次录音已中断，可在文件库查看已保存的部分。", Toast.LENGTH_LONG).show()
+        }
     }
 
     override fun onStop() {
@@ -105,8 +123,17 @@ class MainActivity : ComponentActivity() {
     override fun onNewIntent(intent: Intent) {
         super.onNewIntent(intent)
         setIntent(intent)
+        updateFirstRunGuide(intent)
         takeInitialTab(intent)?.let { initialTabState = it }
         handleIncomingShareIntent(intent)
+    }
+
+    private fun updateFirstRunGuide(incoming: Intent) {
+        showFirstRunGuide = shouldPresentFirstRunGuide(
+            status = firstRunGuide.prepare(),
+            isOrdinaryLaunch = incoming.action == Intent.ACTION_MAIN && !incoming.hasExtra(EXTRA_INITIAL_TAB),
+            hasRecordingInProgress = RecordingSessionManager.state.value.isRecording
+        )
     }
 
     private fun takeInitialTab(incoming: Intent): Int? {

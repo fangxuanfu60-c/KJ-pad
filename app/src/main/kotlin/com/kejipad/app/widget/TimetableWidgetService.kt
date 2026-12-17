@@ -64,7 +64,7 @@ private class TimetableRemoteViewsFactory(
             val dayCourses = allActive
                 .filter { it.dayOfWeek == day }
                 .filterNot {
-                    ClassAlarmScheduler.isConsecutiveContinuation(
+                    ClassAlarmScheduler.isMergedContentContinuation(
                         course = it,
                         allCourses = sem.courses,
                         currentWeek = sem.currentWeek,

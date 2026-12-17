@@ -7,17 +7,21 @@ import android.appwidget.AppWidgetProvider
 import android.content.ComponentName
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
+import android.graphics.drawable.Icon
+import android.net.Uri
 import android.os.Build
 import android.os.Bundle
 import android.util.SizeF
-import android.view.View
 import android.widget.RemoteViews
+import android.view.View
 import com.kejipad.app.MainActivity
 import com.kejipad.app.R
 import com.kejipad.app.data.AppRepository
 import java.time.LocalDateTime
 import java.time.ZoneId
 import java.util.concurrent.Executors
+import kotlin.math.roundToInt
 
 class TimetableWidgetProvider : AppWidgetProvider() {
     override fun onUpdate(context: Context, appWidgetManager: AppWidgetManager, appWidgetIds: IntArray) {
@@ -27,6 +31,11 @@ class TimetableWidgetProvider : AppWidgetProvider() {
     override fun onAppWidgetOptionsChanged(
         context: Context, appWidgetManager: AppWidgetManager, appWidgetId: Int, newOptions: Bundle
     ) = refreshFromBroadcast(context)
+
+    override fun onDeleted(context: Context, appWidgetIds: IntArray) {
+        TimetableWidgetOptions.forget(context, appWidgetIds)
+        super.onDeleted(context, appWidgetIds)
+    }
 
     override fun onDisabled(context: Context) {
         val alarm = context.getSystemService(AlarmManager::class.java)
@@ -46,7 +55,7 @@ class TimetableWidgetProvider : AppWidgetProvider() {
         val pending = goAsync()
         engine.execute {
             try {
-                requestUpdate(context.applicationContext)
+                updateWidgets(context.applicationContext)
             } finally {
                 pending.finish()
             }
@@ -64,136 +73,168 @@ class TimetableWidgetProvider : AppWidgetProvider() {
         )
 
         fun requestUpdate(context: Context) {
+            val app = context.applicationContext
+            engine.execute { updateWidgets(app) }
+        }
+
+        private fun updateWidgets(context: Context) {
             runCatching {
                 val manager = AppWidgetManager.getInstance(context)
                 val ids = manager.getAppWidgetIds(ComponentName(context, TimetableWidgetProvider::class.java))
                 if (ids.isEmpty()) return
                 val zone = ZoneId.systemDefault()
-                val agenda = resolveWidgetAgenda(AppRepository.readWidgetSemester(context), LocalDateTime.now(zone))
-                val hideNames = WidgetPrivacy.hideCourseNames(context)
-                val roomyText = context.resources.configuration.fontScale < 1.45f
+                val now = LocalDateTime.now(zone)
+                val semester = AppRepository.readWidgetSemester(context)
+                val hidden = WidgetPrivacy.hideCourseNames(context)
+                val config = context.resources.configuration
+                val appearance = WidgetAppearance.load(context)
+                val systemDark = config.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
+                val screen = context.resources.displayMetrics
                 val open = PendingIntent.getActivity(
                     context, 10, Intent(context, MainActivity::class.java)
                         .setAction(MainActivity.ACTION_OPEN_WIDGET_AGENDA)
                         .putExtra(MainActivity.EXTRA_INITIAL_TAB, 0),
                     PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
                 )
-                val compact = agendaViews(context, AgendaFace.NEXT, agenda, hideNames, roomyText, open)
-                val wide = agendaViews(context, AgendaFace.TODAY, agenda, hideNames, roomyText, open)
-                val tall = agendaViews(context, AgendaFace.TODAY_TALL, agenda, hideNames, roomyText, open)
-                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
-                    manager.updateAppWidget(ids, RemoteViews(linkedMapOf(
-                        SizeF(WIDGET_MIN_WIDTH_DP.toFloat(), WIDGET_MIN_HEIGHT_DP.toFloat()) to compact,
-                        SizeF(WIDGET_TODAY_WIDTH_DP.toFloat(), WIDGET_MIN_HEIGHT_DP.toFloat()) to wide,
-                        SizeF(WIDGET_TODAY_WIDTH_DP.toFloat(), WIDGET_TODAY_TALL_HEIGHT_DP.toFloat()) to tall
-                    )))
-                } else {
-                    for (id in ids) {
-                        val options = manager.getAppWidgetOptions(id)
-                        val face = agendaFace(
-                            options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, WIDGET_MIN_WIDTH_DP),
-                            options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, WIDGET_MIN_HEIGHT_DP)
-                        )
-                        manager.updateAppWidget(id, when (face) {
-                            AgendaFace.NEXT -> compact
-                            AgendaFace.TODAY -> wide
-                            AgendaFace.TODAY_TALL -> tall
-                        })
+                val dags = mutableMapOf<Boolean, Pair<WidgetAgenda, WeekWidgetTable>>()
+                var nextRefresh: LocalDateTime? = null
+
+                for (id in ids) {
+                    val style = TimetableWidgetOptions.read(context, id)
+                    val (agenda, week) = dags.getOrPut(style.showWeekend) {
+                        resolveWidgetAgenda(semester, now, style.showWeekend) to
+                            resolveWeekWidget(semester, now, hidden, style.showWeekend)
+                    }
+                    val theme = timetableWidgetThemeState(style.theme, appearance.mode, systemDark)
+                    val ink = timetableWidgetInk(theme.dark, appearance.accent, appearance.oled)
+                    val alternate = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && theme.followsSystem)
+                        timetableWidgetInk(!theme.dark, appearance.accent, appearance.oled) else null
+                    val optionsUi = PendingIntent.getActivity(
+                        context, id, Intent(context, TimetableWidgetOptionsActivity::class.java)
+                            .putExtra(AppWidgetManager.EXTRA_APPWIDGET_ID, id),
+                        PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT
+                    )
+                    val classPreparation = semester?.let { term ->
+                        agenda.next?.let { widgetClassKey(term.id, it) }
+                    }?.let { key ->
+                        val address = Uri.Builder().scheme(WIDGET_CLASS_SCHEME).authority(WIDGET_CLASS_HOST)
+                            .appendPath(key).build()
+                        PendingIntent.getActivity(context, 12,
+                            Intent(context, WidgetClassPreparationActivity::class.java)
+                                .setAction(WIDGET_CLASS_ACTION).setData(address),
+                            PendingIntent.FLAG_IMMUTABLE or PendingIntent.FLAG_UPDATE_CURRENT)
+                    }
+                    val options = manager.getAppWidgetOptions(id)
+                    val (portrait, landscape) = estimatedSizes(options)
+                    val exact = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) preciseSizes(options) else emptyList()
+                    val sizes = if (exact.isEmpty()) listOf(portrait, landscape).distinct() else exact
+                    val hasWeek = sizes.any {
+                        timetableWidgetFace(it.width.roundToInt(), it.height.roundToInt(), config.fontScale, week.slots.size) == AgendaFace.WEEK
+                    }
+                    if (hasWeek || agenda.next != null || agenda.ongoing != null || agenda.today.isNotEmpty()) {
+                        nextRefresh = nextRefresh?.let { minOf(it, agenda.boundary) } ?: agenda.boundary
+                    }
+                    val perPicture = timetableRasterBudget(screen.widthPixels, screen.heightPixels,
+                        sizes.size * (if (alternate != null) 2 else 1))
+
+                    fun forSize(size: SizeF, native: Boolean): RemoteViews {
+                        val w = size.width.roundToInt().coerceIn(96, 1400)
+                        val h = size.height.roundToInt().coerceIn(84, 1000)
+                        val face = timetableWidgetFace(w, h, config.fontScale, week.slots.size)
+                        val hit = widgetClassHit(face, w.toFloat(), h.toFloat(), classPreparation != null)
+                        val visual = TimetableWidgetPresentation(face, agenda, week, hidden, config.fontScale, ink, hit,
+                            showWeekend = style.showWeekend, settingsGear = true)
+                        val other = alternate?.let { visual.copy(ink = it) }
+                        val views = if (native && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
+                            nativeTimetableWidget(context, visual, other, w, h)
+                        } else {
+                            RemoteViews(context.packageName, R.layout.widget_timetable_rendered).apply {
+                                val current = renderTimetableWidget(context, visual, w, h, perPicture)
+                                if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && other != null) {
+                                    val night = renderTimetableWidget(context, other, w, h, perPicture)
+                                    setIcon(R.id.timetable_drawing, "setImageIcon",
+                                        Icon.createWithBitmap(if (theme.dark) night else current),
+                                        Icon.createWithBitmap(if (theme.dark) current else night))
+                                } else setImageViewBitmap(R.id.timetable_drawing, current)
+                            }
+                        }
+                        views.setContentDescription(android.R.id.background, visual.accessibility())
+                        views.setOnClickPendingIntent(android.R.id.background,
+                            if (hit == WidgetClassHit.WHOLE_CARD) classPreparation ?: open else open)
+                        views.setContentDescription(R.id.timetable_widget_options, "自定义这个课表小组件")
+                        views.setOnClickPendingIntent(R.id.timetable_widget_options, optionsUi)
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && alternate != null) {
+                            fun icon(color: Int) = Icon.createWithResource(context, R.drawable.widget_options_gear).setTint(color)
+                            views.setIcon(R.id.timetable_widget_options, "setImageIcon",
+                                icon(if (theme.dark) alternate.muted else ink.muted),
+                                icon(if (theme.dark) ink.muted else alternate.muted))
+                        } else {
+                            views.setInt(R.id.timetable_widget_options, "setColorFilter", ink.muted)
+                        }
+                        if (hit == WidgetClassHit.BUTTON && classPreparation != null) {
+                            views.setViewVisibility(R.id.timetable_class_shortcut, View.VISIBLE)
+                            views.setContentDescription(R.id.timetable_class_shortcut, WIDGET_CLASS_SHORTCUT_DESCRIPTION)
+                            views.setOnClickPendingIntent(R.id.timetable_class_shortcut, classPreparation)
+                        } else views.setViewVisibility(R.id.timetable_class_shortcut, View.GONE)
+                        return views
+                    }
+
+                    fun combined(native: Boolean): RemoteViews =
+                        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && exact.size > 1)
+                            RemoteViews(exact.associateWith { forSize(it, native) })
+                        else if (exact.size == 1) forSize(exact.first(), native)
+                        else if (portrait != landscape) RemoteViews(forSize(landscape, native), forSize(portrait, native))
+                        else forSize(portrait, native)
+
+                    fun guardedUpdate(views: RemoteViews): Boolean {
+                        // Never publish an outdated visible name or outdated instance preference.
+                        if ((!hidden && WidgetPrivacy.hideCourseNames(context)) ||
+                            TimetableWidgetOptions.read(context, id) != style) return true
+                        return runCatching { manager.updateAppWidget(id, views) }.isSuccess
+                    }
+
+                    val nativeSent = Build.VERSION.SDK_INT >= Build.VERSION_CODES.S && runCatching {
+                        val candidate = combined(native = true)
+                        timetableParcelSize(candidate) <= TIMETABLE_PARCEL_BUDGET && guardedUpdate(candidate)
+                    }.getOrDefault(false)
+                    if (!nativeSent) {
+                        val rasterSent = runCatching { guardedUpdate(combined(native = false)) }.getOrDefault(false)
+                        if (!rasterSent) {
+                            val minimal = RemoteViews(context.packageName, R.layout.widget_agenda_next).apply {
+                                setTextViewText(R.id.agenda_label, "课记 · 课表")
+                                setTextViewText(R.id.agenda_time, "打开课表")
+                                setTextViewTextSize(R.id.agenda_time, android.util.TypedValue.COMPLEX_UNIT_SP, 16f)
+                                setTextViewText(R.id.agenda_title, "")
+                                setContentDescription(android.R.id.background, "打开课表")
+                                setOnClickPendingIntent(android.R.id.background, open)
+                            }
+                            guardedUpdate(minimal)
+                        }
                     }
                 }
                 val alarm = context.getSystemService(AlarmManager::class.java)
                 val tick = boundaryIntent(context)
-                if (agenda.next != null || agenda.ongoing != null || agenda.today.isNotEmpty()) {
-                    // One inexact, non-wakeup redraw. The widget's periodic update is still the fallback.
-                    alarm?.set(AlarmManager.RTC, agenda.boundary.atZone(zone).toInstant().toEpochMilli(), tick)
-                } else {
-                    alarm?.cancel(tick)
-                }
+                val boundary = nextRefresh
+                if (boundary != null) {
+                    alarm?.set(AlarmManager.RTC, boundary.atZone(zone).toInstant().toEpochMilli(), tick)
+                } else alarm?.cancel(tick)
             }
         }
 
-        private fun agendaViews(
-            context: Context, face: AgendaFace, agenda: WidgetAgenda, hideNames: Boolean,
-            roomyText: Boolean, open: PendingIntent
-        ): RemoteViews {
-            val compact = face == AgendaFace.NEXT
-            val views = RemoteViews(context.packageName,
-                if (compact) R.layout.widget_agenda_next else R.layout.widget_agenda_today)
-            views.setOnClickPendingIntent(android.R.id.background, open)
-            val today = agenda.now.toLocalDate()
-            val next = agenda.next
-            val ongoing = agenda.ongoing
-            var accessible: String
-            if (compact) {
-                val lesson = next ?: ongoing ?: agenda.startedWithoutEnd
-                if (lesson == null) {
-                    val heading = if (agenda.today.isNotEmpty()) "今天已下课" else "暂无排课"
-                    views.setTextViewText(R.id.agenda_label, "课记 · 课表")
-                    views.setTextViewText(R.id.agenda_time, heading)
-                    views.setTextViewTextSize(R.id.agenda_time, android.util.TypedValue.COMPLEX_UNIT_SP, 18f)
-                    views.setTextViewText(R.id.agenda_title, "打开课表")
-                    accessible = heading + "，打开课表"
-                } else {
-                    val label = when {
-                        lesson.endUnknown && next == null -> "今天 · 结束待定"
-                        lesson.endUnknown -> agendaDay(lesson.start.toLocalDate(), today) + " · 结束待定"
-                        next == null -> "上课中"
-                        else -> "下一节 · " + agendaDay(lesson.start.toLocalDate(), today)
-                    }
-                    val time = agendaTime(lesson.start)
-                    val title = agendaCourseTitle(lesson.title, hideNames, if (lesson.lecture != null) "临时讲座" else "课程")
-                    views.setTextViewText(R.id.agenda_label, label)
-                    views.setTextViewText(R.id.agenda_time, time)
-                    views.setTextViewText(R.id.agenda_title, title)
-                    accessible = listOf(label, time, title, "打开课表").joinToString("，")
-                }
-            } else {
-                val remaining = agenda.todayRemaining
-                val limit = if (roomyText) face.rowLimit else 1
-                val visible = remaining.take(limit)
-                val header = if (remaining.isEmpty()) "今天" else "今天 · " + remaining.size + " 节"
-                views.setTextViewText(R.id.agenda_label, header)
-                val visibleRows = ArrayList<String>()
-                val rowIds = intArrayOf(R.id.agenda_row_one, R.id.agenda_row_two, R.id.agenda_row_three)
-                val timeIds = intArrayOf(R.id.agenda_time_one, R.id.agenda_time_two, R.id.agenda_time_three)
-                val titleIds = intArrayOf(R.id.agenda_title_one, R.id.agenda_title_two, R.id.agenda_title_three)
-                val positionIds = intArrayOf(R.id.agenda_position_one, R.id.agenda_position_two, R.id.agenda_position_three)
-                rowIds.forEachIndexed { i, row ->
-                    val lesson = visible.getOrNull(i)
-                    views.setViewVisibility(row, if (lesson == null) View.GONE else View.VISIBLE)
-                    if (lesson != null) {
-                        val time = agendaTime(lesson.start)
-                        val title = agendaCourseTitle(lesson.title, hideNames, if (lesson.lecture != null) "临时讲座" else "课程")
-                        val position = when {
-                            lesson.endUnknown -> "结束待定"
-                            lesson == ongoing -> "上课中"
-                            lesson == next -> "下一节"
-                            else -> ""
-                        }
-                        views.setTextViewText(timeIds[i], time)
-                        views.setTextViewText(titleIds[i], title)
-                        views.setTextViewText(positionIds[i], position)
-                        views.setViewVisibility(positionIds[i], if ((roomyText || lesson.endUnknown) && position.isNotEmpty()) View.VISIBLE else View.GONE)
-                        visibleRows += listOf(time, title, position).filter { it.isNotBlank() }.joinToString(" ")
-                    }
-                }
-                val empty = if (agenda.today.isEmpty()) "今天没有排课" else "今天已下课"
-                views.setViewVisibility(R.id.agenda_empty, if (visible.isEmpty()) View.VISIBLE else View.GONE)
-                views.setTextViewText(R.id.agenda_empty, empty)
-                val footer = when {
-                    remaining.size > visible.size -> "另有 " + (remaining.size - visible.size) + " 节"
-                    visible.isEmpty() && next != null -> agendaDay(next.start.toLocalDate(), today) + " " +
-                        agendaTime(next.start) + " · " + agendaCourseTitle(next.title, hideNames, if (next.lecture != null) "临时讲座" else "课程") +
-                        if (next.endUnknown) " · 结束待定" else ""
-                    else -> null
-                }
-                views.setViewVisibility(R.id.agenda_footer, if (footer == null) View.GONE else View.VISIBLE)
-                views.setTextViewText(R.id.agenda_footer, footer.orEmpty())
-                accessible = (listOf(header) + visibleRows.ifEmpty { listOf(empty) } +
-                    listOfNotNull(footer, "打开课表")).joinToString("，")
-            }
-            views.setContentDescription(android.R.id.background, accessible)
-            return views
+        @Suppress("DEPRECATION")
+        private fun preciseSizes(options: Bundle): List<SizeF> {
+            if (Build.VERSION.SDK_INT < Build.VERSION_CODES.S) return emptyList()
+            return options.getParcelableArrayList<SizeF>(AppWidgetManager.OPTION_APPWIDGET_SIZES).orEmpty()
+                .filter { it.width.isFinite() && it.height.isFinite() && it.width in 80f..1400f && it.height in 70f..1000f }
+                .distinct().take(4)
+        }
+
+        private fun estimatedSizes(options: Bundle): Pair<SizeF, SizeF> {
+            val minW = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_WIDTH, WIDGET_MIN_WIDTH_DP).coerceIn(96, 1400)
+            val minH = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MIN_HEIGHT, WIDGET_MIN_HEIGHT_DP).coerceIn(84, 1000)
+            val maxW = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_WIDTH, minW).coerceIn(minW, 1400)
+            val maxH = options.getInt(AppWidgetManager.OPTION_APPWIDGET_MAX_HEIGHT, minH).coerceIn(minH, 1000)
+            return SizeF(minW.toFloat(), maxH.toFloat()) to SizeF(maxW.toFloat(), minH.toFloat())
         }
     }
 }

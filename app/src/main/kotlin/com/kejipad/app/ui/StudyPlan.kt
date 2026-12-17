@@ -8,7 +8,11 @@ import java.time.temporal.TemporalAdjusters
 internal data class Lesson(val day: LocalDate, val course: CourseItem)
 internal data class Recall(val key: String, val course: String, val note: String, val question: String, val answer: String)
 internal data class ReviewStep(val level: Int, val due: LocalDate)
-internal data class Assignment(val id: String, val text: String, val course: String, val due: LocalDate, val done: Boolean = false)
+internal data class Assignment(
+    val id: String, val text: String, val course: String, val due: LocalDate, val done: Boolean = false,
+    val clock: java.time.LocalTime? = null,
+    val source: com.kejipad.app.model.AcademicTaskEvidence? = null
+)
 
 internal object StudyPlan {
     fun agenda(sem: SemesterData, holidays: Set<String>, now: LocalDateTime): List<Lesson> {

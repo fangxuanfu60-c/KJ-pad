@@ -1,5 +1,6 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import com.kejipad.app.ui.notes.*
 
 import androidx.activity.compose.BackHandler
@@ -50,7 +51,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.ArrowDropDown
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.IosShare
 import androidx.compose.material.icons.filled.MoreVert
@@ -109,6 +109,7 @@ import com.kejipad.app.ui.components.KeJiEmptyState
 import com.kejipad.app.ui.components.KeJiStatusTag
 import com.kejipad.app.ui.components.KeJiStatusTone
 import com.kejipad.app.ui.components.LocalKeJiFeedback
+import com.kejipad.app.ui.components.showSmart
 import com.kejipad.app.ui.theme.KeJiLayout
 import com.kejipad.app.ui.theme.KeJiRadius
 import kotlinx.coroutines.Dispatchers
@@ -135,7 +136,7 @@ internal fun StudyWorkspace(
     today: LocalDate,
     active: Boolean,
     openNote: (String) -> Unit,
-    openNoteAt: (String, Int?, String, String) -> Unit = { id, _, _, _ -> openNote(id) },
+    openNoteAt: (StudyNoteSource, String) -> Unit,
     jumpCourse: String = "",
     jumpNoteId: String = "",
     jumpQuestionId: String = "",
@@ -183,6 +184,17 @@ internal fun StudyWorkspace(
                 it.lectureRecordMarkdown.isNotBlank() || it.attachments.any { a -> a.visionAnalysis.isNotBlank() }) }
     }
     val noteById = remember(validNotes) { validNotes.associateBy { it.id } }
+    fun sourceFor(question: StudyBankQuestion): StudyNoteSource? =
+        resolveStudyNoteSource(question, noteById[question.noteId], store.semester)
+    fun openStudySource(question: StudyBankQuestion) {
+        val source = sourceFor(question)
+        if (source == null) {
+            feedback.showSmart(context, "这道题没有可定位的课堂来源", android.widget.Toast.LENGTH_SHORT)
+            return
+        }
+        if (source.recordStartOnly) feedback.showSmart(context, "这道题没有段落锚点，已打开同课正文", android.widget.Toast.LENGTH_SHORT)
+        openNoteAt(source, question.conceptName.ifBlank { "课堂来源" })
+    }
 
     val courses = validNotes.map { it.courseName }.distinct()
     val rawTrack = tracks[selectedModule] ?: StudyTrack()
@@ -576,7 +588,7 @@ internal fun StudyWorkspace(
                                     selectedModule = type
                                     mobileShowStage = true
                                     examOpen = false
-                                }, source = { openNoteAt(it.noteId, it.matchedSec, it.sourceQuote, it.conceptName) })
+                                }, source = { openStudySource(it) })
                             } else {
                                 // 按复习紧迫度排序的 2x3 胶囊矩阵：到期、薄弱、新学优先
                                 val orderedModes = listOf(
@@ -819,14 +831,20 @@ internal fun StudyWorkspace(
                                     if (next.finished) answers.removeState(module.wire)
                                     tracks[module] = next
                                 }
+                                val viewQuestion = remember(q, noteById[q.noteId], demo) {
+                                    if (demo) q else {
+                                        val source = sourceFor(q)
+                                        q.copy(matchedSec = source?.transcriptSec, sourceQuote = source?.takeUnless { it.recordHeadingOnly }?.quote.orEmpty())
+                                    }
+                                }
                                 val stage: @Composable () -> Unit = {
-                                    StudyPracticeStage(q, if (demo) "区域分析与规划" else currentNote?.title.orEmpty(),
+                                    StudyPracticeStage(viewQuestion, if (demo) "区域分析与规划" else currentNote?.title.orEmpty(),
                                         if (demo) 1 else track.results.size + 1, if (demo) 1 else track.total(displayQueue),
                                         settings.studyClozeWordBankDefault, settings.studyShowClozeHint,
                                         settings.studyAutoAdvanceChoice && !demo && active && !showBankManager && !showPreferences && topMenu == 0,
                                         q.noteId in tasks.busy, !wide,
                                         { mobileShowStage = false; focus = false; sample = null },
-                                        { if (demo) sample = null else openNote(q.noteId) },
+                                        { if (demo) sample = null else openStudySource(q) },
                                         { showBankManager = true }, { if (!demo) store.toggleStar(q) },
                                         if (demo) null else ({
                                             if ((tracks[module] ?: StudyTrack()) == rawTrack && store.bankQuestions.any { it.id == q.id }) {
@@ -838,7 +856,7 @@ internal fun StudyWorkspace(
                                         }),
                                         demo, if (demo) emptySet() else store.misses(q),
                                         { rating, missing -> advance(rating, missing) }, { advance(it) },
-                                        note = if (demo) null else (noteById[q.noteId] ?: currentNote),
+                                        note = if (demo) null else noteById[q.noteId],
                                         settings = settings,
                                         isActiveScreen = active && !showBankManager && !showPreferences && topMenu == 0,
                                         canUndo = !demo && undoStack.any { it.module == selectedModule },
@@ -846,8 +864,8 @@ internal fun StudyWorkspace(
                                         canStepQueue = !demo && pending.size > 1,
                                         onStepPrev = { stepQueue(-1) },
                                         onStepNext = { stepQueue(1) },
-                                        onOpenSourceAt = { sec, quote ->
-                                            if (demo) sample = null else openNoteAt(q.noteId, sec, quote, q.conceptName)
+                                        onOpenSourceAt = { _, _ ->
+                                            if (demo) sample = null else openStudySource(q)
                                         })
                                 }
                                 // A single draft slot per module; the question key invalidates it on navigation.
@@ -1100,7 +1118,7 @@ private fun StudyBankManagerDialog(
                             Spacer(Modifier.width(6.dp))
                             Text("正在增量构建…")
                         } else {
-                            Icon(Icons.Default.AutoAwesome, null, Modifier.size(16.dp))
+                            Icon(KeJiAiGlyphs.Practice, null, Modifier.size(16.dp))
                             Spacer(Modifier.width(5.dp))
                             Text("生成或更新 (${pendingNotes.size.coerceAtMost(5)} 讲)")
                         }

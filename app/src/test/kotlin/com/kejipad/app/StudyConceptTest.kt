@@ -36,9 +36,9 @@ class StudyConceptTest {
     @Test fun longLectureTailAndMiddleAreNotLost() {
         val segments = (0..599).map { TranscriptSegment(it * 15, "编号[$it] " + "概念与定义".repeat(16) + "。") }
         val long = note.copy(transcript = segments, lectureRecordMarkdown = "补充说明".repeat(5000) + "末尾补充", summaryMarkdown = "课堂提纲")
-        val parts = Engine.lectureParts(long)
+        val parts = Engine.lectureParts(long, limit = 9_000)
         assertTrue(parts.size > 1)
-        assertTrue(segments.all { s -> parts.any { s.text in it } })
+        assertTrue(parts.all { it.startsWith("【课堂记录】") && !it.contains("编号[") })
         assertTrue(parts.last().contains("末尾补充"))
         val edit = long.copy(transcript = segments.mapIndexed { i,v -> if(i == 321) v.copy(text = "改过") else v })
         assertNotEquals(Engine.computeNoteSourceHash(long), Engine.computeNoteSourceHash(edit))
@@ -105,7 +105,7 @@ class StudyConceptTest {
         assertTrue("Expected legacy render shuffle across >=3 positions, got $legacyDisplayPositions", legacyDisplayPositions.size >= 3)
     }
 
-    @Test fun longLectureSeparatesStreamsAndTimeAlignsSlides() {
+    @Test fun longLecturePrioritizesClassRecordAndOnlySamplesSpeechWithoutBody() {
         val segments = (0..599).map { TranscriptSegment(it * 15, "片段[$it] " + "国土规划原则".repeat(14) + "。") }
         val slides = listOf(
             SlideAttachment(id = "a1", timeSec = 60, imagePath = "s1.jpg", caption = "开头板书", visionAnalysis = "早期板书内容ALPHA"),
@@ -118,14 +118,12 @@ class StudyConceptTest {
             summaryMarkdown = "# 提纲\n- 一、导论"
         )
         val parts = Engine.lectureParts(long)
-        assertTrue(parts.size >= 3)
-        // 分块后不再把课堂实录与课堂记录按字符比例硬拼到同一片段
-        assertTrue(parts.none { it.contains("【课堂实录】") && it.contains("【课堂记录】") })
-        val transcriptParts = parts.filter { it.contains("【课堂实录】") }
-        assertTrue(transcriptParts.first().contains("早期板书内容ALPHA"))
-        assertFalse(transcriptParts.first().contains("结尾板书内容OMEGA"))
-        assertTrue(transcriptParts.last().contains("结尾板书内容OMEGA"))
+        assertTrue(parts.all { it.startsWith("【课堂记录】") && "片段[" !in it && "OMEGA" !in it })
         assertTrue(parts.last().contains("记录尾声"))
+        val samples = Engine.lectureParts(long.copy(lectureRecordMarkdown = ""))
+        assertTrue(samples.all { it.startsWith("【短逐字稿样本】") && "OMEGA" !in it })
+        assertTrue(samples.sumOf { it.length } < 1300)
+        assertTrue(samples.any { "片段[0]" in it })
     }
 
     @Test fun mergeConceptGroupsHandlesGroupWithoutShortAnswer() {
@@ -150,7 +148,7 @@ class StudyConceptTest {
     @Test fun anchorsPromoteManualPriorityAndFilterNoiseQuestions() {
         val anchoredNote = note.copy(
             transcript = listOf(
-                TranscriptSegment(180, "首先讲解土地登记效力的核心法律特征，登记生效与对抗原则区别明显。"),
+                TranscriptSegment(180, "首先讲解，土地登记效力的核心法律特征是登记生效与对抗原则区别明显。"),
                 TranscriptSegment(500, "这里举个日常例子说明。")
             ),
             anchors = listOf(

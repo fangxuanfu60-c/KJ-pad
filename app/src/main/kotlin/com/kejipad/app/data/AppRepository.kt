@@ -22,6 +22,9 @@ import com.kejipad.app.model.InClassWebCitation
 import com.kejipad.app.model.PendingTranscriptionJob
 import com.kejipad.app.model.PeriodSlot
 import com.kejipad.app.model.PromptDefaults
+import com.kejipad.app.storage.CourseStorageManager
+import com.kejipad.app.model.CoursePromptPolicy
+import com.kejipad.app.model.LecturePromptSnapshot
 import com.kejipad.app.model.PromptPreset
 import com.kejipad.app.model.RecordedSpan
 import com.kejipad.app.model.SavedModelProfile
@@ -32,6 +35,7 @@ import com.kejipad.app.model.TranscriptSegment
 import com.kejipad.app.model.UnscheduledCourse
 import com.kejipad.app.model.WeekType
 import com.kejipad.app.widget.TimetableWidgetProvider
+import com.kejipad.app.widget.WidgetAppearance
 import kotlinx.coroutines.flow.MutableStateFlow
 import kotlinx.coroutines.flow.StateFlow
 import kotlinx.coroutines.flow.asStateFlow
@@ -174,6 +178,7 @@ object AppRepository {
                     saveToDisk(context)
                 }
             }
+            _settings.value.let { WidgetAppearance(it.uiThemeMode, it.uiAccent, it.uiOledDark).save(context) }
             initialized = true
         }
         syncCurrentWeekFromStartDateIfEnabled(context)
@@ -496,14 +501,18 @@ object AppRepository {
 
     // ==================== 课程与课表导入导出 ====================
     fun updateCourses(context: Context, newCourses: List<CourseItem>, reschedule: Boolean = true) {
-        updateActiveSemester(context, reschedule) { it.copy(courses = newCourses) }
+        updateActiveSemester(context, reschedule) { it.copy(courses = CoursePromptPolicy.reconcileSameTerm(it.courses, newCourses)) }
     }
 
     fun addOrUpdateCourse(context: Context, course: CourseItem) {
         updateActiveSemester(context) { sem ->
             val exists = sem.courses.any { it.id == course.id }
             val next = if (exists) {
-                sem.courses.map { if (it.id == course.id) course else it }
+                sem.courses.map {
+                    if (it.id != course.id) it
+                    else if (!CoursePromptPolicy.samePosition(it, course)) course.copy(lecturePromptOverrides = emptyMap())
+                    else course.copy(lecturePromptOverrides = course.lecturePromptOverrides.filterKeys(course::isActiveInWeek))
+                }
             } else {
                 sem.courses + course
             }
@@ -513,6 +522,15 @@ object AppRepository {
 
     fun updateCourse(context: Context, updated: CourseItem) {
         addOrUpdateCourse(context, updated)
+    }
+
+    fun setCourseLecturePrompt(context: Context, expectedSemesterId: String, courseId: String, presetId: String?, onlyWeek: Int?) {
+        // Refresh future reminders only: separate neighboring blocks when their templates differ.
+        updateActiveSemester(context) { sem ->
+            if (sem.id != expectedSemesterId) sem else sem.copy(courses = sem.courses.map { course ->
+                if (course.id == courseId) CoursePromptPolicy.updateChoice(course, presetId, onlyWeek) else course
+            })
+        }
     }
 
     fun deleteCourse(context: Context, courseId: String) {
@@ -611,7 +629,10 @@ object AppRepository {
                     sem.copy(
                         termCode = result.detectedSemesterName ?: sem.termCode,
                         slots = if (result.detectedSlots.isNotEmpty()) result.detectedSlots else sem.slots,
-                        courses = if (result.scheduledCourses.isNotEmpty()) result.scheduledCourses else sem.courses,
+                        courses = if (result.scheduledCourses.isEmpty()) sem.courses
+                            else if (!result.detectedSemesterName.isNullOrBlank() && sem.termCode.isNotBlank() &&
+                                result.detectedSemesterName.trim() != sem.termCode.trim()) result.scheduledCourses
+                            else CoursePromptPolicy.reconcileSameTerm(sem.courses, result.scheduledCourses),
                         unscheduledCourses = if (result.unscheduledCourses.isNotEmpty()) result.unscheduledCourses else sem.unscheduledCourses
                     )
                 } else {
@@ -649,6 +670,29 @@ object AppRepository {
         }
         if (!performPersist(context.applicationContext, false)) throw java.io.IOException("本地保存失败，请检查存储空间")
         return true
+    }
+
+    internal fun saveDerivedLecture(context: Context, semester: String, source: ClassNote, derivative: ClassNote): Boolean {
+        require(derivative.id != source.id && derivative.derivedFromNoteId == source.id &&
+            derivative.audioPath.isBlank() && derivative.attachments.isEmpty())
+        synchronized(repoLock) {
+            if (_semesters.value.none { it.id == semester && source in it.notes }) return false
+            if (_semesters.value.any { sem -> (sem.notes + sem.deletedNotes).any { it.id == derivative.id } }) return false
+            _semesters.value = _semesters.value.map { sem ->
+                if (sem.id == semester) sem.copy(notes = listOf(derivative.organized()) + sem.notes) else sem
+            }
+            needsFullDbSync = true
+            syncDerivedFlows()
+        }
+        if (performPersist(context.applicationContext, false)) return true
+        synchronized(repoLock) {
+            _semesters.value = _semesters.value.map { sem ->
+                if (sem.id == semester) sem.copy(notes = sem.notes.filterNot { it.id == derivative.id }) else sem
+            }
+            needsFullDbSync = true
+            syncDerivedFlows()
+        }
+        throw java.io.IOException("派生笔记未保存")
     }
 
     internal fun mergedSemester(sem: SemesterData, sources: List<ClassNote>, result: ClassNote, trash: Boolean): SemesterData? {
@@ -917,6 +961,31 @@ object AppRepository {
         }
     }
 
+    private fun protectedLibraryFilesLocked(): Set<File> {
+        val filePaths = _semesters.value.asSequence().flatMap { (it.notes + it.deletedNotes).asSequence() }
+            .flatMap { note -> sequenceOf(note.audioPath) + note.attachments.asSequence().map { it.imagePath } }
+        val jobPaths = _pendingJobs.value.asSequence().map { it.audioPath }
+        // Recording state keeps these paths after the microphone stops, until the note and job are saved.
+        val session = com.kejipad.app.service.RecordingSessionManager.state.value
+        val finalizingPaths = sequenceOf(session.currentAudioPath) + session.attachments.asSequence().map { it.imagePath }
+        return (filePaths + jobPaths + finalizingPaths).filter(String::isNotBlank)
+            .mapNotNull { runCatching { File(it).canonicalFile }.getOrNull() }.toSet()
+    }
+
+    internal fun moveLibraryFilesToTrash(context: Context, files: List<File>) = synchronized(repoLock) {
+        com.kejipad.app.storage.LibraryFileTrash(CourseStorageManager.getRootDir(context))
+            .move(files, protectedLibraryFilesLocked()) {
+                com.kejipad.app.service.RecordingSessionManager.state.value.isRecording
+            }
+    }
+
+    internal fun restoreLibraryFileFromTrash(context: Context, id: String) = synchronized(repoLock) {
+        com.kejipad.app.storage.LibraryFileTrash(CourseStorageManager.getRootDir(context))
+            .restore(id, protectedLibraryFilesLocked()) {
+                com.kejipad.app.service.RecordingSessionManager.state.value.isRecording
+            }
+    }
+
     fun deleteUnsharedFile(file: File): Boolean = synchronized(repoLock) {
         if (com.kejipad.app.service.RecordingSessionManager.state.value.isRecording) return@synchronized false
         val refs = _semesters.value.sumOf { sem -> (sem.notes + sem.deletedNotes).count { it.audioPath == file.absolutePath } }
@@ -1170,7 +1239,8 @@ object AppRepository {
     }
 
     fun updateSettings(context: Context, newSettings: AppSettings, reschedule: Boolean = true) {
-        synchronized(repoLock) {
+        val widgetAppearanceChanged = synchronized(repoLock) {
+            val old = _settings.value
             _settings.value = newSettings
             val curId = _activeSemesterId.value
             _semesters.value = _semesters.value.map {
@@ -1183,11 +1253,14 @@ object AppRepository {
             }
             syncDerivedFlows()
             saveToDisk(context, immediate = false, markFullSync = false)
+            old.uiAccent != newSettings.uiAccent || old.uiThemeMode != newSettings.uiThemeMode ||
+                old.uiOledDark != newSettings.uiOledDark
         }
-        if (reschedule) {
-            ClassAlarmScheduler.rescheduleAll(context)
-            TimetableWidgetProvider.requestUpdate(context)
+        if (widgetAppearanceChanged) {
+            WidgetAppearance(newSettings.uiThemeMode, newSettings.uiAccent, newSettings.uiOledDark).save(context)
         }
+        if (reschedule) ClassAlarmScheduler.rescheduleAll(context)
+        if (reschedule || widgetAppearanceChanged) TimetableWidgetProvider.requestUpdate(context)
     }
 
     fun updateSlots(context: Context, newSlots: List<PeriodSlot>) {
@@ -1840,6 +1913,12 @@ object AppRepository {
         put("skipWeekNumber", c.skipWeekNumber)
         put("skippedWeeks", JSONArray().apply { c.skippedWeeks.sorted().forEach { put(it) } })
         put("keywords", c.keywords)
+        c.lecturePromptPresetId?.let { put("lecturePromptPresetId", it) }
+        if (c.lecturePromptOverrides.isNotEmpty()) {
+            put("lecturePromptOverrides", JSONObject().apply {
+                c.lecturePromptOverrides.forEach { (week, preset) -> put(week.toString(), preset) }
+            })
+        }
     }
 
     private fun jsonToCourse(o: JSONObject): CourseItem {
@@ -1887,7 +1966,15 @@ object AppRepository {
             autoRecord = o.optBoolean("autoRecord", true),
             skipWeekNumber = legacySkip,
             skippedWeeks = skippedWeeks,
-            keywords = o.optString("keywords", "")
+            keywords = o.optString("keywords", ""),
+            lecturePromptPresetId = o.optString("lecturePromptPresetId", "").takeIf { it.isNotBlank() },
+            lecturePromptOverrides = o.optJSONObject("lecturePromptOverrides")?.let { overrides ->
+                overrides.keys().asSequence().mapNotNull { key ->
+                    val week = key.toIntOrNull()?.takeIf { it in 1..30 } ?: return@mapNotNull null
+                    val preset = overrides.optString(key, "").takeIf { it.isNotBlank() } ?: return@mapNotNull null
+                    week to preset
+                }.toMap()
+            }.orEmpty()
         )
     }
 
@@ -1994,7 +2081,14 @@ object AppRepository {
         put("createdAtText", n.createdAtText); put("room", n.room); put("audioPath", n.audioPath)
         put("durationSec", n.durationSec); put("sizeMb", n.sizeMb); put("status", n.status)
         put("classAffairsMarkdown", n.classAffairsMarkdown)
+        n.lecturePromptSnapshot?.let { snapshot ->
+            put("lecturePromptSnapshot", JSONObject()
+                .put("record", snapshot.recordPrompt).put("summary", snapshot.summaryPrompt)
+                .put("activityStyle", snapshot.activityStyle).put("presetName", snapshot.presetName)
+                .put("schedulePresetId", snapshot.schedulePresetId))
+        }
         put("metricsText", n.metricsText); put("summaryMarkdown", n.summaryMarkdown)
+        n.derivedFromNoteId?.let { put("derivedFromNoteId", it) }
         if (n.lectureRecordMarkdown.isNotBlank()) put("lectureRecordMarkdown", n.lectureRecordMarkdown)
         put("anchors", JSONArray().apply {
             n.anchors.forEach { a -> put(JSONObject().apply { put("timeSec", a.timeSec); put("label", a.label) }) }
@@ -2108,11 +2202,19 @@ object AppRepository {
             deletedAtMillis = o.optLong("deletedAtMillis", 0L),
             recordingKnowledge = com.kejipad.app.model.RecordingKnowledge.entries
                 .firstOrNull { it.name == o.optString("recordingKnowledge") },
-            savedAtMillis = o.optLong("savedAtMillis", 0L)
+            savedAtMillis = o.optLong("savedAtMillis", 0L),
+            lecturePromptSnapshot = o.optJSONObject("lecturePromptSnapshot")?.let {
+                val record = it.optString("record", "")
+                val summary = it.optString("summary", "")
+                if (record.isNotBlank() && summary.isNotBlank())
+                    LecturePromptSnapshot(record, summary, it.optBoolean("activityStyle"), it.optString("presetName", ""),
+                        it.optString("schedulePresetId", "").takeIf { id -> id.isNotBlank() }) else null
+            },
+            derivedFromNoteId = o.optString("derivedFromNoteId", "").takeIf { it.isNotBlank() }
         ).organized()
     }
 
-    private fun pendingJobsToJson(jobs: List<PendingTranscriptionJob>): JSONArray = JSONArray().apply {
+    internal fun pendingJobsToJson(jobs: List<PendingTranscriptionJob>): JSONArray = JSONArray().apply {
         jobs.forEach { j ->
             put(JSONObject().apply {
                 put("noteId", j.noteId)
@@ -2128,15 +2230,33 @@ object AppRepository {
                 put("state", j.state)
                 put("lastError", j.lastError)
                 put("updatedAt", j.updatedAt)
+                if (j.academicTaskZoneId.isNotBlank()) put("academicTaskZoneId", j.academicTaskZoneId)
+                if (j.scheduledBreaks.isNotEmpty()) {
+                    put("scheduledBreaks", JSONArray().apply {
+                        j.scheduledBreaks.forEach { window ->
+                            put(JSONObject().apply {
+                                put("startWallMs", window.startWallMs)
+                                put("endWallMs", window.endWallMs)
+                            })
+                        }
+                    })
+                }
             })
         }
     }
 
-    private fun jsonToPendingJobs(arr: JSONArray): List<PendingTranscriptionJob> {
+    internal fun jsonToPendingJobs(arr: JSONArray): List<PendingTranscriptionJob> {
         return (0 until arr.length()).mapNotNull { idx ->
             val o = arr.optJSONObject(idx) ?: return@mapNotNull null
             val nid = o.optString("noteId")
             if (nid.isBlank()) return@mapNotNull null
+            val windows = o.optJSONArray("scheduledBreaks")
+            val scheduledBreaks = (0 until (windows?.length() ?: 0)).mapNotNull { i ->
+                val window = windows?.optJSONObject(i)
+                val start = window?.optLong("startWallMs") ?: 0L
+                val end = window?.optLong("endWallMs") ?: 0L
+                if (start <= 0 || end <= start) null else com.kejipad.app.model.ScheduledClassBreak(start, end)
+            }
             PendingTranscriptionJob(
                 noteId = nid,
                 semesterId = o.optString("semesterId"),
@@ -2150,7 +2270,9 @@ object AppRepository {
                 dashScopeTaskId = o.optString("dashScopeTaskId"),
                 state = o.optString("state", "PENDING"),
                 lastError = o.optString("lastError"),
-                updatedAt = o.optLong("updatedAt")
+                updatedAt = o.optLong("updatedAt"),
+                scheduledBreaks = scheduledBreaks,
+                academicTaskZoneId = o.optString("academicTaskZoneId")
             )
         }
     }

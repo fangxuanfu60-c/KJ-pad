@@ -1,5 +1,6 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import com.kejipad.app.ui.theme.keJiColors
 import com.kejipad.app.ui.theme.onTint
 import com.kejipad.app.ui.theme.KeJiRadius
@@ -33,7 +34,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Check
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -402,7 +402,7 @@ fun CourseJointStudyPane(
                                 horizontalAlignment = Alignment.CenterHorizontally,
                                 verticalArrangement = Arrangement.spacedBy(10.dp)
                             ) {
-                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
+                                Icon(KeJiAiGlyphs.Conversation, contentDescription = null, modifier = Modifier.size(24.dp), tint = MaterialTheme.colorScheme.primary)
                                 Text("《$courseName》跨课联合学习已就绪", style = MaterialTheme.typography.titleSmall, fontWeight = FontWeight.Bold)
                                 Text(
                                     text = "已自动聚合已选 ${includedNotes.size} 节课的课程讲义与课堂记录，可自由追问跨章节联系、总复习对比或题型串联。",

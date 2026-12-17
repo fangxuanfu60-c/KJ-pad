@@ -5,7 +5,9 @@ import com.kejipad.app.model.CourseItem
 import com.kejipad.app.model.ExcelImportResult
 import com.kejipad.app.model.PeriodSlot
 import com.kejipad.app.model.UnscheduledCourse
+import kotlinx.coroutines.delay
 import okhttp3.FormBody
+import okhttp3.HttpUrl.Companion.toHttpUrlOrNull
 import okhttp3.Request
 import org.json.JSONArray
 import org.json.JSONObject
@@ -20,28 +22,26 @@ object QzEduHtmlParser {
     /**
      * 根据当前任意强智教务 URL（兼容校内直连及 WebVPN 代理前缀）推导轻量级学期理论课表直达 URL。
      */
+    private val qzPathSegment = Regex("/jsxsd(?=/|$)", RegexOption.IGNORE_CASE)
+    private val termCodePattern = Regex("""\d{4}-\d{4}-[12]""")
+
     fun deriveJsxsdTimetableUrl(currentUrl: String?): String? {
-        val u = currentUrl?.trim().orEmpty()
-        if (u.isBlank()) return null
-        val lower = u.lowercase()
-        val idx = lower.indexOf("/jsxsd/")
-        if (idx >= 0) {
-            return u.substring(0, idx) + "/jsxsd/xskb/xskb_list.do"
-        }
-        if (lower.endsWith("/jsxsd")) {
-            return "$u/xskb/xskb_list.do"
-        }
-        if (lower.contains("jxgl.hainanu.edu.cn")) {
-            return "https://jxgl.hainanu.edu.cn/jsxsd/xskb/xskb_list.do"
-        }
-        return null
+        val current = currentUrl?.trim()?.toHttpUrlOrNull() ?: return null
+        if (current.username.isNotEmpty() || current.password.isNotEmpty()) return null
+        val path = current.encodedPath
+        val segment = qzPathSegment.find(path) ?: return null
+        return current.newBuilder()
+            .encodedPath(path.substring(0, segment.range.first) + "/jsxsd/xskb/xskb_list.do")
+            .query(null)
+            .fragment(null)
+            .build().toString()
     }
 
     /**
      * 判断当前 URL 是否已经通过登录并进入强智学生主框架页（如 xsMainV.htmlx）。
      */
     fun isPostLoginFrameworkUrl(currentUrl: String?): Boolean {
-        val lower = currentUrl?.lowercase().orEmpty()
+        val lower = currentUrl?.toHttpUrlOrNull()?.encodedPath?.lowercase().orEmpty()
         if (lower.contains("xskb_list.do")) return false
         return lower.contains("/jsxsd/framework/xsmain") ||
             lower.contains("/jsxsd/framework/main")
@@ -94,23 +94,87 @@ object QzEduHtmlParser {
             return -1;
           }
 
+          function cellsForRow(row) {
+            return Array.from(row.cells || []);
+          }
+
+          function extent(cell, key) {
+            return Math.min(40, Math.max(1, parseInt(cell.getAttribute(key), 10) || 1));
+          }
+
+          function placeRows(table) {
+            var carried = {};
+            return Array.from(table.rows).map(function(row) {
+              var cursor = 0;
+              var placed = [];
+              var labelCells = {};
+              Object.keys(carried).forEach(function(col) { labelCells[col] = carried[col].cell; });
+              cellsForRow(row).forEach(function(cell) {
+                var width = extent(cell, 'colspan');
+                var height = extent(cell, 'rowspan');
+                while (Array.from({length: width}, function(_, j) { return cursor + j; })
+                    .some(function(col) { return Boolean(carried[col]); })) cursor++;
+                placed.push({col: cursor, cell: cell, width: width});
+                for (var j = 0; j < width; j++) {
+                  labelCells[cursor + j] = cell;
+                  if (height > 1) carried[cursor + j] = {cell: cell, left: height};
+                }
+                cursor += width;
+              });
+              Object.keys(carried).forEach(function(col) {
+                if (--carried[col].left < 1) delete carried[col];
+              });
+              return {placed: placed, labels: labelCells};
+            });
+          }
+
+          function findDays(grid) {
+            var best = {};
+            grid.forEach(function(row) {
+              if (row.placed.some(function(entry) { return entry.cell.querySelector('.kbcontent, .kbcontent1'); })) return;
+              var matched = {};
+              var uniqueDays = [];
+              row.placed.forEach(function(entry) {
+                var day = matchDayFromHeader(entry.cell.textContent || '');
+                if (day >= 0 && entry.width === 1 && uniqueDays.indexOf(day) < 0) {
+                  matched[entry.col] = day;
+                  uniqueDays.push(day);
+                }
+              });
+              if (uniqueDays.length >= 2 && uniqueDays.length > Object.keys(best).length) best = matched;
+            });
+            return best;
+          }
+
+          function sectionLabel(doc, row, beforeCol) {
+            for (var c = beforeCol - 1; c >= 0; c--) {
+              var cell = row.labels[c];
+              if (!cell || cell.querySelector('.kbcontent, .kbcontent1')) continue;
+              var label = htmlToLines(doc, cell.innerHTML).join('\n');
+              var heading = label.replace(/\d{1,2}:\d{2}[\s\S]*/, '').trim();
+              if (/(?:第\s*)?\d{1,2}(?:\s*[-~、，至]\s*\d{1,2})*\s*节|^\d{1,2}(?:\s*[-~、，至]\s*\d{1,2})*$/.test(heading)) return label;
+            }
+            return '';
+          }
+
           var docs = collectDocs(window);
           var items = [];
           var unscheduled = [];
           var term = '';
           var availableTerms = [];
           var slotsMeta = [];
+          var termPattern = /^\d{4}-\d{4}-[12]$/;
 
           for (var d = 0; d < docs.length; d++) {
             var doc = docs[d];
             var selectEl = doc.querySelector('#xnxq01id, select[name="xnxq01id"]');
             if (selectEl && selectEl.options) {
-              for (var oi = 0; oi < selectEl.options.length; oi++) {
-                var opt = selectEl.options[oi];
+              Array.from(selectEl.options).forEach(function(opt) {
                 var v = (opt.value || '').trim();
-                if (v && availableTerms.indexOf(v) < 0) availableTerms.push(v);
-                if (opt.selected && v && !term) term = v;
-              }
+                if (!termPattern.test(v)) return;
+                if (availableTerms.indexOf(v) < 0) availableTerms.push(v);
+                if (opt.selected && !term) term = v;
+              });
             }
 
             var bodyTxt = (doc.body && doc.body.textContent) ? doc.body.textContent : '';
@@ -119,74 +183,61 @@ object QzEduHtmlParser {
               if (tm) term = tm[1];
             }
 
-            var kbCells = doc.querySelectorAll('.kbcontent');
-            if (kbCells.length === 0) {
-              kbCells = doc.querySelectorAll('.kbcontent1');
-            }
-            if (kbCells.length > 0) {
-              var table = kbCells[0].closest('table');
-              var dayColMap = {};
-              if (table) {
-                var headerRows = table.querySelectorAll('tr');
-                for (var hr = 0; hr < Math.min(headerRows.length, 4); hr++) {
-                  var ths = headerRows[hr].children;
-                  for (var hc = 0; hc < ths.length; hc++) {
-                    var dy = matchDayFromHeader(ths[hc].textContent || '');
-                    if (dy >= 0) dayColMap[hc] = dy;
-                  }
-                }
-              }
-
-              kbCells.forEach(function(cell) {
-                var td = cell.closest('td');
-                var tr = td ? td.parentElement : null;
-                var colIdx = td ? td.cellIndex : -1;
-                var day = (dayColMap[colIdx] !== undefined) ? dayColMap[colIdx] : (colIdx - 1);
-                if (day < 0 || day > 6) return;
-
-                var rowHeader = (tr && tr.children.length > 0)
-                  ? htmlToLines(doc, tr.children[0].innerHTML).join('\n')
-                  : '';
-                if (rowHeader) slotsMeta.push(rowHeader);
-
-                var htmlParts = (cell.innerHTML || '').split(/----+/i);
-                htmlParts.forEach(function(part) {
-                  var plainLines = htmlToLines(doc, part);
-                  if (plainLines.length === 0) return;
-
-                  var tmp = doc.createElement('div');
-                  tmp.innerHTML = part;
-                  var teacherEl = tmp.querySelector('font[title*="老师"], font[title*="教师"]');
-                  var weekEl = tmp.querySelector('font[title*="周次"], font[title*="周数"]');
-                  var secEl = tmp.querySelector('font[title="节次"]');
-                  var roomEl = tmp.querySelector('font[title*="教室"], font[title*="地点"]');
-
-                  var teacher = teacherEl ? (teacherEl.textContent || '').trim() : '';
-                  var weekRaw = weekEl ? (weekEl.textContent || '').trim() : '';
-                  var secExtra = secEl ? (secEl.textContent || '').trim() : '';
-                  if (secExtra && weekRaw.indexOf('[') < 0) {
-                    weekRaw = weekRaw + (secExtra.indexOf('[') === 0 ? secExtra : '[' + secExtra + ']');
-                  }
-                  var room = roomEl ? (roomEl.textContent || '').trim() : '';
-
-                  tmp.querySelectorAll('font').forEach(function(f) { f.remove(); });
-                  var nameLines = htmlToLines(doc, tmp.innerHTML);
-                  var name = nameLines.length > 0 ? nameLines[0] : plainLines[0];
-
-                  if (name && name !== '&nbsp;') {
-                    items.push({
-                      day: day,
-                      name: name,
-                      teacher: teacher,
-                      weekRaw: weekRaw,
-                      room: room,
-                      rowHeader: rowHeader,
-                      rawPlain: plainLines.join('\n')
+            var kbCells = Array.from(doc.querySelectorAll('.kbcontent, .kbcontent1'));
+            var tables = [];
+            kbCells.forEach(function(cell) {
+              var table = cell.closest('table');
+              if (table && tables.indexOf(table) < 0) tables.push(table);
+            });
+            tables.forEach(function(table) {
+              var grid = placeRows(table);
+              var dayColMap = findDays(grid);
+              var weekdayColumns = Object.keys(dayColMap).map(Number);
+              var firstDay = weekdayColumns.length ? Math.min.apply(null, weekdayColumns) : 1;
+              grid.forEach(function(row) {
+                var rowHeader = sectionLabel(doc, row, firstDay);
+                if (rowHeader && slotsMeta.indexOf(rowHeader) < 0) slotsMeta.push(rowHeader);
+                row.placed.forEach(function(entry) {
+                  var td = entry.cell;
+                  var col = entry.col;
+                  var day = weekdayColumns.length ? dayColMap[col] : (rowHeader ? col - 1 : -1);
+                  if (typeof day !== 'number' || day < 0 || day > 6 || entry.width !== 1) return;
+                  var candidates = Array.from(td.querySelectorAll('.kbcontent, .kbcontent1')).filter(function(cell) {
+                    if (cell.closest('table') !== table || cell.closest('td') !== td) return false;
+                    var parent = cell.parentElement && cell.parentElement.closest('.kbcontent, .kbcontent1');
+                    return !parent || !td.contains(parent);
+                  });
+                  var details = candidates.filter(function(cell) { return cell.classList.contains('kbcontent'); });
+                  (details.length ? details : candidates).forEach(function(cell) {
+                    (cell.innerHTML || '').split(/----+/i).forEach(function(part) {
+                      var plainLines = htmlToLines(doc, part);
+                      if (plainLines.length === 0) return;
+                      var tmp = doc.createElement('div');
+                      tmp.innerHTML = part;
+                      var teacherEl = tmp.querySelector('font[title*="老师"], font[title*="教师"]');
+                      var weekEl = tmp.querySelector('font[title*="周次"], font[title*="周数"]');
+                      var secEl = tmp.querySelector('font[title*="节次"]');
+                      var roomEl = tmp.querySelector('font[title*="教室"], font[title*="地点"]');
+                      var weekRaw = weekEl ? (weekEl.textContent || '').trim() : '';
+                      var secExtra = secEl ? (secEl.textContent || '').trim() : '';
+                      if (secExtra && !/[\[［]/.test(weekRaw)) {
+                        weekRaw += /^[\[［]/.test(secExtra) ? secExtra : '[' + secExtra + ']';
+                      }
+                      tmp.querySelectorAll('font').forEach(function(f) { f.remove(); });
+                      var nameLines = htmlToLines(doc, tmp.innerHTML);
+                      var name = nameLines.length ? nameLines[0] : plainLines[0];
+                      if (name) items.push({
+                        day: day, name: name, weekRaw: weekRaw, rowHeader: rowHeader,
+                        teacher: teacherEl ? (teacherEl.textContent || '').trim() : '',
+                        room: roomEl ? (roomEl.textContent || '').trim() : ''
+                      });
                     });
-                  }
+                  });
                 });
               });
+            });
 
+            if (tables.length) {
               var bzMatch = bodyTxt.match(/(?:备注|说明|附)[:：]\s*([^\n]*周[^\n]*)|：([^；;\n]*周[^\n]*[;；].*)/);
               var bzContent = bzMatch ? (bzMatch[1] || bzMatch[2] || '') : '';
               if (bzContent) {
@@ -220,6 +271,11 @@ object QzEduHtmlParser {
         trustedHosts: Set<String> = emptySet()
     ): Result<String> = runCatching {
         val client = EduTlsTrustManager.buildScopedClient(trustedHosts, timetableUrl)
+            .newBuilder()
+            .followRedirects(false)
+            .followSslRedirects(false)
+            .build()
+        check(targetTerm == null || termCodePattern.matches(targetTerm)) { "学期格式无效" }
         val reqBuilder = Request.Builder()
             .url(timetableUrl)
             .header("User-Agent", userAgent)
@@ -289,7 +345,7 @@ object QzEduHtmlParser {
         // 检测是否被重定向回了强智/CAS/WebVPN 登录页
         if (isLoginOrAuthPage(html)) {
             return ExcelImportResult(
-                emptyList(), emptyList(), html.take(200),
+                emptyList(), emptyList(), "",
                 "当前尚未登录教务系统（或登录态已过期跳转统一认证），请先完成账号登录"
             )
         }
@@ -303,7 +359,7 @@ object QzEduHtmlParser {
         if (selectEl != null) {
             selectEl.select("option").forEach { opt ->
                 val termVal = opt.attr("value").trim()
-                if (termVal.isNotBlank()) {
+                if (termCodePattern.matches(termVal)) {
                     if (!availableTerms.contains(termVal)) availableTerms.add(termVal)
                     if (opt.hasAttr("selected") && detectedTerm == null) {
                         detectedTerm = termVal
@@ -317,7 +373,6 @@ object QzEduHtmlParser {
         }
 
         // 2. 优先从包含 .kbcontent / .kbcontent1 的课表 <table> 中提取，结合 rowspan 追踪精准映射星期列
-        val dayColMap = mutableMapOf<Int, Int>()
         val slotsMeta = mutableListOf<String>()
         val rawItems = mutableListOf<RawCourseItem>()
 
@@ -326,8 +381,9 @@ object QzEduHtmlParser {
         }.ifEmpty { doc.select("table") }
 
         for (table in targetTables) {
-            val occupiedRowspans = mutableMapOf<Int, Int>()
-            val rows = table.select("> tbody > tr, > tr").ifEmpty { table.select("tr") }
+            val dayColMap = mutableMapOf<Int, Int>()
+            val occupiedRowspans = mutableMapOf<Int, Pair<Element, Int>>()
+            val rows = table.select("tr").filter { it.closest("table") == table }
             for (tr in rows) {
                 val cellEls = tr.select("> th, > td")
                 if (cellEls.isEmpty()) continue
@@ -335,23 +391,21 @@ object QzEduHtmlParser {
                 val positionedCells = mutableListOf<Pair<Int, Element>>()
                 var cursorCol = 0
                 for (cell in cellEls) {
-                    while ((occupiedRowspans[cursorCol] ?: 0) > 0) {
-                        cursorCol++
-                    }
+                    val colspan = cell.attr("colspan").toIntOrNull()?.coerceIn(1, 40) ?: 1
+                    val rowspan = cell.attr("rowspan").toIntOrNull()?.coerceIn(1, 40) ?: 1
+                    while ((cursorCol until cursorCol + colspan).any(occupiedRowspans::containsKey)) cursorCol++
                     positionedCells.add(cursorCol to cell)
-                    val colspan = cell.attr("colspan").toIntOrNull()?.coerceAtLeast(1) ?: 1
-                    val rowspan = cell.attr("rowspan").toIntOrNull()?.coerceAtLeast(1) ?: 1
                     if (rowspan > 1) {
                         for (c in cursorCol until cursorCol + colspan) {
-                            occupiedRowspans[c] = rowspan
+                            occupiedRowspans[c] = cell to rowspan
                         }
                     }
                     cursorCol += colspan
                 }
-                // 本行结束，所有 rowspan 计数减 1
+                val labels = occupiedRowspans.mapValues { it.value.first } + positionedCells.toMap()
                 occupiedRowspans.keys.toList().forEach { k ->
-                    val rem = (occupiedRowspans[k] ?: 0) - 1
-                    if (rem <= 0) occupiedRowspans.remove(k) else occupiedRowspans[k] = rem
+                    val (cell, left) = occupiedRowspans.getValue(k)
+                    if (left <= 1) occupiedRowspans.remove(k) else occupiedRowspans[k] = cell to (left - 1)
                 }
 
                 // 识别星期表头行
@@ -362,7 +416,9 @@ object QzEduHtmlParser {
                         tempHeaderMap[colIdx] = day
                     }
                 }
-                if (tempHeaderMap.size >= 5) {
+                if (tr.select(".kbcontent, .kbcontent1").isEmpty() && tempHeaderMap.size >= 2 &&
+                    tempHeaderMap.size >= dayColMap.size
+                ) {
                     dayColMap.clear()
                     dayColMap.putAll(tempHeaderMap)
                     continue
@@ -370,15 +426,24 @@ object QzEduHtmlParser {
 
                 if (tr.select(".kbcontent, .kbcontent1").isEmpty()) continue
 
-                val rowHeader = elementToLines(cellEls.first()!!).joinToString("\n")
+                val firstDay = dayColMap.keys.minOrNull() ?: 1
+                val rowHeader = labels.entries.sortedByDescending { it.key }.firstNotNullOfOrNull { (col, el) ->
+                    if (col < firstDay && el.select(".kbcontent, .kbcontent1").isEmpty())
+                        elementToLines(el).joinToString("\n").takeIf(::isSectionLabel)
+                    else null
+                }.orEmpty()
                 if (rowHeader.isNotBlank()) slotsMeta.add(rowHeader)
 
                 positionedCells.forEach { (colIdx, cellEl) ->
-                    if (colIdx == 0) return@forEach
-                    val day = dayColMap[colIdx] ?: (colIdx - 1)
-                    if (day !in 0..6) return@forEach
+                    val day = if (dayColMap.isNotEmpty()) dayColMap[colIdx] ?: return@forEach
+                        else if (rowHeader.isNotBlank()) colIdx - 1 else return@forEach
+                    if (day !in 0..6 || (cellEl.attr("colspan").toIntOrNull() ?: 1) > 1) return@forEach
 
-                    val kbDivs = cellEl.select(".kbcontent").ifEmpty { cellEl.select(".kbcontent1") }
+                    val candidates = cellEl.select(".kbcontent, .kbcontent1").filter { element ->
+                        element.closest("table") == table && element.closest("td") == cellEl &&
+                            element.parent()?.closest(".kbcontent, .kbcontent1") == null
+                    }
+                    val kbDivs = candidates.filter { it.hasClass("kbcontent") }.ifEmpty { candidates }
                     kbDivs.forEach { divEl ->
                         val divHtml = divEl.html()
                         divHtml.split(Regex("-{4,}")).forEach { part ->
@@ -414,6 +479,13 @@ object QzEduHtmlParser {
         )
     }
 
+    private fun isSectionLabel(text: String): Boolean {
+        val time = Regex("""\d{1,2}:\d{2}""").find(text)
+        val title = (if (time == null) text else text.substring(0, time.range.first)).trim()
+        return Regex("""(?:第\s*)?\d{1,2}(?:\s*[-~、，至]\s*\d{1,2})*\s*节|^\d{1,2}(?:\s*[-~、，至]\s*\d{1,2})*$""")
+            .containsMatchIn(title)
+    }
+
     private fun elementToLines(el: Element): List<String> {
         val clone = el.clone()
         clone.select("br").after("\\n")
@@ -446,8 +518,8 @@ object QzEduHtmlParser {
                 title.contains("教室") || title.contains("地点") -> if (room.isBlank()) room = text
             }
         }
-        if (secExtra.isNotBlank() && !weekRaw.contains("[")) {
-            weekRaw = weekRaw + if (secExtra.startsWith("[")) secExtra else "[$secExtra]"
+        if (secExtra.isNotBlank() && '[' !in weekRaw && '［' !in weekRaw) {
+            weekRaw += if (secExtra.startsWith("[") || secExtra.startsWith("［")) secExtra else "[$secExtra]"
         }
 
         val nameFrag = frag.clone()
@@ -477,16 +549,16 @@ object QzEduHtmlParser {
 
         val root = runCatching { JSONObject(unwrapped) }.getOrNull()
             ?: return ExcelImportResult(
-                emptyList(), emptyList(), unwrapped.take(300),
+                emptyList(), emptyList(), "",
                 "当前页面未检测到标准强智课表 DOM，请确认已点进「个人课表」页面后再抓取"
             )
 
-        val term = root.optString("term").takeIf { it.isNotBlank() }
+        val term = root.optString("term").trim().takeIf(termCodePattern::matches)
         val availableTerms = mutableListOf<String>()
         val termsArr = root.optJSONArray("availableTerms") ?: JSONArray()
         for (i in 0 until termsArr.length()) {
             val t = termsArr.optString(i).trim()
-            if (t.isNotBlank() && !availableTerms.contains(t)) availableTerms.add(t)
+            if (termCodePattern.matches(t) && !availableTerms.contains(t)) availableTerms.add(t)
         }
 
         val slotsMeta = mutableListOf<String>()
@@ -499,7 +571,7 @@ object QzEduHtmlParser {
         val rawItems = mutableListOf<RawCourseItem>()
         val arr = root.optJSONArray("items") ?: JSONArray()
         for (i in 0 until arr.length()) {
-            val o = arr.getJSONObject(i)
+            val o = arr.optJSONObject(i) ?: continue
             val day = o.optInt("day", -1)
             val name = o.optString("name").trim()
             if (day in 0..6 && name.isNotBlank()) {
@@ -532,6 +604,30 @@ object QzEduHtmlParser {
             defaultNodeSlots = defaultNodeSlots,
             sourceLabel = "强智教务 DOM 直抓"
         )
+    }
+
+    /** Only sample the same page during this capture, and never reuse a result across navigation. */
+    internal suspend fun captureStableDom(
+        defaultNodeSlots: List<PeriodSlot>,
+        isCurrentPage: () -> Boolean,
+        evaluate: suspend () -> String,
+        gapMs: Long = 450L,
+        attempts: Int = 3
+    ): ExcelImportResult? {
+        var previous: String? = null
+        var latest: ExcelImportResult? = null
+        val checks = attempts.coerceIn(1, 5)
+        repeat(checks) { i ->
+            if (!isCurrentPage()) return null
+            val payload = evaluate()
+            if (!isCurrentPage()) return null
+            val parsed = parseExtractedJson(payload, defaultNodeSlots)
+            latest = parsed
+            if (parsed.scheduledCourses.isNotEmpty() && payload == previous) return parsed
+            previous = payload
+            if (i < checks - 1) delay(gapMs)
+        }
+        return latest
     }
 
     private data class RawCourseItem(
@@ -581,7 +677,7 @@ object QzEduHtmlParser {
 
             val teacher = item.teacher.ifBlank { "授课教师" }
             val room = item.room.ifBlank { "教室" }
-            val weekRaw = item.weekRaw
+            val weekRaw = item.weekRaw.replace('［', '[').replace('］', ']')
             val rowHeader = item.rowHeader
 
             val weeksText = weekRaw.substringBefore("[").trim().ifBlank { "1-16周" }
@@ -601,14 +697,15 @@ object QzEduHtmlParser {
             val endNode = (secNums.lastOrNull() ?: (startNode + 1)).coerceIn(startNode, 15)
             val step = (endNode - startNode + 1).coerceAtLeast(1)
 
-            val dedupeKey = "${item.day}|$name|$weeksText|$startNode|$sectionPart|$room"
+            val activeWeeks = ExcelScheduleCodec.parseActiveWeeks(weeksText)
+            val (sw, ew, wt) = ExcelScheduleCodec.parseWeeksRange(weeksText)
+            val weekKey = if (activeWeeks.isNotEmpty()) activeWeeks.sorted().joinToString(",") else "$sw:$ew:$wt"
+            val dedupeKey = "${item.day}|$name|$teacher|$room|$startNode|$endNode|$weekKey"
             if (!seenKeys.add(dedupeKey)) return@forEach
 
             val startTime = resolveSlotTime(startNode, detectedSlots, isEnd = false)
             val endTime = resolveSlotTime(endNode, detectedSlots, isEnd = true)
 
-            val activeWeeks = ExcelScheduleCodec.parseActiveWeeks(weeksText)
-            val (sw, ew, wt) = ExcelScheduleCodec.parseWeeksRange(weeksText)
             val colorIdx = colorMap.getOrPut(name) { colorMap.size % 8 }
             scheduledNames.add(name)
 

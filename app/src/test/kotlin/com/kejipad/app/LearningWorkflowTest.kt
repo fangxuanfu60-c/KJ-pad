@@ -23,6 +23,31 @@ class LearningWorkflowTest {
         }
     }
 
+    @Test fun unconfirmedScopeUsesLessonDateNotCreationDate() {
+        val start = "2026-09-07"
+        val pending = LectureRange.unconfirmedLessonDate
+        val legacy = lecture("2026-09-08")
+        val corrected = legacy.copy(lessonDate = "2026-09-10")
+        val invalid = legacy.copy(lessonDate = "2026-02-31")
+        val undated = legacy.copy(lessonDate = "", createdAtText = "旧记录")
+        assertTrue(pending.isFiltered)
+        assertTrue(pending.contains(legacy, start))
+        assertTrue(pending.contains(invalid, start))
+        assertTrue(pending.contains(undated, start))
+        assertFalse(pending.contains(corrected, start))
+        assertTrue(LectureRange(weeks = 1..1).contains(legacy, start))
+        assertFalse(LectureRange(weeks = 1..1).contains(undated, start))
+        assertTrue(LectureRange().contains(undated, start))
+    }
+
+    @Test fun confirmedLessonDateStillTakesPrecedenceOverCreationDate() {
+        val note = lecture("2026-10-01").copy(lessonDate = "2026-9-8")
+        val start = "2026-09-07"
+        assertTrue(LectureRange(weeks = 1..1).contains(note, start))
+        assertFalse(LectureRange(weeks = 4..4).contains(note, start))
+        assertFalse(LectureRange.unconfirmedLessonDate.contains(note, start))
+    }
+
     @Test fun longFirstLectureDoesNotDisplaceRelevantLastLecture() {
         val notes = (1..6).map { i ->
             lecture("2026-10-0$i").copy(summaryMarkdown="提纲$i"+"例".repeat(2500),

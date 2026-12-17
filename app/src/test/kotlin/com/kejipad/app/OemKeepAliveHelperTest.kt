@@ -18,7 +18,7 @@ class OemKeepAliveHelperTest {
         assertEquals(OemRomFamily.XIAOMI_HYPEROS, redmi.family)
         assertEquals(OemRomFamily.XIAOMI_HYPEROS, poco.family)
         assertTrue(xiaomi.backgroundPopupTitle.contains("后台弹出界面"))
-        assertTrue(xiaomi.batteryTitle.contains("无限制"))
+        assertTrue(xiaomi.batteryDesc.contains("不是开始录音的前置条件"))
     }
 
     @Test
@@ -29,7 +29,7 @@ class OemKeepAliveHelperTest {
         assertEquals(OemRomFamily.VIVO_ORIGINOS, iqoo.family)
         assertEquals(OemRomFamily.VIVO_ORIGINOS, vivo.family)
         assertTrue(iqoo.navTitle.contains("OriginOS"))
-        assertTrue(iqoo.batteryTitle.contains("后台高耗电"))
+        assertTrue(iqoo.batteryDesc.contains("不是开始录音的前置条件"))
     }
 
     @Test
@@ -41,5 +41,14 @@ class OemKeepAliveHelperTest {
         assertEquals(OemRomFamily.GENERIC, generic.family)
         assertTrue(lenovo.navTitle.contains("ZUI"))
         assertTrue(generic.navTitle.contains("保活"))
+    }
+    @Test
+    fun `other tablets get the ordinary Android guidance without mandatory battery exemption`() {
+        for (brand in listOf("Samsung", "HUAWEI", "HONOR", "OPPO", "Google")) {
+            val profile = OemKeepAliveHelper.detectProfile(manufacturer = brand, brand = brand)
+            assertEquals(OemRomFamily.GENERIC, profile.family)
+            assertTrue(profile.cardSubtitle.contains("普通录音需要麦克风权限"))
+            assertTrue(profile.batteryDesc.contains("不是开始录音的前置条件"))
+        }
     }
 }

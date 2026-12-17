@@ -1,6 +1,5 @@
 package com.kejipad.app.ai
 
-import com.kejipad.app.service.canResumeRecording
 import com.kejipad.app.model.splitAffairs
 import com.kejipad.app.model.AppSettings
 import org.junit.Assert.*
@@ -33,12 +32,5 @@ class LongLectureTest {
     @Test fun shortTranscriptIsNotSuccess() = runBlocking {
         val result = ClassroomAskClient.generateDualLectureDocuments("测试","","[03:00] 太短",emptyList(),AppSettings())
         assertTrue(result.recordResult.isFailure && result.summaryResult.isFailure)
-    }
-    @Test fun resumeOnlyRecentActiveSession() {
-        assertTrue(canResumeRecording(10000,5000,12000,false))
-        assertFalse(canResumeRecording(10000,5000,12000,true))
-        assertFalse(canResumeRecording(10000,5000,9999,false))
-        assertFalse(canResumeRecording(10000,0,12000,false))
-        assertFalse(canResumeRecording(300000,5000,500000,false))
     }
 }

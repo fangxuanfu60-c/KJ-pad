@@ -55,8 +55,10 @@ val keJiColors: KeJiSemanticColors
 
 /** 主题感知型课程强调色：暗夜与亮色下自动采用同温域饱和度校准后的色板。 */
 @Composable
-fun courseAccentColor(index: Int): Color {
-    val isDark = MaterialTheme.colorScheme.surface.luminance() < 0.2f
+fun courseAccentColor(index: Int): Color =
+    timetableCourseAccent(index, MaterialTheme.colorScheme.surface.luminance() < 0.2f)
+
+internal fun timetableCourseAccent(index: Int, isDark: Boolean): Color {
     val palette = if (isDark) CourseAccentsDark else CourseAccents
     return palette[Math.floorMod(index, palette.size)]
 }
@@ -261,24 +263,7 @@ fun KeJiPadTheme(
         else -> isSystemDark
     }
 
-    val shell = when {
-        useDark && effectiveOled -> OledDarkColorScheme
-        useDark -> DarkColorScheme
-        else -> LightColorScheme
-    }
-    val hue = accents[settings.uiAccent] ?: accents.getValue("松石青")
-    val ink = if (useDark) androidx.compose.ui.graphics.lerp(hue,Color.White,0.58f) else hue
-    val tint = androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) 0.32f else 0.13f)
-    val rawColorScheme = shell.copy(
-        primary=ink, onPrimary=if(useDark) Color.Black else Color.White,
-        primaryContainer=tint, onPrimaryContainer=if(useDark) Color.White else androidx.compose.ui.graphics.lerp(hue,Color.Black,0.48f),
-        secondary=ink, onSecondary=if(useDark) Color.Black else Color.White,
-        surfaceVariant=androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) .14f else .06f),
-        surfaceContainerHigh=androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) .15f else .04f),
-        surfaceContainer=androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) .10f else .025f),
-        secondaryContainer=tint, onSecondaryContainer=shell.onSurface, surfaceTint=ink,
-        background=if(useDark) shell.background else androidx.compose.ui.graphics.lerp(Color.White,hue,0.043f)
-    )
+    val rawColorScheme = resolveKeJiColorScheme(useDark, effectiveOled, settings.uiAccent)
     val colorScheme = if (themeMode == null) rememberAnimatedColorScheme(rawColorScheme) else rawColorScheme
 
     val view = LocalView.current
@@ -304,6 +289,27 @@ fun KeJiPadTheme(
             content = content
         )
     }
+}
+
+internal fun resolveKeJiColorScheme(useDark: Boolean, oled: Boolean, uiAccent: String): ColorScheme {
+    val shell = when {
+        useDark && oled -> OledDarkColorScheme
+        useDark -> DarkColorScheme
+        else -> LightColorScheme
+    }
+    val hue = accents[uiAccent] ?: accents.getValue("松石青")
+    val ink = if (useDark) androidx.compose.ui.graphics.lerp(hue,Color.White,0.58f) else hue
+    val tint = androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) 0.32f else 0.13f)
+    return shell.copy(
+        primary=ink, onPrimary=if(useDark) Color.Black else Color.White,
+        primaryContainer=tint, onPrimaryContainer=if(useDark) Color.White else androidx.compose.ui.graphics.lerp(hue,Color.Black,0.48f),
+        secondary=ink, onSecondary=if(useDark) Color.Black else Color.White,
+        surfaceVariant=androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) .14f else .06f),
+        surfaceContainerHigh=androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) .15f else .04f),
+        surfaceContainer=androidx.compose.ui.graphics.lerp(shell.surface,hue,if(useDark) .10f else .025f),
+        secondaryContainer=tint, onSecondaryContainer=shell.onSurface, surfaceTint=ink,
+        background=if(useDark) shell.background else androidx.compose.ui.graphics.lerp(Color.White,hue,0.043f)
+    )
 }
 
 internal val accents = linkedMapOf(

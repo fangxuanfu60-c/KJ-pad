@@ -2,7 +2,10 @@ package com.kejipad.app.ui
 
 import com.kejipad.app.ui.components.KeJiAlertDialog
 import android.app.DatePickerDialog
+import android.app.TimePickerDialog
 import android.content.Context
+import androidx.compose.foundation.rememberScrollState
+import androidx.compose.foundation.verticalScroll
 import androidx.compose.foundation.BorderStroke
 import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.Arrangement
@@ -23,6 +26,7 @@ import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.ArrowDropDown
 import androidx.compose.material.icons.filled.CalendarMonth
 import androidx.compose.material.icons.filled.Close
+import androidx.compose.material.icons.filled.MoreVert
 import androidx.compose.material3.Button
 import androidx.compose.material3.Checkbox
 import androidx.compose.material3.DropdownMenu
@@ -37,6 +41,7 @@ import androidx.compose.material3.Surface
 import androidx.compose.material3.Text
 import androidx.compose.material3.TextButton
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableStateMapOf
 import androidx.compose.runtime.mutableStateOf
@@ -51,8 +56,10 @@ import androidx.compose.ui.text.style.TextOverflow
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.window.Dialog
 import com.kejipad.app.ui.theme.KeJiRadius
+import com.kejipad.app.data.AcademicTaskStore
 import org.json.JSONObject
 import java.time.LocalDate
+import java.time.LocalTime
 import java.util.UUID
 
 private val taskDayNames = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
@@ -69,11 +76,12 @@ private fun LocalDate.relativeLabel(today: LocalDate) = when (this) {
 internal class ScheduleTaskStore(context: Context, semesterId: String) {
     private val prefs = context.applicationContext.getSharedPreferences("study_desk_v1", Context.MODE_PRIVATE)
     private val taskPrefix = "t:${semesterId.length}:$semesterId:"
+    private val automatic = AcademicTaskStore(context, semesterId)
     val tasks = mutableStateMapOf<String, Assignment>()
 
-    init {
-        reload()
-    }
+    init { reload() }
+
+    fun observeAutomatic() = automatic.observe(::reload)
 
     fun reload() {
         tasks.clear()
@@ -87,26 +95,51 @@ internal class ScheduleTaskStore(context: Context, semesterId: String) {
                         text = json.getString("text"),
                         course = json.getString("course"),
                         due = LocalDate.ofEpochDay(json.getLong("due")),
-                        done = json.getBoolean("done")
+                        done = json.getBoolean("done"),
+                        clock = json.optString("clock").takeIf(String::isNotEmpty)?.let(LocalTime::parse)
                     )
                 }
             }
         }
+        runCatching { automatic.visible() }.getOrDefault(emptyList()).forEach { item ->
+            tasks[item.id] = Assignment(item.id, item.title, item.course, checkNotNull(item.day),
+                item.done, item.clock, item.evidence)
+        }
     }
 
     fun save(task: Assignment) {
+        if (task.source != null) {
+            automatic.saveUser(task.id, task.text, task.course, task.due, task.clock, task.done)
+            reload()
+            return
+        }
         val json = JSONObject()
             .put("text", task.text)
             .put("course", task.course)
             .put("due", task.due.toEpochDay())
+            .put("clock", task.clock?.toString())
             .put("done", task.done)
         prefs.edit().putString(taskPrefix + task.id, json.toString()).apply()
         tasks[task.id] = task
     }
 
     fun remove(task: Assignment) {
-        prefs.edit().remove(taskPrefix + task.id).apply()
-        tasks.remove(task.id)
+        if (task.source != null) {
+            automatic.deleteUser(task.id)
+            reload()
+        } else {
+            prefs.edit().remove(taskPrefix + task.id).apply()
+            tasks.remove(task.id)
+        }
+    }
+}
+
+@Composable
+internal fun ObserveScheduleTaskStore(store: ScheduleTaskStore) {
+    DisposableEffect(store) {
+        val unsubscribe = store.observeAutomatic()
+        store.reload()
+        onDispose { unsubscribe() }
     }
 }
 
@@ -114,15 +147,22 @@ internal class ScheduleTaskStore(context: Context, semesterId: String) {
 internal fun ScheduleTasksDialog(
     store: ScheduleTaskStore,
     courseNames: List<String>,
+    onOpenNoteById: (String) -> Unit,
     onClose: () -> Unit
 ) {
     val cs = MaterialTheme.colorScheme
     val today = remember { LocalDate.now() }
     var showDone by rememberSaveable { mutableStateOf(false) }
     var editing by remember { mutableStateOf<Assignment?>(null) }
+    var removing by remember { mutableStateOf<Assignment?>(null) }
+    var menuId by remember { mutableStateOf<String?>(null) }
+    var writeFailed by remember { mutableStateOf(false) }
+    fun manage(change: () -> Unit) {
+        writeFailed = runCatching(change).isFailure
+    }
 
     val sorted = store.tasks.values.sortedWith(
-        compareBy<Assignment> { it.done }.thenBy { it.due }.thenBy { it.text }
+        compareBy<Assignment> { it.done }.thenBy { it.due }.thenBy { it.clock }.thenBy { it.text }
     )
     val visible = sorted.filter { showDone || !it.done }
     val doneCount = sorted.count { it.done }
@@ -166,10 +206,15 @@ internal fun ScheduleTasksDialog(
                 }
 
                 HorizontalDivider(color = cs.outlineVariant)
+                if (writeFailed) {
+                    Text("没能保存这次修改，请重试。", style = MaterialTheme.typography.bodySmall, color = cs.error)
+                }
+                Text("有原话和日期的作业提交、考试与报名会自动加入这里，不占课表格。",
+                    style = MaterialTheme.typography.bodySmall, color = cs.onSurfaceVariant)
 
                 if (visible.isEmpty()) {
                     Text(
-                        text = if (sorted.isEmpty()) "记下作业截止日、实验汇报或考试时间，按日期自动排序。" else "当前待办已全部完成。",
+                        text = if (sorted.isEmpty()) "还没有待办。可以手动添加，也可以等下一份课堂记录处理完成。" else "当前待办已全部完成。",
                         style = MaterialTheme.typography.bodySmall,
                         color = cs.onSurfaceVariant,
                         modifier = Modifier.padding(vertical = 12.dp)
@@ -186,7 +231,7 @@ internal fun ScheduleTasksDialog(
                             ) {
                                 Checkbox(
                                     checked = item.done,
-                                    onCheckedChange = { store.save(item.copy(done = it)) }
+                                    onCheckedChange = { done -> manage { store.save(item.copy(done = done)) } }
                                 )
                                 Column(Modifier.weight(1f)) {
                                     Text(
@@ -201,13 +246,27 @@ internal fun ScheduleTasksDialog(
                                             item.due < today -> "已逾期 · ${item.due.shortLabel()}"
                                             else -> item.due.relativeLabel(today)
                                         },
-                                        item.course
+                                        item.clock?.toString().orEmpty(),
+                                        item.course,
+                                        item.source?.let { "课堂识别 · ${it.kind.label}" }.orEmpty()
                                     ).filter { it.isNotBlank() }.joinToString(" · ")
                                     Text(
                                         text = meta,
                                         style = MaterialTheme.typography.labelSmall,
                                         color = if (!item.done && item.due < today) cs.error else cs.onSurfaceVariant
                                     )
+                                }
+                                Box {
+                                    IconButton(onClick = { menuId = item.id }) {
+                                        Icon(Icons.Default.MoreVert, contentDescription = "管理待办")
+                                    }
+                                    DropdownMenu(expanded = menuId == item.id, onDismissRequest = { menuId = null }) {
+                                        DropdownMenuItem(text = { Text("编辑") }, onClick = { menuId = null; editing = item })
+                                        DropdownMenuItem(text = { Text(if (item.done) "恢复未完成" else "标记完成") },
+                                            onClick = { menuId = null; manage { store.save(item.copy(done = !item.done)) } })
+                                        DropdownMenuItem(text = { Text("删除", color = cs.error) },
+                                            onClick = { menuId = null; removing = item })
+                                    }
                                 }
                             }
                             HorizontalDivider(color = cs.outlineVariant.copy(alpha = 0.5f))
@@ -224,15 +283,24 @@ internal fun ScheduleTasksDialog(
             item = item,
             courseNames = courseNames,
             existing = existing,
+            onOpenNote = { noteId -> editing = null; onClose(); onOpenNoteById(noteId) },
             onClose = { editing = null },
             onSave = { saved ->
-                store.save(saved)
-                editing = null
+                manage { store.save(saved); editing = null }
             },
-            onRemove = {
-                store.remove(item)
-                editing = null
-            }
+            onRemove = { editing = null; removing = item }
+        )
+    }
+
+    removing?.let { item ->
+        KeJiAlertDialog(
+            onDismissRequest = { removing = null },
+            title = { Text("删除这条待办？", fontWeight = FontWeight.Bold) },
+            text = { Text(if (item.source == null) item.text else item.text + "\n只删除待办，不修改原课堂记录。") },
+            confirmButton = {
+                TextButton(onClick = { manage { store.remove(item); removing = null } }) { Text("删除", color = cs.error) }
+            },
+            dismissButton = { TextButton(onClick = { removing = null }) { Text("取消") } }
         )
     }
 }
@@ -242,6 +310,7 @@ private fun ScheduleTaskEditorDialog(
     item: Assignment,
     courseNames: List<String>,
     existing: Boolean,
+    onOpenNote: (String) -> Unit,
     onClose: () -> Unit,
     onSave: (Assignment) -> Unit,
     onRemove: () -> Unit
@@ -252,27 +321,14 @@ private fun ScheduleTaskEditorDialog(
     var course by remember { mutableStateOf(item.course) }
     var due by remember { mutableStateOf(item.due) }
     var expanded by remember { mutableStateOf(false) }
-    var confirmDelete by remember { mutableStateOf(false) }
-
-    if (confirmDelete) {
-        KeJiAlertDialog(
-            onDismissRequest = { confirmDelete = false },
-            title = { Text("删除这条待办？", fontWeight = FontWeight.Bold) },
-            text = { Text(item.text) },
-            confirmButton = {
-                TextButton(onClick = onRemove, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("删除", color = cs.error) }
-            },
-            dismissButton = {
-                TextButton(onClick = { confirmDelete = false }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
-            }
-        )
-    }
+    var clock by remember { mutableStateOf(item.clock) }
 
     KeJiAlertDialog(
         onDismissRequest = onClose,
         title = { Text(if (existing) "编辑待办" else "添加作业/考试待办", fontWeight = FontWeight.Bold) },
         text = {
-            Column(verticalArrangement = Arrangement.spacedBy(10.dp)) {
+            Column(modifier = Modifier.heightIn(max = 400.dp).verticalScroll(rememberScrollState()),
+                verticalArrangement = Arrangement.spacedBy(10.dp)) {
                 OutlinedTextField(
                     value = text,
                     onValueChange = { text = it.take(120) },
@@ -316,21 +372,40 @@ private fun ScheduleTaskEditorDialog(
                 ) {
                     Icon(Icons.Default.CalendarMonth, contentDescription = null, modifier = Modifier.size(16.dp))
                     Spacer(Modifier.width(6.dp))
-                    Text("截止日期：${due.shortLabel()} (${taskDayNames[due.dayOfWeek.value - 1]})")
+                    Text("日期：$due (${taskDayNames[due.dayOfWeek.value - 1]})")
+                }
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    OutlinedButton(onClick = {
+                        val selected = clock ?: LocalTime.of(12, 0)
+                        TimePickerDialog(context, { _, hour, minute -> clock = LocalTime.of(hour, minute) },
+                            selected.hour, selected.minute, true).show()
+                    }, modifier = Modifier.weight(1f)) {
+                        Text(clock?.let { "时间：$it" } ?: "添加时间（可选）")
+                    }
+                    if (clock != null) TextButton(onClick = { clock = null }) { Text("清除") }
+                }
+                item.source?.let { evidence ->
+                    val minute = evidence.timeSec / 60
+                    val second = (evidence.timeSec % 60).toString().padStart(2, '0')
+                    HorizontalDivider()
+                    val marker = if (evidence.timeSec > 0) " / $minute:$second" else ""
+                    Text("课堂原话 · ${evidence.lessonDay}$marker", style = MaterialTheme.typography.labelMedium)
+                    Text(evidence.transcript, style = MaterialTheme.typography.bodySmall)
+                    TextButton(onClick = { onOpenNote(evidence.noteId) }) { Text("打开对应课堂记录") }
                 }
             }
         },
         confirmButton = {
             Button(
                 enabled = text.trim().isNotEmpty(),
-                onClick = { onSave(item.copy(text = text.trim(), course = course, due = due)) },
+                onClick = { onSave(item.copy(text = text.trim(), course = course, due = due, clock = clock)) },
                 shape = RoundedCornerShape(KeJiRadius.Control)
             ) { Text("保存") }
         },
         dismissButton = {
             Row {
                 if (existing) {
-                    TextButton(onClick = { confirmDelete = true }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("删除", color = cs.error) }
+                    TextButton(onClick = onRemove, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("删除", color = cs.error) }
                 }
                 TextButton(onClick = onClose, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消") }
             }

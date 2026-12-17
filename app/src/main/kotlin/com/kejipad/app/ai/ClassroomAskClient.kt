@@ -30,6 +30,8 @@ import java.io.File
 import java.util.Locale
 import java.util.UUID
 import kotlin.coroutines.coroutineContext
+import com.kejipad.app.storage.BreakAudioRange
+import com.kejipad.app.storage.SCHEDULED_BREAK_CUE
 import kotlin.math.abs
 
 /**
@@ -39,6 +41,7 @@ internal object ClassroomAskClient {
 
     fun countEffectiveTranscriptChars(transcriptText: String): Int {
         return transcriptText
+            .replace(SCHEDULED_BREAK_CUE, "")
             .replace(Regex("""\[\d{1,3}:\d{2}]"""), "")
             .replace(Regex("""[\s\p{P}\p{S}]"""), "")
             .length
@@ -293,7 +296,8 @@ internal object ClassroomAskClient {
         onRecordDone: (suspend (Result<String>) -> Unit)? = null,
         checkpoint: java.io.File? = null,
         progress: suspend (String) -> Unit = {},
-        onlyRecord: Boolean = false, onlySummary: Boolean = false
+        onlyRecord: Boolean = false, onlySummary: Boolean = false,
+        nominateAcademicTaskEvidence: Boolean = false
     ): DeepSeekAndAsrClient.DualLectureOutput = withContext(Dispatchers.IO) {
         if (countEffectiveTranscriptChars(transcriptText) < 12) {
             val skipped = Result.failure<String>(IllegalArgumentException("有效转写过短，已保留原文"))
@@ -314,7 +318,8 @@ internal object ClassroomAskClient {
                     ocrNotesBlock = ocrNotesBlock, savedQaBlock = savedQaBlock)
                 val system = dual.sharedSystemPrompt + if (parts.size == 1) "" else
                     "\n这是连续课堂的第 ${i+1}/${parts.size} 段。仅整理本段内容，课件与问答仅用于印证相关内容，保留原始时间，不重复全课导言。"
-                val user = if (record) dual.recordUserPrompt else records.getOrNull(i)?.let {
+                val user = if (record) dual.recordUserPrompt + (if (nominateAcademicTaskEvidence) academicEvidenceInstruction else "")
+                else records.getOrNull(i)?.let {
                     AiPromptCatalog.attachRecordAnchorToSummaryUserPrompt(dual.summaryUserPrompt, splitAffairs(it).first)
                 } ?: dual.summaryUserPrompt
                 fun request() = executeSingleTurnSummaryCall(system,user,settings,if (record) 0.25 else 0.22)
@@ -329,6 +334,9 @@ internal object ClassroomAskClient {
         val summary = if (onlyRecord) Result.success("") else if (record.isFailure && parts.size > 1) Result.failure<String>(record.exceptionOrNull()!!) else generate(false)
         DeepSeekAndAsrClient.DualLectureOutput(summary,record)
     }
+
+    private const val academicEvidenceInstruction = """
+【本机课表待办证据】仅当老师确实宣布作业提交日期、考试日期、考试报名日期，或明确改期/取消时，在相应作业/考核事实下、事务块内独立一行输出 <!-- SCHEDULE_EVIDENCE: 逐字稿的一整个原句 -->。只复制当前段原逐字稿的完整句（不要摘取半句，不要改字、数字或相对日期，不要带时间戳），须在同句包含事项名称、指令与日期；取消可无日期。旧安排与明确改期/取消分别引用，按原顺序。学生提问/闲聊、课件/AI补充、假设例子、备考范围、无明确日期的普通事务不能标注；拿不准说话身份或无法逐字复制时省略。不要添加新的事务。"""
 
     suspend fun parseScheduleWithDeepSeek(
         rawTableText: String,
@@ -488,19 +496,24 @@ internal object ClassroomAskClient {
 
     fun formatTranscriptCompactForLlm(
         segments: List<TranscriptSegment>,
-        maxChars: Int = Int.MAX_VALUE
+        maxChars: Int = Int.MAX_VALUE,
+        breakRanges: List<BreakAudioRange> = emptyList()
     ): String {
         if (segments.isEmpty()) return ""
         val sb = StringBuilder()
         var lastBucketMinute = -1
+        var lastBreakCue = false
         for (seg in segments) {
             val clean = seg.text.trim()
             if (clean.isBlank()) continue
             val minute = seg.timeSec / 60
-            val piece = if (minute != lastBucketMinute) {
+            val inBreak = breakRanges.any { seg.timeSec in it }
+            val piece = if (minute != lastBucketMinute || inBreak != lastBreakCue) {
                 lastBucketMinute = minute
-                if (sb.isEmpty()) "[${formatSec(seg.timeSec)}] $clean"
-                else "\n[${formatSec(seg.timeSec)}] $clean"
+                lastBreakCue = inBreak
+                val cue = if (inBreak) "$SCHEDULED_BREAK_CUE " else ""
+                if (sb.isEmpty()) "[${formatSec(seg.timeSec)}] $cue$clean"
+                else "\n[${formatSec(seg.timeSec)}] $cue$clean"
             } else {
                 " $clean"
             }

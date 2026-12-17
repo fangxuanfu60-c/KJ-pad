@@ -193,7 +193,7 @@ object RecordedSpanMapper {
         slots: List<PeriodSlot>,
         currentWeek: Int,
         mergeEnabled: Boolean,
-        plannedStopAtMillis: Long,
+        scheduledClassEndAtMillis: Long,
         sessionStartWallMs: Long
     ): List<PeriodBoundaryAnchor> {
         if (slots.isEmpty() || (courseId.isBlank() && courseName.isBlank())) return emptyList()
@@ -224,6 +224,7 @@ object RecordedSpanMapper {
                 it.id != primaryCourse.id &&
                     it.dayOfWeek == primaryCourse.dayOfWeek &&
                     it.name.trim() == primaryCourse.name.trim() &&
+                    com.kejipad.app.model.CoursePromptPolicy.canShareRecording(primaryCourse, it, currentWeek) &&
                     it.isActiveInWeek(currentWeek) &&
                     !it.isSkippedInWeek(currentWeek)
             }.sortedBy { parseHhMmToMin(it.startTime) }
@@ -266,8 +267,8 @@ object RecordedSpanMapper {
                 }
                 val triggerMs = triggerCal.timeInMillis
                 val afterStart = triggerMs > sessionStartWallMs + 60_000L
-                val beforeStop = plannedStopAtMillis <= 0L || triggerMs < plannedStopAtMillis - 60_000L
-                if (afterStart && beforeStop && !anchors.containsKey(triggerMs)) {
+                val beforeClassEnd = scheduledClassEndAtMillis <= 0L || triggerMs < scheduledClassEndAtMillis - 60_000L
+                if (afterStart && beforeClassEnd && !anchors.containsKey(triggerMs)) {
                     anchors[triggerMs] = PeriodBoundaryAnchor(
                         periodLabel = slot.label.ifBlank { "第 ${slot.id} 节" },
                         startWallMillis = triggerMs

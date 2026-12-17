@@ -13,11 +13,13 @@ import com.kejipad.app.service.ClassRecordingService
 import com.kejipad.app.ui.PreClassAlertActivity
 
 /**
- * 仅限应用内部触发的课前闹钟与下课自动停录广播接收器（exported="false"）。
+ * 仅限应用内部触发的课程提醒与课间续录广播接收器（exported="false"）。
  */
 class InternalAlarmReceiver : BroadcastReceiver() {
 
     override fun onReceive(context: Context, intent: Intent) {
+        // A pending alarm from a previous app version must not stop a manually controlled recording.
+        if (intent.action == ClassAlarmScheduler.ACTION_LEGACY_AUTO_STOP_RECORDING) return
         AppRepository.ensureInitialized(context)
         when (intent.action) {
             ClassAlarmScheduler.ACTION_PRE_CLASS_ALERT -> {
@@ -30,14 +32,6 @@ class InternalAlarmReceiver : BroadcastReceiver() {
                     showPreClassAlert(context, courseId)
                 }
                 ClassAlarmScheduler.rescheduleAll(context)
-            }
-
-            ClassAlarmScheduler.ACTION_AUTO_STOP_RECORDING -> {
-                val state = com.kejipad.app.service.RecordingSessionManager.state.value
-                if (state.isRecording && state.plannedStopAtMillis > 0L &&
-                    System.currentTimeMillis() >= state.plannedStopAtMillis) {
-                    ClassRecordingService.stopAndProcess(context)
-                }
             }
 
             LectureReminderScheduler.ACTION -> LectureReminderScheduler.handle(context, intent)

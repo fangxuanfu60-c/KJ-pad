@@ -1,5 +1,6 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import androidx.activity.compose.BackHandler
 import androidx.compose.animation.AnimatedContent
 import androidx.compose.animation.core.tween
@@ -272,7 +273,7 @@ private fun TutorEmpty(subtitle: String, starters: List<String>, edit: (String) 
         horizontalAlignment = Alignment.CenterHorizontally, verticalArrangement = Arrangement.spacedBy(8.dp)
     ) {
         Surface(shape = RoundedCornerShape(10.dp), color = cs.primaryContainer) {
-            Icon(Icons.Default.AutoAwesome, null, Modifier.padding(10.dp).size(22.dp), tint = cs.primary)
+            Icon(KeJiAiGlyphs.Conversation, null, Modifier.padding(10.dp).size(22.dp), tint = cs.primary)
         }
         Text("今天想弄懂什么？", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
         Text(subtitle, style = MaterialTheme.typography.bodyMedium, color = cs.onSurfaceVariant)

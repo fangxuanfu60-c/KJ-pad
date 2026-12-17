@@ -79,6 +79,7 @@ import com.kejipad.app.ui.components.showSmart
 import com.kejipad.app.ui.components.showWeekMondayDatePicker
 import com.kejipad.app.ui.theme.KeJiLayout
 import com.kejipad.app.ui.theme.KeJiRadius
+import com.kejipad.app.ui.theme.TimetableLook
 import java.time.LocalDate
 import java.time.LocalTime
 import java.time.temporal.ChronoUnit
@@ -143,7 +144,7 @@ import kotlinx.coroutines.withContext
 import java.util.Locale
 import java.util.UUID
 
-private val DAY_NAMES = listOf("周一", "周二", "周三", "周四", "周五", "周六", "周日")
+private val DAY_NAMES = TimetableLook.weekDays
 private val NODE_HEIGHT: Dp = 60.dp
 
 @OptIn(ExperimentalLayoutApi::class)
@@ -181,6 +182,7 @@ fun ScheduleScreen(
         .collectAsState(com.kejipad.app.service.RecordingSessionManager.state.value.isRecording)
     var showTasksDialog by rememberSaveable { mutableStateOf(false) }
     val taskStore = remember(activeSemester.id) { ScheduleTaskStore(context, activeSemester.id) }
+    ObserveScheduleTaskStore(taskStore)
     val pendingTaskCount = taskStore.tasks.values.count { !it.done }
     LaunchedEffect(activeSemester.id) {
         selectedCourseId = ""
@@ -735,6 +737,10 @@ fun ScheduleScreen(
                 onSelectCourse = { c -> selectedCourseId = c.id },
                 onDismiss = { activeDetailSlotCourses = emptyList() },
                 onToggleAuto = { c -> AppRepository.updateCourse(context, c.copy(autoRecord = !c.autoRecord)) },
+                lecturePromptPresets = com.kejipad.app.model.PromptDefaults.allPresets(settings.customPromptPresets),
+                onChangeLecturePrompt = { presetId, onlyWeek ->
+                    AppRepository.setCourseLecturePrompt(context, activeSemester.id, activeCourse.id, presetId, onlyWeek)
+                },
                 onToggleSkipWeek = { c -> skipWeeksCourse = c },
                 onEdit = { c ->
                     activeDetailSlotCourses = emptyList()
@@ -761,7 +767,9 @@ fun ScheduleScreen(
                             teacher = c.teacher,
                             room = c.room,
                             endTime = c.endTime,
-                            scheduleDesc = "教师：${c.teacher} · 定时：${c.startTime}-${c.endTime}"
+                            promptSemesterId = activeSemester.id,
+                            promptWeek = displayWeek,
+                            scheduleDesc = "教师：${c.teacher} · 课表：${c.startTime}-${c.endTime}"
                         )
                         onOpenRecorder()
                     }
@@ -778,6 +786,7 @@ fun ScheduleScreen(
         ScheduleTasksDialog(
             store = taskStore,
             courseNames = (courses.map { it.name } + unscheduled.map { it.name }).distinct(),
+            onOpenNoteById = onOpenNoteById,
             onClose = { showTasksDialog = false }
         )
     }
@@ -1020,8 +1029,8 @@ private fun SingleNodeTimetableCard(
     val needleNodeOffset = remember(nowTime, effectiveSlots, nodeCount) {
         computeTimetableNeedleNodeOffset(nowTime, effectiveSlots.take(nodeCount))
     }
-    val axisDividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.4f)
-    val gridDividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.28f)
+    val axisDividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = TimetableLook.timeAxisGridAlpha)
+    val gridDividerColor = MaterialTheme.colorScheme.outlineVariant.copy(alpha = TimetableLook.gridAlpha)
 
     Surface(
         shape = RoundedCornerShape(KeJiRadius.Container),
@@ -1172,7 +1181,7 @@ private fun SingleNodeTimetableCard(
                             .weight(1f)
                             .fillMaxHeight()
                             .then(
-                                if (isTodayCol) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = 0.035f))
+                                if (isTodayCol) Modifier.background(MaterialTheme.colorScheme.primary.copy(alpha = TimetableLook.todayColumnAlpha))
                                 else Modifier
                             )
                     ) {
@@ -1239,11 +1248,8 @@ private fun SingleNodeTimetableCard(
                                     }
                                     .clickable(interactionSource = press, indication = null) { onSelectSlot(list, bounds) },
                                 shape = RoundedCornerShape(KeJiRadius.Card),
-                                color = accent.copy(alpha = when {
-                                    !activeWeek -> 0.045f
-                                    dark -> 0.22f
-                                    else -> 0.105f
-                                }).compositeOver(MaterialTheme.colorScheme.surface),
+                                color = accent.copy(alpha = TimetableLook.cardAlpha(dark, activeWeek))
+                                    .compositeOver(MaterialTheme.colorScheme.surface),
                                 border = BorderStroke(
                                     width = when {
                                         isSel -> 2.dp
@@ -1260,7 +1266,7 @@ private fun SingleNodeTimetableCard(
                                 Row(modifier = Modifier.fillMaxSize()) {
                                     Box(
                                         modifier = Modifier
-                                            .width(4.dp)
+                                            .width(TimetableLook.stripeDp.dp)
                                             .fillMaxHeight()
                                             .background(accent.copy(alpha = if (activeWeek) 1f else 0.35f))
                                     )
@@ -1557,6 +1563,8 @@ private fun CourseDetailDialog(
     onSelectCourse: (CourseItem) -> Unit,
     onDismiss: () -> Unit,
     onToggleAuto: (CourseItem) -> Unit,
+    lecturePromptPresets: List<com.kejipad.app.model.PromptPreset>,
+    onChangeLecturePrompt: (String?, Int?) -> Unit,
     onToggleSkipWeek: (CourseItem) -> Unit,
     onEdit: (CourseItem) -> Unit,
     onDelete: (CourseItem) -> Unit,
@@ -1667,6 +1675,14 @@ private fun CourseDetailDialog(
                             Text("自动定时录音", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.Medium)
                             Switch(checked = course.autoRecord, onCheckedChange = { onToggleAuto(course) })
                         }
+                        CourseLecturePromptSelector(
+                            courseId = course.id,
+                            week = currentWeek,
+                            recurringId = course.lecturePromptPresetId,
+                            overrideId = course.lecturePromptOverrides[currentWeek],
+                            presets = lecturePromptPresets,
+                            onSelect = onChangeLecturePrompt
+                        )
                         Row(
                             modifier = Modifier.fillMaxWidth(),
                             horizontalArrangement = Arrangement.SpaceBetween,

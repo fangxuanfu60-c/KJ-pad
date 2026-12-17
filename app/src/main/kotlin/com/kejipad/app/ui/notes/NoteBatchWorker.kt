@@ -45,7 +45,34 @@ class NoteBatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(
         fun hasBank() = Repo.loadStudyBankQuestions(ctx,sem.id).any { it.noteId == id }
         if (auto && hasBank()) return@withContext done("已有题库，已跳过")
         try {
-            if (step == DOCS || step == RECORD_ONLY || step == SUMMARY_ONLY) {
+            if (step == DERIVE) {
+                val modeAndChoice = inputData.getString("turn").orEmpty()
+                val mode = modeAndChoice.substringBefore('|')
+                if (mode !in setOf("record", "outline", "both")) return@withContext failed("未选择另存内容")
+                val choice = modeAndChoice.substringAfter('|', "")
+                val snapshot = DerivedLecture.resolve(note, choice, settings)
+                    ?: return@withContext failed("模板不可用，请重新选择")
+                val resultId = "derived_${this@NoteBatchWorker.id}"
+                if (sem.notes.any { it.id == resultId && it.derivedFromNoteId == note.id })
+                    return@withContext done("已另存新笔记")
+                val raw = AI.formatTranscriptCompactForLlm(note.transcript)
+                if (com.kejipad.app.ai.ClassroomAskClient.countEffectiveTranscriptChars(raw) < 12)
+                    return@withContext failed("没有足够的原逐字稿，未创建新笔记")
+                val keywords = sem.courses.singleOrNull { it.id == note.scheduleCourseId }?.keywords.orEmpty()
+                val checkpoint = java.io.File(ctx.cacheDir, resultId)
+                val output = AI.generateDualLectureDocuments(note.courseName, keywords, raw, note.anchors,
+                    snapshot.applyTo(settings), checkpoint = checkpoint, progress = { reportLecture(it, raw.length > 10000) },
+                    onlyRecord = mode == "record", onlySummary = mode == "outline")
+                val derived = DerivedLecture.create(note, resultId, snapshot,
+                    record = if (mode == "outline") "" else output.recordResult.getOrThrow(),
+                    summary = if (mode == "record") "" else output.summaryResult.getOrThrow(),
+                    savedAtMillis = System.currentTimeMillis(), mode = mode)
+                kotlinx.coroutines.currentCoroutineContext().ensureActive()
+                if (!Repo.saveDerivedLecture(ctx, sem.id, note, derived))
+                    return@withContext failed("原笔记已变化，未另存")
+                checkpoint.deleteRecursively()
+                done("已另存新笔记：${snapshot.presetName.ifBlank { "原模板" }}")
+            } else if (step == DOCS || step == RECORD_ONLY || step == SUMMARY_ONLY) {
                 val raw = AI.formatTranscriptCompactForLlm(note.transcript)
                     .ifBlank { note.lectureRecordMarkdown }.ifBlank { note.summaryMarkdown }
                 if (com.kejipad.app.ai.ClassroomAskClient.countEffectiveTranscriptChars(raw) < 12)
@@ -58,7 +85,8 @@ class NoteBatchWorker(ctx: Context, params: WorkerParameters) : CoroutineWorker(
                 val ocr = AI.formatSlidesOcrBlock(slides)
                 if (raw.isBlank() && ocr.isBlank()) return@withContext failed("请先转写录音")
                 setProgress(workDataOf("updated" to System.currentTimeMillis(),"phase" to "生成记录和讲义"))
-                val pair = AI.generateDualLectureDocuments(note.courseName, kw, raw, note.anchors, settings, ocr,
+                val contentSettings = com.kejipad.app.model.CoursePromptPolicy.forNote(settings, sem, note)
+                val pair = AI.generateDualLectureDocuments(note.courseName, kw, raw, note.anchors, contentSettings, ocr,
                 savedQaBlock = com.kejipad.app.model.savedAnswers(note, settings),
                 checkpoint = dir, progress = { reportLecture(it,raw.length > 10000) },
                 onlyRecord = step == RECORD_ONLY, onlySummary = step == SUMMARY_ONLY)

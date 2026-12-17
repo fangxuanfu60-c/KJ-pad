@@ -96,8 +96,8 @@ class AiPromptCatalogTest {
     }
 
     @Test
-    fun textbookIsOnlyBuiltInAndIncludesStudyQuestions() {
-        val preset = PromptDefaults.BUILT_IN_PRESETS.single()
+    fun textbookRemainsDefaultBuiltInAndIncludesStudyQuestions() {
+        val preset = PromptDefaults.BUILT_IN_PRESETS.single { it.id == "default" }
         assertEquals("default", preset.id)
         assertTrue(preset.studyQuestionPrompt.contains("大学教材课后习题"))
         assertTrue(preset.recordPrompt.contains("本讲知识架构"))
@@ -141,7 +141,7 @@ class AiPromptCatalogTest {
         val defaultSettings = AppSettings(
             summaryPrompt = PromptDefaults.DEFAULT_SUMMARY_PROMPT
         )
-        val cramPreset = PromptDefaults.BUILT_IN_PRESETS.single().copy(summaryPrompt = "考前冲刺偏好")
+        val cramPreset = PromptDefaults.BUILT_IN_PRESETS.single { it.id == "default" }.copy(summaryPrompt = "考前冲刺偏好")
         val cramSettings = AppSettings(
             activePromptPresetId = cramPreset.id,
             summaryPrompt = cramPreset.summaryPrompt
@@ -169,7 +169,7 @@ class AiPromptCatalogTest {
         assertTrue(defUser.contains("<LECTURE_ANCHORS>"))
         assertTrue(defUser.contains("<CURRENT_LECTURE_TRANSCRIPT>"))
         assertTrue(cramSys.contains("考前冲刺偏好"))
-        val stemPreset = PromptDefaults.BUILT_IN_PRESETS.single().copy(summaryPrompt = "推导细节")
+        val stemPreset = PromptDefaults.BUILT_IN_PRESETS.single { it.id == "default" }.copy(summaryPrompt = "推导细节")
         val (stemSys, _) = AiPromptCatalog.buildLectureSummaryPrompts(
             courseName = "生态学",
             keywords = "生态位",
@@ -330,11 +330,53 @@ class AiPromptCatalogTest {
         assertTrue(allInvalid.isFailure)
     }
 
+    @Test
+    fun chapterLecturePresetIsSelectableButDoesNotChangeExistingPromptSettings() {
+        val default = PromptDefaults.BUILT_IN_PRESETS.single { it.id == "default" }
+        val chapter = PromptDefaults.allPresets(emptyList()).single { it.name == "分章讲义" }
+        val clean = AppSettings()
+        assertEquals(default.id, clean.activePromptPresetId)
+        assertEquals(default.summaryPrompt, clean.summaryPrompt)
+        assertEquals(default.recordPrompt, clean.recordPrompt)
+        assertTrue(chapter.builtIn)
+        assertEquals(default.companionPrompt, chapter.companionPrompt)
+        assertEquals(default.floatingPrompt, chapter.floatingPrompt)
+        assertEquals(default.studyQuestionPrompt, chapter.studyQuestionPrompt)
+        val custom = default.copy(id = "test_custom", name = "虚构测试方案", summaryPrompt = "保留我的虚构方案", builtIn = false)
+        val saved = clean.copy(activePromptPresetId = custom.id, summaryPrompt = custom.summaryPrompt, customPromptPresets = listOf(custom))
+        assertEquals(saved, PromptDefaults.migratePromptSettings(saved))
+        assertTrue(PromptDefaults.allPresets(saved.customPromptPresets).contains(custom))
+        val legacyCollision = custom.copy(id = chapter.id)
+        assertEquals(legacyCollision, PromptDefaults.allPresets(listOf(legacyCollision)).single { it.id == chapter.id })
+    }
+
+    @Test
+    fun selectedChapterPresetReachesBothActualGenerationPrompts() {
+        val chapter = PromptDefaults.allPresets(emptyList()).single { it.name == "分章讲义" }
+        val selected = AppSettings(activePromptPresetId = chapter.id,
+            recordPrompt = chapter.recordPrompt, summaryPrompt = chapter.summaryPrompt)
+        assertEquals(selected, PromptDefaults.migratePromptSettings(selected))
+        val dual = AiPromptCatalog.buildSharedDualLecturePrompts(
+            "虚构物理课", "虚构参数甲", "",
+            "[01:10] 原来是假设甲。[04:15] 纠正为假设乙。", selected
+        )
+        assertTrue(dual.recordUserPrompt.contains("预计课间只供参考"))
+        assertTrue(dual.recordUserPrompt.contains("原文有题目、提交方式、期限、时间或地点才写"))
+        assertTrue(dual.recordUserPrompt.contains("不要推测说话者"))
+        assertTrue(dual.summaryUserPrompt.contains("按知识主题组织章节"))
+        assertTrue(dual.summaryUserPrompt.contains("教师明确修正的说法优先"))
+        assertTrue(dual.summaryUserPrompt.contains("不补造页码、来源或未见章节"))
+        assertTrue(dual.sharedSystemPrompt.contains("[04:15]"))
+        assertFalse(dual.summaryUserPrompt.contains("{{course}}"))
+        val defaults = AiPromptCatalog.buildSharedDualLecturePrompts("虚构物理课", "", "", "", AppSettings())
+        assertFalse(defaults.summaryUserPrompt.contains("按知识主题组织章节，不按录音切片罗列"))
+    }
+
     // ==================== 设置 v2 迁移 ====================
 
     @Test
     fun v1PromptSettingsMigrateSafelyWhilePreservingUserCustomizationsAndIdempotency() {
-        val saved = PromptDefaults.BUILT_IN_PRESETS.single().copy(id = "mine", builtIn = false, studyQuestionPrompt = "自定义命题")
+        val saved = PromptDefaults.BUILT_IN_PRESETS.single { it.id == "default" }.copy(id = "mine", builtIn = false, studyQuestionPrompt = "自定义命题")
         for (version in 1..3) {
             val old = AppSettings(promptCatalogVersion = version, summaryPrompt = "手写总结",
                 activePromptPresetId = "exam_cram", customPromptPresets = listOf(saved))
@@ -456,16 +498,16 @@ class AiPromptCatalogTest {
     fun buildConciseNoteTitleReplacesGenericAndMergedSuffixesWithTopicPhrase() {
         val mergedTitle = AiPromptCatalog.buildConciseNoteTitle(
             week = 15,
-            courseName = "区域分析与规划",
+            courseName = "拟例课02",
             summaryMarkdown = "# 一、城镇化空间格局\n\n**核心结论：** 极化与扩散并存。",
-            existingTitle = "第 15 周 · 区域分析与规划 课堂笔记（含2段合并）"
+            existingTitle = "第 15 周 · 拟例课02 课堂笔记（含2段合并）"
         )
-        assertEquals("第 15 周 · 区域分析与规划「城镇化空间格局」", mergedTitle)
+        assertEquals("第 15 周 · 拟例课02「城镇化空间格局」", mergedTitle)
 
         // 用户手动改过且非默认模板的标题不被覆盖
         val customTitle = AiPromptCatalog.buildConciseNoteTitle(
             week = 15,
-            courseName = "区域分析与规划",
+            courseName = "拟例课02",
             summaryMarkdown = "# 一、城镇化空间格局",
             existingTitle = "期末重点精讲专题"
         )
@@ -517,7 +559,7 @@ class AiPromptCatalogTest {
 
 
         val defaultDual = AiPromptCatalog.buildSharedDualLecturePrompts(
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             keywords = "地类认定",
             anchorsBlock = "无",
             transcriptText = "[00:10] 地类认定规则。",
@@ -531,7 +573,7 @@ class AiPromptCatalogTest {
         assertTrue(defaultDual.summaryUserPrompt.contains("不设置固定字数上限"))
 
         val (singleRecSys, _) = AiPromptCatalog.buildLectureRecordPrompts(
-            courseName = "土地资源学",
+            courseName = "拟例课04",
             keywords = "地类认定",
             anchorsBlock = "无",
             transcriptText = "[00:10] 下周交3000字调研报告。",

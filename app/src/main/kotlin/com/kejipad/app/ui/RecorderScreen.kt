@@ -1,5 +1,6 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import com.kejipad.app.ui.theme.onTint
 import com.kejipad.app.ui.theme.keJiColors
 import android.Manifest
@@ -64,7 +65,6 @@ import androidx.compose.material.icons.automirrored.filled.HelpOutline
 import androidx.compose.material.icons.automirrored.filled.Send
 import androidx.compose.material.icons.filled.Add
 import androidx.compose.material.icons.filled.AddPhotoAlternate
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.BookmarkAdd
 import androidx.compose.material.icons.filled.Bolt
 import androidx.compose.material.icons.filled.CameraAlt
@@ -178,6 +178,7 @@ import com.kejipad.app.ui.components.SlideAttachmentsStrip
 import com.kejipad.app.ui.components.showSmart
 import com.kejipad.app.ui.theme.courseAccentColor
 import com.kejipad.app.ui.theme.KeJiLayout
+import com.kejipad.app.ui.theme.LocalKeJiUnobscuredWindowHeight
 import com.kejipad.app.ui.theme.KeJiRadius
 import kotlinx.coroutines.Dispatchers
 import kotlinx.coroutines.delay
@@ -237,6 +238,14 @@ fun RecorderScreen(
             "__FREE__" -> null
             else -> courses.find { it.id == manualSelectedCourseId } ?: autoMatchedCourse
         }
+    }
+
+    val focusTitle = remember(settings, courses, selectedCourseForStart?.id, effectiveWeek,
+        recState.isRecording, recState.lecturePromptSnapshot) {
+        com.kejipad.app.model.CoursePromptPolicy.focusTitle(
+            settings, courses, selectedCourseForStart?.id, effectiveWeek,
+            recState.isRecording, recState.lecturePromptSnapshot
+        )
     }
 
     fun startRecordingForSelectedCourse() {
@@ -665,7 +674,7 @@ fun RecorderScreen(
         }
     }
     BoxWithConstraints(modifier = Modifier.fillMaxSize()) {
-        val isWide = maxWidth >= KeJiLayout.WideContentMin
+        val isWide = KeJiLayout.useRecorderSplit(maxWidth, LocalKeJiUnobscuredWindowHeight.current ?: maxHeight)
         LaunchedEffect(isWide) {
             if (isWide && leftTabMode == 2) {
                 leftTabMode = 0
@@ -685,6 +694,7 @@ fun RecorderScreen(
                     courses = courses,
                     autoMatchedCourse = autoMatchedCourse,
                     selectedCourseForStart = selectedCourseForStart,
+                    focusTitle = focusTitle,
                     manualSelectedCourseId = manualSelectedCourseId,
                     preflightMergedEndTime = preflightMergedEndTime,
                     onSelectPreflightCourse = { manualSelectedCourseId = it },
@@ -810,6 +820,7 @@ fun RecorderScreen(
                 courses = courses,
                 autoMatchedCourse = autoMatchedCourse,
                 selectedCourseForStart = selectedCourseForStart,
+                focusTitle = focusTitle,
                 manualSelectedCourseId = manualSelectedCourseId,
                 preflightMergedEndTime = preflightMergedEndTime,
                 onSelectPreflightCourse = { manualSelectedCourseId = it },
@@ -1072,6 +1083,7 @@ private fun RecorderMainCard(
     courses: List<CourseItem>,
     autoMatchedCourse: CourseItem?,
     selectedCourseForStart: CourseItem?,
+    focusTitle: String,
     manualSelectedCourseId: String?,
     preflightMergedEndTime: String,
     onSelectPreflightCourse: (String?) -> Unit,
@@ -1284,7 +1296,7 @@ private fun RecorderMainCard(
                                 DropdownMenuItem(
                                     text = {
                                         Text(
-                                            text = "课堂自由录音（不设自动停录）",
+                                            text = "课堂自由录音",
                                             fontWeight = if (manualSelectedCourseId == "__FREE__") FontWeight.Bold else FontWeight.Normal
                                         )
                                     },
@@ -1435,7 +1447,7 @@ private fun RecorderMainCard(
                             horizontalArrangement = Arrangement.spacedBy(3.dp)
                         ) {
                             Icon(
-                                Icons.Default.AutoAwesome,
+                                KeJiAiGlyphs.Listening,
                                 contentDescription = null,
                                 modifier = Modifier.size(13.dp),
                                 tint = if (recState.liveTranscriptActive) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurfaceVariant
@@ -1449,6 +1461,18 @@ private fun RecorderMainCard(
                         }
                     }
                 }
+            }
+
+            val currentScheduledBreak = if (recState.isRecording && !recState.isPaused)
+                recState.scheduledBreaks.firstOrNull { it.containsWallTime(recState.wallNowMillis) } else null
+            if (currentScheduledBreak != null) {
+                val clockLabel = com.kejipad.app.storage.ScheduledBreakContext.clockLabel(currentScheduledBreak, recState.recordingClockZone)
+                Text(
+                    text = "预计课间 $clockLabel · 照常录音和转写，AI 整理时降低闲聊权重",
+                    style = MaterialTheme.typography.labelMedium,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                    modifier = Modifier.padding(vertical = 4.dp)
+                )
             }
 
             androidx.compose.animation.AnimatedVisibility(
@@ -1553,9 +1577,9 @@ private fun RecorderMainCard(
                                 Column(modifier = Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(2.dp)) {
                                     Text(
                                         text = if (selectedCourseForStart != null) {
-                                            "预计录至 ${preflightMergedEndTime.ifBlank { selectedCourseForStart.endTime }} · 点上方课程名可手动切换"
+                                            "课表至 ${preflightMergedEndTime.ifBlank { selectedCourseForStart.endTime }} · 录音手动结束"
                                         } else {
-                                            "自由录音模式 · 不设自动停录，点上方可归属课表"
+                                            "自由录音 · 手动结束，点上方可归属课表"
                                         },
                                         style = MaterialTheme.typography.labelMedium,
                                         color = MaterialTheme.colorScheme.onSurface,
@@ -1788,8 +1812,11 @@ private fun RecorderMainCard(
                                     modifier = Modifier.weight(1f).padding(end = 8.dp)
                                 )
                                 Text(
-                                    text = if (recState.plannedStopAtMillis == 0L) "$realSizeText · 手动结束"
-                                        else "$realSizeText · 剩余 ${formatHhMmSs(remain)}",
+                                    text = when {
+                                        recState.scheduledClassEndAtMillis == 0L -> "$realSizeText · 手动结束"
+                                        remain > 0 -> "$realSizeText · 距课表下课 ${formatHhMmSs(remain)}"
+                                        else -> "$realSizeText · 已到课表下课时间"
+                                    },
                                     style = MaterialTheme.typography.labelSmall,
                                     fontFamily = FontFamily.Monospace,
                                     color = MaterialTheme.colorScheme.onSurfaceVariant,
@@ -1799,7 +1826,7 @@ private fun RecorderMainCard(
                         }
                     }
 
-                    if (recState.isRecording && recState.plannedStopAtMillis > 0L) {
+                    if (recState.isRecording && recState.scheduledClassEndAtMillis > 0L) {
                         val remain = RecordingSessionManager.computeRemainingSeconds(recState)
                         val total = (recState.elapsedSec + remain).coerceAtLeast(1)
                         val progressFraction = (recState.elapsedSec.toFloat() / total.toFloat()).coerceIn(0f, 1f)
@@ -2182,12 +2209,14 @@ private fun RecorderMainCard(
                                             )
                                         }
                                         Text(
-                                            text = "这节课，想弄懂什么？",
+                                            text = focusTitle,
                                             style = MaterialTheme.typography.titleSmall,
                                             fontWeight = FontWeight.Bold
                                         )
                                         Text(
-                                            text = if (enableWebSearch) {
+                                            text = if (focusTitle != com.kejipad.app.model.CoursePromptPolicy.CLASSROOM_FOCUS_TITLE) {
+                                                "可以先留空，录音不受影响。"
+                                            } else if (enableWebSearch) {
                                                 "已开启联网搜索，可核查课外概念、公式或参考文献。"
                                             } else {
                                                 "输入疑问，点击右侧实录「❝ 引用」追问，或点左下「＋」拍题。"
@@ -3008,7 +3037,7 @@ private fun LiveFeedAndAnchorsCard(
                             ) {
                                 Box(contentAlignment = Alignment.Center) {
                                     Icon(
-                                        imageVector = if (recState.isRecording) Icons.Default.Mic else Icons.Default.AutoAwesome,
+                                        imageVector = if (recState.isRecording) Icons.Default.Mic else KeJiAiGlyphs.Conversation,
                                         contentDescription = null,
                                         modifier = Modifier.size(18.dp),
                                         tint = MaterialTheme.colorScheme.primary

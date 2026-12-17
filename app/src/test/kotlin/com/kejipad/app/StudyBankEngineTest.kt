@@ -195,7 +195,7 @@ class StudyBankEngineTest {
         assertEquals(1, fallback.size)
         assertEquals(StudyQuestionType.CLOZE, fallback[0].questionType)
         assertTrue(fallback[0].isLocalFallback)
-        assertNotNull(fallback[0].matchedSec)
+        assertNull(fallback[0].matchedSec) // The whole quote does not occur in one transcript segment.
 
         val today = LocalDate.of(2026, 12, 13)
         val (lvlForgot, dueForgot) = StudySpacing.nextReview(2, StudyRating.FORGOT, today)

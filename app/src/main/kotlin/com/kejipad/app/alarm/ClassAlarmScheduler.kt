@@ -9,6 +9,7 @@ import com.kejipad.app.MainActivity
 import com.kejipad.app.data.AppRepository
 import com.kejipad.app.model.BookmarkAnchor
 import com.kejipad.app.model.CourseItem
+import com.kejipad.app.model.CoursePromptPolicy
 import com.kejipad.app.model.RecordedSpan
 import com.kejipad.app.model.UpcomingCourseInfo
 import java.text.SimpleDateFormat
@@ -19,7 +20,7 @@ import java.util.Locale
 object ClassAlarmScheduler {
 
     const val ACTION_PRE_CLASS_ALERT = "com.kejipad.app.ACTION_PRE_CLASS_ALERT"
-    const val ACTION_AUTO_STOP_RECORDING = "com.kejipad.app.ACTION_AUTO_STOP_RECORDING"
+    internal const val ACTION_LEGACY_AUTO_STOP_RECORDING = "com.kejipad.app.ACTION_AUTO_STOP_RECORDING"
     const val ACTION_AUTO_RESUME_RECORDING = "com.kejipad.app.ACTION_AUTO_RESUME_RECORDING"
     const val ACTION_DAILY_WEEK_SYNC = "com.kejipad.app.ACTION_DAILY_WEEK_SYNC"
     const val EXTRA_COURSE_ID = "extra_course_id"
@@ -172,11 +173,29 @@ object ClassAlarmScheduler {
         return holidayDates.contains(dateStr)
     }
 
-    fun isConsecutiveContinuation(
+    // A pre-class alarm can open the microphone. Template choices must not affect its scheduling.
+    internal fun isConsecutiveContinuation(
         course: CourseItem,
         allCourses: List<CourseItem>,
         currentWeek: Int,
         mergeEnabled: Boolean
+    ): Boolean = hasConsecutivePredecessor(course, allCourses, currentWeek, mergeEnabled) { true }
+
+    internal fun isMergedContentContinuation(
+        course: CourseItem,
+        allCourses: List<CourseItem>,
+        currentWeek: Int,
+        mergeEnabled: Boolean
+    ): Boolean = hasConsecutivePredecessor(course, allCourses, currentWeek, mergeEnabled) { previous ->
+        CoursePromptPolicy.canShareRecording(course, previous, currentWeek)
+    }
+
+    private inline fun hasConsecutivePredecessor(
+        course: CourseItem,
+        allCourses: List<CourseItem>,
+        currentWeek: Int,
+        mergeEnabled: Boolean,
+        includePredecessor: (CourseItem) -> Boolean
     ): Boolean {
         if (!mergeEnabled) return false
         val myStart = parseHhMmToMin(course.startTime)
@@ -186,6 +205,7 @@ object ClassAlarmScheduler {
                 other.autoRecord &&
                 other.dayOfWeek == course.dayOfWeek &&
                 other.name.trim() == myName &&
+                includePredecessor(other) &&
                 other.isActiveInWeek(currentWeek) &&
                 !other.isSkippedInWeek(currentWeek) &&
                 parseHhMmToMin(other.startTime) < myStart &&
@@ -205,6 +225,7 @@ object ClassAlarmScheduler {
             .filter {
                 it.dayOfWeek == course.dayOfWeek &&
                     it.name.trim() == myName &&
+                    CoursePromptPolicy.canShareRecording(course, it, currentWeek) &&
                     it.isActiveInWeek(currentWeek) &&
                     !it.isSkippedInWeek(currentWeek)
             }
@@ -239,6 +260,7 @@ object ClassAlarmScheduler {
             .filter {
                 it.dayOfWeek == course.dayOfWeek &&
                     it.name.trim() == myName &&
+                    CoursePromptPolicy.canShareRecording(course, it, currentWeek) &&
                     it.isActiveInWeek(currentWeek) &&
                     !it.isSkippedInWeek(currentWeek)
             }
@@ -345,24 +367,10 @@ object ClassAlarmScheduler {
         scheduleExactSafe(context, alarmManager, triggerAt, pi)
     }
 
-    fun scheduleAutoStop(context: Context, stopAtMillis: Long) {
+    fun cancelLegacyAutoStop(context: Context) {
         val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
         val intent = Intent(context, InternalAlarmReceiver::class.java).apply {
-            action = ACTION_AUTO_STOP_RECORDING
-        }
-        val pi = PendingIntent.getBroadcast(
-            context,
-            AUTO_STOP_REQ_CODE,
-            intent,
-            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
-        )
-        scheduleExactSafe(context, alarmManager, stopAtMillis, pi)
-    }
-
-    fun cancelAutoStop(context: Context) {
-        val alarmManager = context.getSystemService(Context.ALARM_SERVICE) as AlarmManager
-        val intent = Intent(context, InternalAlarmReceiver::class.java).apply {
-            action = ACTION_AUTO_STOP_RECORDING
+            action = ACTION_LEGACY_AUTO_STOP_RECORDING
         }
         val pi = PendingIntent.getBroadcast(
             context,
@@ -578,66 +586,6 @@ object ClassAlarmScheduler {
             cal.add(Calendar.WEEK_OF_YEAR, 1)
         }
         return cal.timeInMillis
-    }
-
-    fun computeCourseEndMillis(endTime: String): Long {
-        val parts = endTime.split(":")
-        val hour = parts.getOrNull(0)?.toIntOrNull() ?: 9
-        val minute = parts.getOrNull(1)?.toIntOrNull() ?: 40
-        val now = System.currentTimeMillis()
-        val cal = Calendar.getInstance().apply {
-            timeInMillis = now
-            set(Calendar.HOUR_OF_DAY, hour)
-            set(Calendar.MINUTE, minute)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        return if (cal.timeInMillis > now + 60_000L) {
-            cal.timeInMillis
-        } else {
-            now + 45 * 60_000L
-        }
-    }
-
-    /**
-     * 下课拖堂宽限延录计算：在基础下课时间上顺延 [graceMinutes] 分钟，
-     * 若当天紧接着有下一节本周活跃课程，则硬截断在下一节上课前 [bufferBeforeNextMin] 分钟。
-     */
-    fun computeAutoStopWithOvertimeGraceMillis(
-        baseStopAtMillis: Long,
-        graceMinutes: Int,
-        currentDayOfWeek: Int?,
-        allCourses: List<CourseItem>,
-        currentWeek: Int,
-        excludeCourseId: String = "",
-        bufferBeforeNextMin: Int = 2
-    ): Long {
-        val safeGrace = graceMinutes.coerceIn(0, 15)
-        if (safeGrace <= 0) return baseStopAtMillis
-        val desiredStopAt = baseStopAtMillis + safeGrace * 60_000L
-        val dayIdx = currentDayOfWeek ?: return desiredStopAt
-        val baseCal = Calendar.getInstance().apply {
-            timeInMillis = baseStopAtMillis
-            set(Calendar.HOUR_OF_DAY, 0)
-            set(Calendar.MINUTE, 0)
-            set(Calendar.SECOND, 0)
-            set(Calendar.MILLISECOND, 0)
-        }
-        val dayMidnightMs = baseCal.timeInMillis
-        val nextStartMs = allCourses
-            .asSequence()
-            .filter {
-                it.id != excludeCourseId &&
-                    it.dayOfWeek == dayIdx &&
-                    it.isActiveInWeek(currentWeek) &&
-                    !it.isSkippedInWeek(currentWeek)
-            }
-            .map { dayMidnightMs + parseHhMmToMin(it.startTime) * 60_000L }
-            .filter { it >= baseStopAtMillis }
-            .minOrNull()
-            ?: return desiredStopAt
-        val hardCap = (nextStartMs - bufferBeforeNextMin * 60_000L).coerceAtLeast(baseStopAtMillis)
-        return minOf(desiredStopAt, hardCap)
     }
 
     internal fun scheduleExactSafe(

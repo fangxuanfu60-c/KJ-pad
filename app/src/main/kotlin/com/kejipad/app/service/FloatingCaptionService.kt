@@ -4,21 +4,31 @@ import android.annotation.SuppressLint
 import android.app.Service
 import android.content.Context
 import android.content.Intent
+import android.content.res.Configuration
 import android.graphics.Color
 import android.graphics.PixelFormat
+import android.graphics.Typeface
 import android.graphics.drawable.GradientDrawable
+import android.graphics.drawable.StateListDrawable
+import android.os.Build
 import android.os.IBinder
 import android.provider.Settings
 import android.text.TextUtils
+import android.util.DisplayMetrics
 import android.util.TypedValue
 import android.view.Gravity
 import android.view.MotionEvent
 import android.view.View
+import android.view.ViewConfiguration
+import android.view.WindowInsets
 import android.view.WindowManager
+import android.widget.FrameLayout
 import android.widget.LinearLayout
+import android.widget.ScrollView
 import android.widget.TextView
 import android.widget.Toast
 import com.kejipad.app.MainActivity
+import com.kejipad.app.data.AppRepository
 import com.kejipad.app.model.LiveFeedItem
 import com.kejipad.app.model.LiveFeedType
 import kotlinx.coroutines.CoroutineScope
@@ -28,411 +38,424 @@ import kotlinx.coroutines.cancel
 import kotlinx.coroutines.flow.collectLatest
 import kotlinx.coroutines.launch
 import java.util.Locale
-import kotlin.math.abs
+import kotlin.math.roundToInt
 
-/**
- * 应用外极简迷你悬浮提词窗服务：
- * 1) 平时仅保留顶部极简控制条与 2~3 行实录，讲课过渡设问不弹框打扰；
- * 2) 仅在近期（<=45秒且老师尚未继续讲满2句）真互动提问时短时显示提示条，支持一键×关闭；
- * 3) 随时点击「⚡问AI」可基于最近几句实录就地召唤 DeepSeek V4.1 给出 3 行精炼结论。
- */
+/** A user-toggled overlay for the app's own captions; no recording commands or other app content. */
 class FloatingCaptionService : Service() {
-
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.Main)
+    private lateinit var ui: Context
     private lateinit var windowManager: WindowManager
-    private var rootView: LinearLayout? = null
+    private lateinit var palette: OverlayPalette
+    private val tintBindings = mutableListOf<(OverlayPalette) -> Unit>()
+    private var rootView: FrameLayout? = null
     private var params: WindowManager.LayoutParams? = null
-
-    private var collapsedPill: LinearLayout? = null
-    private var expandedCard: LinearLayout? = null
-    private var pillDotView: View? = null
-    private var pillTextView: TextView? = null
+    private var collapsed: FrameLayout? = null
+    private var pillSurface: LinearLayout? = null
+    private var expanded: BoundedCard? = null
+    private var pillDot: View? = null
+    private var pillLabel: TextView? = null
+    private var pillTimer: TextView? = null
+    private var headerDot: View? = null
+    private var headerLabel: TextView? = null
     private var cardHeaderTime: TextView? = null
+    private var aiButton: View? = null
+    private var starButton: View? = null
     private var questionBanner: LinearLayout? = null
     private var questionTextView: TextView? = null
     private var aiResultBox: LinearLayout? = null
     private var aiStatusView: TextView? = null
     private var aiTextView: TextView? = null
     private var captionView: TextView? = null
-
     private var isExpanded = false
+    private var currentStatus = OverlayStatus.IDLE
     private var currentActiveQuestion: LiveFeedItem? = null
     private var dismissedQuestionId: String? = null
-    private var snapAnimator: android.animation.ValueAnimator? = null
+    private var safe = OverlayFrame(0, 0, 1, 1)
+    private var geometry = OverlayGeometry(1, 1, 1, 1)
+    private var placement = OverlayPlacement(OverlayDock.RIGHT, 0.62f)
+    private var dragging = false
 
     override fun onBind(intent: Intent?): IBinder? = null
 
     override fun onCreate() {
         super.onCreate()
-        if (!Settings.canDrawOverlays(this)) {
-            stopSelf()
-            return
-        }
-        windowManager = getSystemService(Context.WINDOW_SERVICE) as WindowManager
-        buildOverlayUi()
+        if (!Settings.canDrawOverlays(this)) { stopSelf(); return }
+        ui = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            createWindowContext(WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY, null)
+        } else this
+        windowManager = ui.getSystemService(WindowManager::class.java)
+        palette = currentPalette()
+        if (!buildOverlayUi()) { stopSelf(); return }
         RecordingSessionManager.setFloatingCaptionActive(true)
         observeSession()
+        scope.launch {
+            AppRepository.settings.collectLatest { applyPalette() }
+        }
+    }
+
+    override fun onConfigurationChanged(newConfig: Configuration) {
+        super.onConfigurationChanged(newConfig)
+        if (rootView != null) {
+            applyPalette()
+            rootView?.post { updateWindowGeometry() }
+        }
     }
 
     override fun onStartCommand(intent: Intent?, flags: Int, startId: Int): Int {
         when (intent?.action) {
             ACTION_STOP -> stopSelf()
-            ACTION_TOGGLE_EXPAND -> {
-                isExpanded = !isExpanded
-                applyExpandState()
-            }
+            ACTION_TOGGLE_EXPAND -> showExpanded(!isExpanded)
         }
         return START_NOT_STICKY
     }
 
-    @SuppressLint("ClickableViewAccessibility")
-    private fun buildOverlayUi() {
-        val container = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            gravity = Gravity.END
+    private fun currentPalette(): OverlayPalette {
+        val settings = AppRepository.settings.value
+        val dark = when (settings.uiThemeMode) {
+            "dark" -> true
+            "light", "warm" -> false
+            else -> ui.resources.configuration.uiMode and Configuration.UI_MODE_NIGHT_MASK == Configuration.UI_MODE_NIGHT_YES
         }
+        return floatingOverlayPalette(dark, settings.uiAccent, settings.uiOledDark)
+    }
 
-        // 1. 展开态小提词卡（宽约 300dp，克制紧凑，不挡 PPT）
-        val card = LinearLayout(this).apply {
+    private fun applyPalette() {
+        val next = currentPalette()
+        if (palette == next) return
+        palette = next
+        tintBindings.forEach { it(next) }
+        updateStatusDots()
+    }
+
+    private fun updateStatusDots() {
+        val color = palette.status(currentStatus)
+        pillDot?.background = roundedBg(color, 99, Color.TRANSPARENT)
+        headerDot?.background = roundedBg(color, 99, Color.TRANSPARENT)
+    }
+
+    private fun buildOverlayUi(): Boolean {
+        val root = FrameLayout(ui).apply { layoutDirection = View.LAYOUT_DIRECTION_LTR }
+        val panel = LinearLayout(ui).apply {
             orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#EB0F172A"), 16f, Color.parseColor("#5538BDF8"))
-            setPadding(dp(12), dp(10), dp(12), dp(10))
+            setPadding(dp(12), dp(9), dp(12), dp(10))
+        }
+        val scroller = BoundedCard(ui).apply {
+            isFillViewport = false
+            overScrollMode = View.OVER_SCROLL_IF_CONTENT_SCROLLS
+            isVerticalScrollBarEnabled = false
             visibility = View.GONE
+            addView(panel, FrameLayout.LayoutParams(-1, -2))
         }
+        bindTint { scroller.background = roundedBg(it.surface, 20, it.border); scroller.clipToOutline = true }
 
-        val headerRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
+        val header = row()
+        val dragArea = row().apply {
+            minimumHeight = dp(OVERLAY_TARGET_DP)
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
         }
-        val titleTxt = TextView(this).apply {
-            text = "老师正在讲"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
+        headerDot = dot()
+        dragArea.addView(headerDot)
+        val headerStack = LinearLayout(ui).apply { orientation = LinearLayout.VERTICAL }
+        headerLabel = label(15f, true, 1) { it.ink }
+        cardHeaderTime = label(12f, false, 1) { it.muted }.apply {
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
         }
-        val timerTxt = TextView(this).apply {
-            text = "00:00"
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(0, 0, dp(6), 0)
+        headerStack.addView(headerLabel)
+        headerStack.addView(cardHeaderTime)
+        dragArea.addView(headerStack, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(dragArea, LinearLayout.LayoutParams(0, -2, 1f))
+        header.addView(action("收起", "收起录音悬浮窗", quiet = true) { showExpanded(false) })
+        header.addView(action("关闭", "关闭悬浮窗，不改变录音状态", quiet = true) { stopSelf() })
+        panel.addView(header, wide())
+
+        val actions = row()
+        val ask = action("问 AI", "就近期字幕问 AI", highlighted = true) {
+            if (RecordingSessionManager.state.value.isRecording) RecordingSessionManager.askDeepSeekInFloating()
         }
-        val askAiBtn = TextView(this).apply {
-            text = "⚡问AI"
-            setTextColor(Color.parseColor("#FFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#2563EB"), 8f, Color.TRANSPARENT)
-            setPadding(dp(7), dp(3), dp(7), dp(3))
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.WRAP_CONTENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { rightMargin = dp(5) }
-            setOnClickListener {
-                RecordingSessionManager.askDeepSeekInFloating()
-            }
-        }
-        val starBtn = TextView(this).apply {
-            text = "★重点"
-            setTextColor(Color.parseColor("#FBBF24"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            background = roundedBg(Color.parseColor("#25FBBF24"), 8f, Color.TRANSPARENT)
-            setPadding(dp(6), dp(3), dp(6), dp(3))
-            setOnClickListener {
+        val bookmark = action("标重点", "在当前录音标记重点") {
+            if (RecordingSessionManager.state.value.isRecording) {
                 RecordingSessionManager.addBookmark()
-                Toast.makeText(applicationContext, "已无声标重点", Toast.LENGTH_SHORT).show()
+                Toast.makeText(applicationContext, "已标记重点", Toast.LENGTH_SHORT).show()
             }
         }
-        val collapseBtn = TextView(this).apply {
-            text = "收起"
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setPadding(dp(7), dp(3), dp(3), dp(3))
-            setOnClickListener {
-                isExpanded = false
-                applyExpandState()
+        actions.addView(ask, LinearLayout.LayoutParams(0, -2, 1f).apply { marginEnd = dp(7) })
+        actions.addView(bookmark, LinearLayout.LayoutParams(0, -2, 1f))
+        panel.addView(actions, wide(2))
+        aiButton = ask
+        starButton = bookmark
+
+        val captions = insetCard()
+        val capHead = row()
+        capHead.addView(label(12f, true, 1) { it.muted }, LinearLayout.LayoutParams(0, -2, 1f))
+        (capHead.getChildAt(0) as TextView).text = "实时字幕"
+        capHead.addView(action("打开录音台", "返回课记录音台", quiet = true) { openRecorder() })
+        captions.addView(capHead, wide())
+        captionView = label(13f, false, 3) { it.ink }.apply {
+            text = "等待实时字幕"
+            setLineSpacing(dp(3).toFloat(), 1f)
+            setPadding(0, 0, 0, dp(5))
+            setOnClickListener { openRecorder() }
+        }
+        captions.addView(captionView, wide())
+        panel.addView(captions, wide(7))
+
+        val question = insetCard().apply { visibility = View.GONE }
+        val qHead = row()
+        qHead.addView(label(12f, true, 1) { it.accentInk }.apply { text = "课堂提问" }, LinearLayout.LayoutParams(0, -2, 1f))
+        qHead.addView(action("速答", "对这条课堂提问速答", quiet = true) {
+            currentActiveQuestion?.text?.takeIf { it.isNotBlank() }?.let {
+                RecordingSessionManager.askDeepSeekInFloating(questionOverride = it)
             }
-        }
-        val closeBtn = TextView(this).apply {
-            text = "×"
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 14f)
-            setPadding(dp(5), dp(2), dp(2), dp(2))
-            setOnClickListener { stopSelf() }
-        }
-        headerRow.addView(titleTxt)
-        headerRow.addView(timerTxt)
-        headerRow.addView(askAiBtn)
-        headerRow.addView(starBtn)
-        headerRow.addView(collapseBtn)
-        headerRow.addView(closeBtn)
-
-        // 可自动消失 & 可手动关闭的短时点名提问提示条（默认隐藏，避免设问刷屏）
-        val qBanner = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#2E2563EB"), 10f, Color.parseColor("#4460A5FA"))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        }
-        val qTopRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val qTagTxt = TextView(this).apply {
-            text = "？ 刚捕获点名/停顿提问"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val qQuickBtn = TextView(this).apply {
-            text = "速答"
-            setTextColor(Color.parseColor("#FFFFFF"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            background = roundedBg(Color.parseColor("#2563EB"), 6f, Color.TRANSPARENT)
-            setPadding(dp(7), dp(2), dp(7), dp(2))
-            setOnClickListener {
-                val qText = currentActiveQuestion?.text.orEmpty()
-                if (qText.isNotBlank()) {
-                    RecordingSessionManager.askDeepSeekInFloating(questionOverride = qText)
-                }
-            }
-        }
-        val qDismissBtn = TextView(this).apply {
-            text = "×"
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 13f)
-            setPadding(dp(8), dp(1), dp(2), dp(1))
-            setOnClickListener {
-                dismissedQuestionId = currentActiveQuestion?.id
-                qBanner.visibility = View.GONE
-            }
-        }
-        qTopRow.addView(qTagTxt)
-        qTopRow.addView(qQuickBtn)
-        qTopRow.addView(qDismissBtn)
-
-        val qTextView = TextView(this).apply {
-            setTextColor(Color.parseColor("#E2E8F0"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            maxLines = 2
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(3) }
-        }
-        qBanner.addView(qTopRow)
-        qBanner.addView(qTextView)
-
-        // DeepSeek V4.1 悬浮速答精简结果盒
-        val aiBox = LinearLayout(this).apply {
-            orientation = LinearLayout.VERTICAL
-            background = roundedBg(Color.parseColor("#221D4ED8"), 10f, Color.parseColor("#553B82F6"))
-            setPadding(dp(8), dp(6), dp(8), dp(6))
-            visibility = View.GONE
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-        }
-        val aiHeaderRow = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER_VERTICAL
-        }
-        val aiStatusTxt = TextView(this).apply {
-            text = "随堂速答"
-            setTextColor(Color.parseColor("#93C5FD"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-            layoutParams = LinearLayout.LayoutParams(0, LinearLayout.LayoutParams.WRAP_CONTENT, 1f)
-        }
-        val aiHideBtn = TextView(this).apply {
-            text = "隐藏"
-            setTextColor(Color.parseColor("#94A3B8"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 11.5f)
-            setPadding(dp(6), dp(1), dp(2), dp(1))
-            setOnClickListener {
-                RecordingSessionManager.hideFloatingAiResult()
-            }
-        }
-        aiHeaderRow.addView(aiStatusTxt)
-        aiHeaderRow.addView(aiHideBtn)
-
-        val aiBodyTxt = TextView(this).apply {
-            setTextColor(Color.parseColor("#F8FAFC"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setLineSpacing(dp(2).toFloat(), 1.0f)
-            maxLines = 6
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(3) }
-        }
-        aiBox.addView(aiHeaderRow)
-        aiBox.addView(aiBodyTxt)
-
-        val cView = TextView(this).apply {
-            text = "正在等待老师说话字幕..."
-            setTextColor(Color.parseColor("#CBD5E1"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12.5f)
-            setLineSpacing(dp(2).toFloat(), 1.0f)
-            maxLines = 3
-            ellipsize = TextUtils.TruncateAt.END
-            layoutParams = LinearLayout.LayoutParams(
-                LinearLayout.LayoutParams.MATCH_PARENT,
-                LinearLayout.LayoutParams.WRAP_CONTENT
-            ).apply { topMargin = dp(6) }
-            setOnClickListener {
-                runCatching {
-                    startActivity(
-                        Intent(applicationContext, MainActivity::class.java).apply {
-                            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP)
-                        }
-                    )
-                }
-            }
-        }
-
-        card.addView(headerRow)
-        card.addView(qBanner)
-        card.addView(aiBox)
-        card.addView(cView)
-
-        // 2. 收起态：极小 42dp 半透明圆角悬浮按钮，贴边低调不惹眼
-        val pill = LinearLayout(this).apply {
-            orientation = LinearLayout.HORIZONTAL
-            gravity = Gravity.CENTER
-            background = roundedBg(Color.parseColor("#CC1E293B"), 99f, Color.parseColor("#6638BDF8"))
-            setPadding(dp(11), dp(8), dp(11), dp(8))
-        }
-        val dot = View(this).apply {
-            background = roundedBg(Color.parseColor("#22C55E"), 99f, Color.TRANSPARENT)
-            layoutParams = LinearLayout.LayoutParams(dp(7), dp(7)).apply { rightMargin = dp(5) }
-        }
-        val pillTxt = TextView(this).apply {
-            text = "记"
-            setTextColor(Color.parseColor("#F1F5F9"))
-            setTextSize(TypedValue.COMPLEX_UNIT_SP, 12f)
-            setTypeface(typeface, android.graphics.Typeface.BOLD)
-        }
-        pill.addView(dot)
-        pill.addView(pillTxt)
-
-        val marginTop = LinearLayout.LayoutParams(dp(304), LinearLayout.LayoutParams.WRAP_CONTENT).apply {
-            bottomMargin = dp(6)
-        }
-        container.addView(card, marginTop)
-        container.addView(pill)
-
-        val dm = resources.displayMetrics
-        val posPrefs = getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE)
-        val defaultX = (dm.widthPixels - dp(96)).coerceAtLeast(16)
-        val defaultY = (dm.heightPixels * 0.65f).toInt()
-        val savedX = if (posPrefs.contains("x")) posPrefs.getInt("x", defaultX) else defaultX
-        val savedY = if (posPrefs.contains("y")) posPrefs.getInt("y", defaultY) else defaultY
-        val lp = WindowManager.LayoutParams(
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.WRAP_CONTENT,
-            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
-            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN,
-            PixelFormat.TRANSLUCENT
-        ).apply {
-            gravity = Gravity.TOP or Gravity.START
-            x = savedX.coerceIn(0, (dm.widthPixels - dp(56)).coerceAtLeast(0))
-            y = savedY.coerceIn(dp(24), (dm.heightPixels - dp(56)).coerceAtLeast(dp(24)))
-        }
-
-        attachDragAndTap(pill, lp, onTap = {
-            isExpanded = !isExpanded
-            applyExpandState()
         })
-        attachDragAndTap(headerRow, lp, onTap = null)
+        qHead.addView(action("忽略", "隐藏这条提问", quiet = true) {
+            dismissedQuestionId = currentActiveQuestion?.id
+            questionBanner?.visibility = View.GONE
+        })
+        question.addView(qHead, wide())
+        questionTextView = label(13f, false, 2) { it.ink }
+        question.addView(questionTextView, wide())
+        panel.addView(question, wide(7))
+        questionBanner = question
 
-        windowManager.addView(container, lp)
-        rootView = container
+        val answer = insetCard().apply { visibility = View.GONE }
+        val ansHead = row()
+        aiStatusView = label(12f, true, 1) { it.accentInk }.apply { text = "随堂速答" }
+        ansHead.addView(aiStatusView, LinearLayout.LayoutParams(0, -2, 1f))
+        ansHead.addView(action("隐藏", "隐藏这条速答", quiet = true) { RecordingSessionManager.hideFloatingAiResult() })
+        answer.addView(ansHead, wide())
+        aiTextView = label(13f, false, 6) { it.ink }.apply { setLineSpacing(dp(3).toFloat(), 1f) }
+        answer.addView(aiTextView, wide())
+        panel.addView(answer, wide(7))
+        aiResultBox = answer
+
+        val pill = FrameLayout(ui).apply {
+            isClickable = true
+            isFocusable = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_YES
+            setOnClickListener { showExpanded(true) }
+        }
+        val strip = row().apply {
+            gravity = Gravity.CENTER_VERTICAL
+            setPadding(dp(11), 0, dp(9), 0)
+            isDuplicateParentStateEnabled = true
+            importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS
+        }
+        bindTint { strip.background = stateBg(it.surface, it.accentSurface, 99, it.border) }
+        pillDot = dot()
+        strip.addView(pillDot)
+        pillLabel = label(12f, true, 1) { it.ink }
+        strip.addView(pillLabel, LinearLayout.LayoutParams(0, -2, 1f))
+        pillTimer = label(12f, true, 1) { it.muted }.apply {
+            gravity = Gravity.END
+            typeface = Typeface.MONOSPACE
+            fontFeatureSettings = "tnum"
+        }
+        strip.addView(pillTimer, LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(5) })
+        strip.addView(label(15f, false, 1) { it.muted }.apply { text = "›" },
+            LinearLayout.LayoutParams(-2, -2).apply { marginStart = dp(7) })
+        pill.addView(strip, FrameLayout.LayoutParams(-1, dp(OVERLAY_PILL_VISUAL_DP), Gravity.CENTER))
+        root.addView(pill, FrameLayout.LayoutParams(-1, -2))
+        root.addView(scroller, FrameLayout.LayoutParams(-1, -2))
+
+        val lp = WindowManager.LayoutParams(
+            WindowManager.LayoutParams.WRAP_CONTENT, WindowManager.LayoutParams.WRAP_CONTENT,
+            WindowManager.LayoutParams.TYPE_APPLICATION_OVERLAY,
+            WindowManager.LayoutParams.FLAG_NOT_FOCUSABLE or WindowManager.LayoutParams.FLAG_NOT_TOUCH_MODAL or
+                WindowManager.LayoutParams.FLAG_LAYOUT_IN_SCREEN, PixelFormat.TRANSLUCENT
+        ).apply {
+            gravity = Gravity.TOP or Gravity.LEFT
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+                // Use full display coordinates; the layout below applies the safe insets exactly once.
+                setFitInsetsTypes(0)
+                layoutInDisplayCutoutMode = WindowManager.LayoutParams.LAYOUT_IN_DISPLAY_CUTOUT_MODE_ALWAYS
+            }
+            setTitle("课记 Pad · 录音悬浮窗")
+        }
+        rootView = root
         params = lp
-        collapsedPill = pill
-        expandedCard = card
-        pillDotView = dot
-        pillTextView = pillTxt
-        cardHeaderTime = timerTxt
-        questionBanner = qBanner
-        questionTextView = qTextView
-        aiResultBox = aiBox
-        aiStatusView = aiStatusTxt
-        aiTextView = aiBodyTxt
-        captionView = cView
+        collapsed = pill
+        expanded = scroller
+        pillSurface = strip
+        safe = measureSafeFrame()
+        placement = loadPlacement()
+        updateWindowGeometry()
+        attachDragAndTap(pill, canClick = true)
+        attachDragAndTap(dragArea, canClick = false)
+        root.setOnApplyWindowInsetsListener { v, insets ->
+            v.post { updateWindowGeometry() }
+            insets
+        }
+        root.addOnLayoutChangeListener { _, _, top, _, bottom, _, oldTop, _, oldBottom ->
+            if (bottom - top != oldBottom - oldTop) clampPosition()
+        }
+        updateStatusDots()
+        return runCatching { windowManager.addView(root, lp) }.isSuccess
+    }
+
+    private fun openRecorder() {
+        runCatching {
+            startActivity(Intent(this, MainActivity::class.java)
+                .setAction(MainActivity.ACTION_OPEN_WIDGET_RECORDER)
+                .putExtra(MainActivity.EXTRA_INITIAL_TAB, 2)
+                .addFlags(Intent.FLAG_ACTIVITY_NEW_TASK or Intent.FLAG_ACTIVITY_SINGLE_TOP))
+        }
+    }
+
+    private fun showExpanded(value: Boolean) {
+        val card = expanded ?: return
+        if (isExpanded == value) return
+        isExpanded = value
+        dragging = false
+        card.visibility = if (value) View.VISIBLE else View.GONE
+        collapsed?.visibility = if (value) View.GONE else View.VISIBLE
+        updateWindowGeometry()
+    }
+
+    private fun windowHeight(): Int {
+        if (!isExpanded) return geometry.touchHeight
+        val card = expanded ?: return geometry.touchHeight
+        card.measure(View.MeasureSpec.makeMeasureSpec(geometry.expandedWidth, View.MeasureSpec.EXACTLY),
+            View.MeasureSpec.makeMeasureSpec(geometry.cardMaxHeight, View.MeasureSpec.AT_MOST))
+        return card.measuredHeight.coerceIn(1, geometry.cardMaxHeight)
+    }
+
+    private fun widthForMode() = if (isExpanded) geometry.expandedWidth else geometry.closedWidth
+
+    private fun updateWindowGeometry() {
+        val root = rootView ?: return
+        val lp = params ?: return
+        val newSafe = measureSafeFrame()
+        val newGeometry = overlayGeometry(newSafe, ui.resources.displayMetrics.density, ui.resources.configuration.fontScale)
+        if (safe == newSafe && geometry == newGeometry && lp.width == widthForMode()) {
+            clampPosition()
+            return
+        }
+        safe = newSafe
+        geometry = newGeometry
+        expanded?.cap = geometry.cardMaxHeight
+        collapsed?.minimumHeight = geometry.touchHeight
+        pillSurface?.let { strip ->
+            val h = (geometry.touchHeight - dp(OVERLAY_TARGET_DP - OVERLAY_PILL_VISUAL_DP))
+                .coerceIn(1, geometry.touchHeight)
+            val p = strip.layoutParams
+            if (p.height != h) { p.height = h; strip.layoutParams = p }
+        }
+        val point = dockedOverlay(safe, widthForMode(), windowHeight(), dp(OVERLAY_EDGE_GAP_DP), placement)
+        lp.width = widthForMode()
+        lp.x = point.x
+        lp.y = point.y
+        if (root.isAttachedToWindow) runCatching { windowManager.updateViewLayout(root, lp) }
+    }
+
+    private fun clampPosition() {
+        val lp = params ?: return
+        val point = if (dragging) clampOverlay(safe, widthForMode(), windowHeight(), dp(OVERLAY_EDGE_GAP_DP), lp.x, lp.y)
+            else dockedOverlay(safe, widthForMode(), windowHeight(), dp(OVERLAY_EDGE_GAP_DP), placement)
+        setPosition(point)
+    }
+
+    private fun setPosition(point: OverlayPoint) {
+        val root = rootView ?: return
+        val lp = params ?: return
+        if (lp.x == point.x && lp.y == point.y) return
+        lp.x = point.x
+        lp.y = point.y
+        if (root.isAttachedToWindow) runCatching { windowManager.updateViewLayout(root, lp) }
+    }
+
+    @Suppress("DEPRECATION")
+    private fun measureSafeFrame(): OverlayFrame {
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.R) {
+            val metrics = windowManager.currentWindowMetrics
+            val types = WindowInsets.Type.systemBars() or WindowInsets.Type.displayCutout() or
+                WindowInsets.Type.mandatorySystemGestures()
+            val stable = metrics.windowInsets.getInsetsIgnoringVisibility(types)
+            val ime = metrics.windowInsets.getInsets(WindowInsets.Type.ime())
+            return OverlayFrame(stable.left, stable.top, (metrics.bounds.width() - stable.right).coerceAtLeast(stable.left + 1),
+                (metrics.bounds.height() - maxOf(stable.bottom, ime.bottom)).coerceAtLeast(stable.top + 1))
+        }
+        val dm = DisplayMetrics()
+        windowManager.defaultDisplay.getRealMetrics(dm)
+        val insets = rootView?.rootWindowInsets
+        val cutout = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.P) insets?.displayCutout else null
+        val left = maxOf(insets?.stableInsetLeft ?: 0, cutout?.safeInsetLeft ?: 0)
+        val top = maxOf(insets?.stableInsetTop ?: dp(22), cutout?.safeInsetTop ?: 0)
+        val end = maxOf(insets?.stableInsetRight ?: 0, cutout?.safeInsetRight ?: 0)
+        val bottom = maxOf(insets?.stableInsetBottom ?: dp(22), insets?.systemWindowInsetBottom ?: 0,
+            cutout?.safeInsetBottom ?: 0)
+        return OverlayFrame(left, top, (dm.widthPixels - end).coerceAtLeast(left + 1),
+            (dm.heightPixels - bottom).coerceAtLeast(top + 1))
+    }
+
+    private fun loadPlacement(): OverlayPlacement {
+        val p = getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE)
+        if (p.contains("dock_v2")) {
+            val dock = if (p.getBoolean("dock_v2", true)) OverlayDock.RIGHT else OverlayDock.LEFT
+            return OverlayPlacement(dock, p.getFloat("fraction_v2", 0.62f))
+        }
+        if (!p.contains("x") || !p.contains("y")) return OverlayPlacement(OverlayDock.RIGHT, 0.62f)
+        val g = overlayGeometry(safe, ui.resources.displayMetrics.density, ui.resources.configuration.fontScale)
+        return overlayPlacement(safe, g.closedWidth, g.touchHeight, dp(OVERLAY_EDGE_GAP_DP), p.getInt("x", 0), p.getInt("y", 0))
     }
 
     @SuppressLint("ClickableViewAccessibility")
-    private fun attachDragAndTap(
-        target: View,
-        lp: WindowManager.LayoutParams,
-        onTap: (() -> Unit)?
-    ) {
-        var downRawX = 0f
-        var downRawY = 0f
+    private fun attachDragAndTap(target: View, canClick: Boolean) {
+        var downX = 0f
+        var downY = 0f
         var startX = 0
         var startY = 0
-        var moved = false
-        val slop = dp(6).toFloat()
-
-        target.setOnTouchListener { _, event ->
+        var tapArmed = false
+        val slop = ViewConfiguration.get(ui).scaledTouchSlop
+        target.setOnTouchListener { view, event ->
+            val lp = params ?: return@setOnTouchListener false
             when (event.actionMasked) {
                 MotionEvent.ACTION_DOWN -> {
-                    snapAnimator?.cancel()
-                    snapAnimator = null
-                    downRawX = event.rawX
-                    downRawY = event.rawY
+                    downX = event.rawX
+                    downY = event.rawY
                     startX = lp.x
                     startY = lp.y
-                    moved = false
+                    dragging = false
+                    tapArmed = canClick
+                    if (canClick) view.isPressed = true
                     true
                 }
                 MotionEvent.ACTION_MOVE -> {
-                    val dx = event.rawX - downRawX
-                    val dy = event.rawY - downRawY
-                    if (abs(dx) > slop || abs(dy) > slop) moved = true
-                    if (moved) {
-                        lp.x = (startX + dx.toInt()).coerceAtLeast(0)
-                        lp.y = (startY + dy.toInt()).coerceAtLeast(dp(24))
-                        runCatching { windowManager.updateViewLayout(rootView, lp) }
+                    val dx = event.rawX - downX
+                    val dy = event.rawY - downY
+                    if (overlayDragExceeded(dx, dy, slop)) dragging = true
+                    if (dragging) {
+                        tapArmed = false
+                        view.isPressed = false
+                        setPosition(clampOverlay(safe, widthForMode(), windowHeight(), dp(OVERLAY_EDGE_GAP_DP),
+                            startX + dx.roundToInt(), startY + dy.roundToInt()))
                     }
                     true
                 }
                 MotionEvent.ACTION_UP -> {
-                    if (!moved) {
-                        onTap?.invoke()
-                    } else {
-                        snapFloatingToNearestEdge(lp)
+                    view.isPressed = false
+                    if (dragging) {
+                        placement = overlayPlacement(safe, widthForMode(), windowHeight(), dp(OVERLAY_EDGE_GAP_DP), lp.x, lp.y)
+                        dragging = false
+                        clampPosition()
+                        getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE).edit()
+                            .putBoolean("dock_v2", placement.dock == OverlayDock.RIGHT)
+                            .putFloat("fraction_v2", placement.yFraction).apply()
+                    } else if (tapArmed && !overlayDragExceeded(event.rawX - downX, event.rawY - downY, slop)) {
+                        view.performClick()
                     }
+                    tapArmed = false
                     true
                 }
-                else -> false
+                MotionEvent.ACTION_CANCEL, MotionEvent.ACTION_POINTER_DOWN -> {
+                    view.isPressed = false
+                    tapArmed = false
+                    dragging = false
+                    clampPosition()
+                    true
+                }
+                else -> true
             }
-        }
-    }
-
-    private fun applyExpandState() {
-        val card = expandedCard ?: return
-        card.animate().cancel()
-        if (isExpanded) {
-            if (card.visibility != View.VISIBLE) {
-                card.alpha = 0f
-                card.translationY = -dp(6).toFloat()
-            }
-            card.visibility = View.VISIBLE
-            card.animate().alpha(1f).translationY(0f).setDuration(155L).start()
-        } else {
-            card.animate().alpha(0f).translationY(-dp(6).toFloat()).setDuration(105L)
-                .withEndAction { if (!isExpanded) card.visibility = View.GONE }.start()
         }
     }
 
@@ -440,132 +463,122 @@ class FloatingCaptionService : Service() {
         scope.launch {
             RecordingSessionManager.state.collectLatest { st ->
                 val baseTime = formatElapsedForPill(st.elapsedSec)
+                val newStatus = overlayStatus(st.isRecording, st.isPaused)
+                if (newStatus != currentStatus) {
+                    currentStatus = newStatus
+                    updateStatusDots()
+                }
+                val shownTime = if (st.isRecording) baseTime else "—:—"
+                collapsed?.contentDescription = "${newStatus.label}，$shownTime，打开悬浮窗"
+                pillLabel?.text = newStatus.label
+                pillTimer?.text = shownTime
+                headerLabel?.text = newStatus.label
                 cardHeaderTime?.text = if (st.isPaused && st.nextAutoResumeAtMillis > 0L) {
-                    "$baseTime · ${st.nextAutoResumeLabel}续录"
-                } else {
-                    baseTime
-                }
-                pillTextView?.text = when {
-                    !st.isRecording -> "记"
-                    st.isPaused -> "暂停 $baseTime"
-                    else -> baseTime
-                }
-                pillDotView?.background = roundedBg(
-                    when {
-                        !st.isRecording -> Color.parseColor("#94A3B8")
-                        st.isPaused -> Color.parseColor("#F59E0B")
-                        else -> Color.parseColor("#22C55E")
-                    },
-                    99f,
-                    Color.TRANSPARENT
-                )
+                    "$shownTime · ${st.nextAutoResumeLabel} 续录"
+                } else shownTime
+                aiButton?.isEnabled = st.isRecording
+                starButton?.isEnabled = st.isRecording
 
                 val visibleQuestion = resolveVisibleFloatingQuestion(st, dismissedQuestionId)
                 currentActiveQuestion = visibleQuestion
-                if (visibleQuestion != null) {
-                    questionBanner?.visibility = View.VISIBLE
-                    questionTextView?.text = visibleQuestion.text
-                } else {
-                    questionBanner?.visibility = View.GONE
-                }
+                questionBanner?.visibility = if (visibleQuestion == null) View.GONE else View.VISIBLE
+                if (visibleQuestion != null) questionTextView?.text = visibleQuestion.text
 
                 if (st.floatingAiVisible) {
                     aiResultBox?.visibility = View.VISIBLE
                     aiStatusView?.text = st.floatingAiStatus.ifBlank { "随堂速答" }
-                    val cleanAnswer = st.floatingAiAnswer
-                        .replace("**", "")
-                        .replace("### ", "")
-                        .replace("## ", "")
-                        .trim()
+                    val cleanAnswer = st.floatingAiAnswer.replace("**", "")
+                        .replace("### ", "").replace("## ", "").trim()
                     aiTextView?.text = cleanAnswer.ifBlank { "正在检索资料并整理直答结论…" }
                 } else {
                     aiResultBox?.visibility = View.GONE
                 }
 
-                val recentSpeeches = st.liveFeed
-                    .filter { it.type == LiveFeedType.SPEECH }
-                    .take(2)
-                    .reversed()
-                    .map { it.text }
-                val lines = recentSpeeches.toMutableList()
-                if (st.livePartialText.isNotBlank()) {
-                    lines.add("… ${st.livePartialText}")
-                }
-                captionView?.text = if (lines.isNotEmpty()) {
-                    lines.joinToString("\n")
-                } else if (st.isRecording) {
-                    st.liveStatusHint
-                } else {
-                    "当前未在录音，点击卡片可回到课记 Pad"
+                val lines = st.liveFeed.filter { it.type == LiveFeedType.SPEECH }.take(2)
+                    .reversed().map { it.text }.toMutableList()
+                if (st.livePartialText.isNotBlank()) lines.add("… ${st.livePartialText}")
+                captionView?.text = when {
+                    lines.isNotEmpty() -> lines.joinToString("\n")
+                    st.isRecording -> st.liveStatusHint
+                    else -> "当前未录音，可返回录音台"
                 }
             }
-        }
-    }
-
-    private fun snapFloatingToNearestEdge(lp: WindowManager.LayoutParams) {
-        val dm = resources.displayMetrics
-        val viewW = rootView?.width?.takeIf { it > 0 } ?: dp(96)
-        val margin = dp(8)
-        val leftX = margin
-        val rightX = (dm.widthPixels - viewW - margin).coerceAtLeast(margin)
-        val targetX = if (lp.x + viewW / 2 < dm.widthPixels / 2) leftX else rightX
-        val clampedY = lp.y.coerceIn(dp(24), (dm.heightPixels - dp(56)).coerceAtLeast(dp(24)))
-        lp.y = clampedY
-        if (abs(lp.x - targetX) <= 2) {
-            lp.x = targetX
-            runCatching { windowManager.updateViewLayout(rootView, lp) }
-            getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE)
-                .edit().putInt("x", targetX).putInt("y", clampedY).apply()
-            return
-        }
-        snapAnimator?.cancel()
-        snapAnimator = android.animation.ValueAnimator.ofInt(lp.x, targetX).apply {
-            duration = 240L
-            interpolator = android.view.animation.DecelerateInterpolator(1.8f)
-            addUpdateListener { anim ->
-                lp.x = anim.animatedValue as Int
-                runCatching { windowManager.updateViewLayout(rootView, lp) }
-            }
-            addListener(object : android.animation.AnimatorListenerAdapter() {
-                private var cancelled = false
-                override fun onAnimationCancel(animation: android.animation.Animator) {
-                    cancelled = true
-                }
-                override fun onAnimationEnd(animation: android.animation.Animator) {
-                    if (!cancelled) {
-                        lp.x = targetX
-                        runCatching { windowManager.updateViewLayout(rootView, lp) }
-                        getSharedPreferences(PREFS_FLOATING_POS, Context.MODE_PRIVATE)
-                            .edit().putInt("x", targetX).putInt("y", clampedY).apply()
-                    }
-                    if (snapAnimator === animation) snapAnimator = null
-                }
-            })
-            start()
         }
     }
 
     override fun onDestroy() {
-        snapAnimator?.cancel()
-        snapAnimator = null
         scope.cancel()
         runCatching { rootView?.let { windowManager.removeView(it) } }
         rootView = null
+        tintBindings.clear()
         RecordingSessionManager.setFloatingCaptionActive(false)
         super.onDestroy()
     }
 
-    private fun roundedBg(fillColor: Int, radiusDp: Float, strokeColor: Int): GradientDrawable {
-        return GradientDrawable().apply {
-            setColor(fillColor)
-            cornerRadius = dp(radiusDp.toInt()).toFloat()
-            if (strokeColor != Color.TRANSPARENT) {
-                setStroke(dp(1), strokeColor)
-            }
+    private fun row() = LinearLayout(ui).apply { orientation = LinearLayout.HORIZONTAL; gravity = Gravity.CENTER_VERTICAL }
+    private fun wide(top: Int = 0) = LinearLayout.LayoutParams(-1, -2).apply { topMargin = dp(top) }
+    private fun bindTint(binding: (OverlayPalette) -> Unit) { tintBindings += binding; binding(palette) }
+
+    private fun label(sp: Float, heavy: Boolean, lines: Int, color: (OverlayPalette) -> Int) = TextView(ui).apply {
+        setTextSize(TypedValue.COMPLEX_UNIT_SP, sp)
+        if (heavy) setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL))
+        maxLines = lines
+        ellipsize = TextUtils.TruncateAt.END
+        includeFontPadding = false
+        bindTint { setTextColor(color(it)) }
+    }
+
+    private fun action(
+        caption: String, detail: String, quiet: Boolean = false, highlighted: Boolean = false, onClick: () -> Unit
+    ): TextView = label(if (quiet) 12f else 13f, true, 1) { if (highlighted) it.accentInk else it.ink }.apply {
+        text = caption
+        contentDescription = detail
+        minWidth = dp(OVERLAY_TARGET_DP)
+        minimumHeight = dp(OVERLAY_TARGET_DP)
+        gravity = Gravity.CENTER
+        setPadding(dp(if (quiet) 6 else 10), 0, dp(if (quiet) 6 else 10), 0)
+        setOnClickListener { onClick() }
+        bindTint {
+            background = stateBg(if (quiet) Color.TRANSPARENT else if (highlighted) it.accentSurface else it.soft,
+                if (highlighted) it.soft else it.accentSurface, 11, Color.TRANSPARENT)
+            setTextColor(android.content.res.ColorStateList(
+                arrayOf(intArrayOf(-android.R.attr.state_enabled), intArrayOf()),
+                intArrayOf(it.muted, if (highlighted) it.accentInk else it.ink)))
         }
     }
 
-    private fun dp(v: Int): Int = (v * resources.displayMetrics.density).toInt()
+    private fun insetCard() = LinearLayout(ui).apply {
+        orientation = LinearLayout.VERTICAL
+        setPadding(dp(10), 0, dp(10), dp(7))
+        bindTint { background = roundedBg(it.soft, 12, Color.TRANSPARENT) }
+    }
+
+    private fun dot() = View(ui).apply {
+        layoutParams = LinearLayout.LayoutParams(dp(6), dp(6)).apply { marginEnd = dp(7) }
+        importantForAccessibility = View.IMPORTANT_FOR_ACCESSIBILITY_NO
+    }
+
+    private fun stateBg(fill: Int, pressed: Int, radius: Int, border: Int) = StateListDrawable().apply {
+        addState(intArrayOf(android.R.attr.state_pressed), roundedBg(pressed, radius, border))
+        addState(intArrayOf(), roundedBg(fill, radius, border))
+    }
+
+    private fun roundedBg(fill: Int, radius: Int, border: Int) = GradientDrawable().apply {
+        setColor(fill)
+        cornerRadius = dp(radius).toFloat()
+        if (border != Color.TRANSPARENT) setStroke(dp(1), border)
+    }
+
+    private fun dp(value: Int): Int = (value * ui.resources.displayMetrics.density).roundToInt()
+
+    private class BoundedCard(context: Context) : ScrollView(context) {
+        var cap: Int = Int.MAX_VALUE
+        override fun onMeasure(widthMeasureSpec: Int, heightMeasureSpec: Int) {
+            val callerLimit = if (View.MeasureSpec.getMode(heightMeasureSpec) == View.MeasureSpec.UNSPECIFIED)
+                cap else minOf(cap, View.MeasureSpec.getSize(heightMeasureSpec))
+            super.onMeasure(widthMeasureSpec, View.MeasureSpec.makeMeasureSpec(callerLimit, View.MeasureSpec.AT_MOST))
+        }
+    }
 
     companion object {
         private const val ACTION_STOP = "com.kejipad.app.FLOAT_STOP"

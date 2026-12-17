@@ -144,7 +144,7 @@ class RecordedSpanAndChartTest {
             slots = slots,
             currentWeek = 13,
             mergeEnabled = true,
-            plannedStopAtMillis = todayAt(10, 30),
+            scheduledClassEndAtMillis = todayAt(10, 30),
             sessionStartWallMs = todayAt(7, 40)
         )
 
@@ -313,7 +313,7 @@ class RecordedSpanAndChartTest {
     fun flatRootDataBarJsonAndUntaggedChartFencesRenderAsChartBlocks() {
         // 实机截图暴露的真实大模型输出（根级 categories + data 未嵌套 series）
         val realWorldJson = """
-            {"type":"bar","title":"房地产经纪业务风险管理知识结构（按讲授顺序）","xLabel":"模块","yLabel":"课程推进程度","categories":["风险分类","赔偿案例","风险全景","风险识别","风险防范"],"data":[2,6,3,4,5]}
+            {"type":"bar","title":"拟例课09业务风险管理知识结构（按讲授顺序）","xLabel":"模块","yLabel":"课程推进程度","categories":["风险分类","赔偿案例","风险全景","风险识别","风险防范"],"data":[2,6,3,4,5]}
         """.trimIndent()
         val parsedFlat = ChartDslEngine.parse(realWorldJson)
         assertNotNull(parsedFlat)

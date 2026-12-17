@@ -1,0 +1,24 @@
+<?xml version="1.0" encoding="utf-8"?>
+<FrameLayout xmlns:android="http://schemas.android.com/apk/res/android"
+    android:id="@android:id/background"
+    android:layout_width="match_parent"
+    android:layout_height="match_parent"
+    android:layoutDirection="ltr"
+    android:background="@drawable/widget_bg">
+    <FrameLayout android:id="@+id/timetable_native_layer"
+        android:layout_width="match_parent" android:layout_height="match_parent"
+        android:layoutDirection="ltr" android:importantForAccessibility="noHideDescendants" />
+    <ImageView android:id="@+id/timetable_widget_options"
+        android:layout_width="42dp" android:layout_height="38dp"
+        android:layout_gravity="top|end" android:layout_marginEnd="2dp"
+        android:paddingLeft="11dp" android:paddingTop="4dp"
+        android:paddingRight="4dp" android:paddingBottom="15dp"
+        android:scaleType="centerInside" android:src="@drawable/widget_options_gear"
+        android:background="@android:color/transparent"
+        android:importantForAccessibility="yes" />
+    <TextView android:id="@id/timetable_class_shortcut"
+        android:layout_width="80dp" android:layout_height="48dp"
+        android:layout_gravity="end|center_vertical" android:layout_marginEnd="13dp"
+        android:background="@android:color/transparent"
+        android:importantForAccessibility="yes" android:visibility="gone" />
+</FrameLayout>

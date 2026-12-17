@@ -42,13 +42,13 @@ object OemKeepAliveHelper {
                 navTitle = "小米保活自检",
                 navSubtitle = "澎湃 OS / MIUI 弹窗与省电检查",
                 cardTitle = "小米平板 / 手机 (HyperOS / MIUI) 保活自检",
-                cardSubtitle = "除标准权限外，小米设备必须额外开启「后台弹出界面」「锁屏显示」并将省电设为「无限制」",
+                cardSubtitle = "普通录音使用系统麦克风权限。只有课前提醒或后台运行异常时，再查看系统提供的相关设置。",
                 overlayTitle = "显示悬浮窗（SYSTEM_ALERT_WINDOW）",
                 overlayDesc = "允许在 PPT / 其他软件上方显示极小实时字幕胶囊",
                 backgroundPopupTitle = "小米「后台弹出界面」&「锁屏显示」& 自启动",
-                backgroundPopupDesc = "必开！请在权限管理/其他权限中允许「后台弹出界面」「锁屏显示」和「自启动」，否则课前倒计时被拦截",
-                batteryTitle = "小米省电策略（设为「无限制」）",
-                batteryDesc = "请先放行电池白名单，并在应用详情→省电策略选「无限制」，同时在多任务界面长按卡片锁住本应用"
+                backgroundPopupDesc = "如锁屏课前提醒未显示，可在系统设置中检查本机提供的相关选项；不同版本的名称可能不同。",
+                batteryTitle = "小米电池设置",
+                batteryDesc = "仅在后台录音反复中断时检查电源管理，不是开始录音的前置条件。"
             )
 
             token.contains("vivo") || token.contains("iqoo") -> OemKeepAliveProfile(
@@ -56,13 +56,13 @@ object OemKeepAliveHelper {
                 navTitle = "OriginOS 保活",
                 navSubtitle = "vivo / iQOO 后台与弹窗检查",
                 cardTitle = "vivo / iQOO (OriginOS) 保活自检",
-                cardSubtitle = "开启悬浮窗、后台弹出界面及后台高耗电白名单，确保课前唤醒与持续录音不被清理",
+                cardSubtitle = "录音与课前提醒分别受系统权限管理；悬浮字幕和后台设置按实际需要检查。",
                 overlayTitle = "显示悬浮窗（SYSTEM_ALERT_WINDOW）",
                 overlayDesc = "允许切出应用后显示极小实时字幕悬浮按钮",
                 backgroundPopupTitle = "OriginOS 后台弹出界面 & 自启动",
                 backgroundPopupDesc = "在应用详情→权限中开启「后台弹出界面」「锁屏显示」与「自启动」",
-                batteryTitle = "允许后台高耗电 / 电池优化白名单",
-                batteryDesc = "在应用详情→耗电管理中选择「允许后台高耗电」，并在后台多任务上划加锁"
+                batteryTitle = "OriginOS 电池设置",
+                batteryDesc = "仅在后台录音反复中断时检查电源管理，不是开始录音的前置条件。"
             )
 
             token.contains("lenovo") || token.contains("motorola") -> OemKeepAliveProfile(
@@ -70,13 +70,13 @@ object OemKeepAliveHelper {
                 navTitle = "ZUI 保活自检",
                 navSubtitle = "联想平板防杀后台权限检查",
                 cardTitle = "联想小新 Pad (ZUI) 保活自检",
-                cardSubtitle = "将系统与桌面权限设为已授权，即可确保息屏准时弹窗不断录",
+                cardSubtitle = "可检查系统提醒、麦克风及可选的悬浮字幕；息屏行为仍由当前系统管理。",
                 overlayTitle = "悬浮窗 / 后台弹出权限（ZUI 关键）",
                 overlayDesc = "允许息屏或使用其他 App 时弹出倒计时与迷你字幕窗",
                 backgroundPopupTitle = "联想 ZUI 自启动 & 多任务卡片锁定",
                 backgroundPopupDesc = "在设置→应用管理开启「允许自启动」并锁定后台卡片",
-                batteryTitle = "电池优化白名单（无限制）",
-                batteryDesc = "防止 90 分钟大课期间被系统省电杀后台"
+                batteryTitle = "联想电池设置",
+                batteryDesc = "仅在后台录音反复中断时检查电源管理，不是开始录音的前置条件。"
             )
 
             else -> OemKeepAliveProfile(
@@ -84,13 +84,13 @@ object OemKeepAliveHelper {
                 navTitle = "保活与弹窗自检",
                 navSubtitle = "通用后台与课前唤醒权限检查",
                 cardTitle = "系统后台保活与课前弹窗自检",
-                cardSubtitle = "确保系统放行精确闹钟、全屏通知、悬浮窗与电池白名单，并在多任务界面锁定应用卡片",
+                cardSubtitle = "普通录音需要麦克风权限；其余选项按课前提醒和悬浮字幕等需求检查。",
                 overlayTitle = "悬浮窗权限（SYSTEM_ALERT_WINDOW）",
                 overlayDesc = "允许在其他应用上方显示迷你实时字幕悬浮窗",
-                backgroundPopupTitle = "系统后台弹出 / 自启动 & 锁卡",
-                backgroundPopupDesc = "在应用详情中开启「自启动」「后台弹出界面」「锁屏显示」，并在多任务视图锁定本应用",
-                batteryTitle = "电池优化白名单（无限制）",
-                batteryDesc = "防止 90 分钟大课期间被系统 Doze 或省电机制挂起网络与录音"
+                backgroundPopupTitle = "系统中的课前提醒设置",
+                backgroundPopupDesc = "如课前提醒未出现，可在本机的应用详情中检查通知和锁屏显示。",
+                batteryTitle = "系统电池设置",
+                batteryDesc = "仅在后台录音反复中断时检查电源管理，不是开始录音的前置条件。"
             )
         }
     }
@@ -160,24 +160,7 @@ object OemKeepAliveHelper {
         openAppDetails(context)
     }
 
-    fun openBatteryOptimization(context: Context, family: OemRomFamily) {
-        val directIgnore = Intent(Settings.ACTION_REQUEST_IGNORE_BATTERY_OPTIMIZATIONS).apply {
-            data = Uri.parse("package:${context.packageName}")
-        }
-        if (tryStartActivity(context, directIgnore)) return
-
-        if (family == OemRomFamily.XIAOMI_HYPEROS) {
-            val miuiPower = Intent().apply {
-                component = ComponentName(
-                    "com.miui.powerkeeper",
-                    "com.miui.powerkeeper.ui.HiddenAppsConfigActivity"
-                )
-                putExtra("package_name", context.packageName)
-                putExtra("package_label", "课记 Pad")
-            }
-            if (tryStartActivity(context, miuiPower)) return
-        }
-
+    fun openBatterySettings(context: Context) {
         if (!tryStartActivity(context, Intent(Settings.ACTION_IGNORE_BATTERY_OPTIMIZATION_SETTINGS))) {
             openAppDetails(context)
         }

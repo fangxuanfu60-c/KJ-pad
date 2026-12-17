@@ -1,4 +1,4 @@
-﻿package com.kejipad.app.ai
+package com.kejipad.app.ai
 
 import android.content.Context
 import android.media.MediaCodec
@@ -25,15 +25,13 @@ import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import okhttp3.OkHttpClient
 import okhttp3.Request
-import org.apache.commons.compress.archivers.tar.TarArchiveInputStream
-import org.apache.commons.compress.compressors.bzip2.BZip2CompressorInputStream
-import java.io.BufferedInputStream
 import kotlinx.coroutines.ensureActive
 import java.io.File
-import java.io.FileInputStream
 import java.io.FileOutputStream
 import java.nio.ByteBuffer
 import java.nio.ByteOrder
+import java.nio.file.Files
+import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 data class OfflineModelReadyFiles(
@@ -71,10 +69,11 @@ data class OfflineModelDownloadState(
 object LocalSherpaAsrEngine {
 
     const val DEFAULT_SENSEVOICE_INT8_URL =
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-2024-07-17.tar.bz2"
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/asr-models/sherpa-onnx-sense-voice-zh-en-ja-ko-yue-int8-2024-07-17.tar.bz2"
 
     const val DEFAULT_PUNCT_INT8_URL =
-        "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12.tar.bz2"
+        "https://github.com/k2-fsa/sherpa-onnx/releases/download/punctuation-models/sherpa-onnx-punct-ct-transformer-zh-en-vocab272727-2024-04-12-int8.tar.bz2"
+
 
     private const val MODEL_SUBDIR = "offline_asr/sensevoice-int8"
     private const val PUNCT_SUBDIR = "offline_asr/punct-ct-int8"
@@ -114,8 +113,8 @@ object LocalSherpaAsrEngine {
     private val downloadClient = OkHttpClient.Builder()
         .connectTimeout(30, TimeUnit.SECONDS)
         .readTimeout(120, TimeUnit.SECONDS)
-        .followRedirects(true)
-        .followSslRedirects(true)
+        .followRedirects(false)
+        .followSslRedirects(false)
         .build()
 
     fun defaultModelDir(context: Context): File = File(context.filesDir, MODEL_SUBDIR)
@@ -198,23 +197,26 @@ object LocalSherpaAsrEngine {
     fun startDownloadModel(
         context: Context,
         downloadUrl: String = DEFAULT_SENSEVOICE_INT8_URL,
+        useMainlandMirror: Boolean = false,
         onReady: (String) -> Unit = {}
     ) {
         if (activeDownloadJob?.isActive == true) return
-        val cleanUrl = downloadUrl.trim().ifBlank { DEFAULT_SENSEVOICE_INT8_URL }
+        val pinnedMirror = OfflineModelArchive.MAINLAND_SENSEVOICE_URL.takeIf { useMainlandMirror }
+        val cleanUrl = pinnedMirror ?: downloadUrl.trim().ifBlank { DEFAULT_SENSEVOICE_INT8_URL }
         val appCtx = context.applicationContext
         activeDownloadJob = launchTarBz2Download(
             cleanUrl = cleanUrl,
             targetDir = defaultModelDir(appCtx),
-            tmpArchive = File(appCtx.cacheDir, "sensevoice_int8_download.tar.bz2"),
-            tmpExtractDir = File(appCtx.filesDir, "${MODEL_SUBDIR}_tmp_${System.currentTimeMillis()}"),
+            expectedSha256 = OfflineModelArchive.SENSEVOICE_SHA256,
+            pinnedHttpUrl = pinnedMirror,
+            tmpArchive = File(appCtx.cacheDir, "sensevoice_${UUID.randomUUID()}.tar.bz2"),
+            tmpExtractDir = File(appCtx.filesDir, "${MODEL_SUBDIR}_tmp_${UUID.randomUUID()}"),
             stateFlow = _downloadState,
             connectingMsg = "正在连接模型源并拉取 SenseVoice-small (int8)…",
             extractingMsg = "下载完成，正在解压 SenseVoice ONNX 权重文件…",
             verifyAndSummarize = { dir ->
                 val verified = resolveReadyModelFiles(dir)
                     ?: error("压缩包内未找到有效的 model.int8.onnx 与 tokens.txt")
-                releaseCachedRecognizer()
                 verified.totalBytes
             },
             readyMessage = { totalBytes -> "SenseVoice-small 离线模型已就绪（${formatMb(totalBytes)}）" },
@@ -228,23 +230,26 @@ object LocalSherpaAsrEngine {
     fun startDownloadPunctModel(
         context: Context,
         downloadUrl: String = DEFAULT_PUNCT_INT8_URL,
+        useMainlandMirror: Boolean = false,
         onReady: (String) -> Unit = {}
     ) {
         if (activePunctDownloadJob?.isActive == true) return
-        val cleanUrl = downloadUrl.trim().ifBlank { DEFAULT_PUNCT_INT8_URL }
+        val pinnedMirror = OfflineModelArchive.MAINLAND_PUNCT_URL.takeIf { useMainlandMirror }
+        val cleanUrl = pinnedMirror ?: downloadUrl.trim().ifBlank { DEFAULT_PUNCT_INT8_URL }
         val appCtx = context.applicationContext
         activePunctDownloadJob = launchTarBz2Download(
             cleanUrl = cleanUrl,
             targetDir = defaultPunctDir(appCtx),
-            tmpArchive = File(appCtx.cacheDir, "punct_ct_int8_download.tar.bz2"),
-            tmpExtractDir = File(appCtx.filesDir, "${PUNCT_SUBDIR}_tmp_${System.currentTimeMillis()}"),
+            expectedSha256 = OfflineModelArchive.PUNCT_SHA256,
+            pinnedHttpUrl = pinnedMirror,
+            tmpArchive = File(appCtx.cacheDir, "punct_${UUID.randomUUID()}.tar.bz2"),
+            tmpExtractDir = File(appCtx.filesDir, "${PUNCT_SUBDIR}_tmp_${UUID.randomUUID()}"),
             stateFlow = _punctDownloadState,
             connectingMsg = "正在连接模型源并拉取离线标点模型 (ct-transformer int8)…",
             extractingMsg = "下载完成，正在解压 ct-transformer ONNX 标点权重…",
             verifyAndSummarize = { dir ->
                 val punctFile = resolveReadyPunctModelFile(dir)
                     ?: error("压缩包内未找到有效的标点 model.int8.onnx 文件")
-                releaseCachedPunctuator()
                 punctFile.length()
             },
             readyMessage = { totalBytes -> "离线标点模型已就绪（${formatMb(totalBytes)}）" },
@@ -255,9 +260,24 @@ object LocalSherpaAsrEngine {
         )
     }
 
+    private fun openModelDownload(value: String, pinnedHttpUrl: String?): okhttp3.Response {
+        val initial = OfflineModelArchive.checkedUrl(value, pinnedHttpUrl)
+        var current = initial
+        repeat(6) {
+            val response = downloadClient.newCall(Request.Builder().url(current).header("Accept-Encoding", "identity").build()).execute()
+            if (response.code !in 300..399) return response
+            val location = response.use { it.header("Location").orEmpty() }
+            check(location.isNotBlank()) { "模型下载重定向缺少地址" }
+            current = OfflineModelArchive.checkedRedirect(initial, current, location)
+        }
+        error("模型下载重定向次数过多")
+    }
+
     private fun launchTarBz2Download(
         cleanUrl: String,
         targetDir: File,
+        expectedSha256: String,
+        pinnedHttpUrl: String?,
         tmpArchive: File,
         tmpExtractDir: File,
         stateFlow: MutableStateFlow<OfflineModelDownloadState>,
@@ -269,17 +289,29 @@ object LocalSherpaAsrEngine {
         onReady: (String) -> Unit
     ): Job = downloadScope.launch {
         try {
+            if (targetDir.exists()) {
+                val alreadyReady = runCatching { verifyAndSummarize(targetDir) }.getOrNull()
+                    ?: error("现有模型目录无法识别；不会自动覆盖，请先检查本地目录")
+                val installed = resolveFinalDir(targetDir)
+                stateFlow.value = OfflineModelDownloadState(
+                    phase = OfflineDownloadPhase.READY, downloadedBytes = alreadyReady,
+                    totalBytes = alreadyReady, message = readyMessage(alreadyReady),
+                    modelDirPath = installed.absolutePath
+                )
+                onReady(installed.absolutePath)
+                return@launch
+            }
             stateFlow.value = OfflineModelDownloadState(
                 phase = OfflineDownloadPhase.DOWNLOADING,
                 message = connectingMsg
             )
-            val req = Request.Builder().url(cleanUrl).build()
-            downloadClient.newCall(req).execute().use { resp ->
+            openModelDownload(cleanUrl, pinnedHttpUrl).use { resp ->
                 if (!resp.isSuccessful) {
-                    error("模型下载 HTTP ${resp.code}（${resp.request.url.host}，国内网络可尝试填写 GitHub 镜像加速链接）")
+                    error("模型下载 HTTP ${resp.code}，请尝试手动切换下载源")
                 }
                 val body = resp.body ?: error("模型响应体为空")
                 val total = body.contentLength().coerceAtLeast(0L)
+                require(total <= OfflineModelArchive.MAX_DOWNLOAD_BYTES) { "模型下载大小超限" }
                 var readTotal = 0L
                 var lastEmit = 0L
                 tmpArchive.parentFile?.mkdirs()
@@ -290,6 +322,7 @@ object LocalSherpaAsrEngine {
                             if (!isActive) throw CancellationException("用户取消下载")
                             val n = inp.read(buf)
                             if (n <= 0) break
+                            require(readTotal <= OfflineModelArchive.MAX_DOWNLOAD_BYTES - n) { "模型下载大小超限" }
                             fos.write(buf, 0, n)
                             readTotal += n
                             val now = System.currentTimeMillis()
@@ -313,16 +346,18 @@ object LocalSherpaAsrEngine {
                 totalBytes = tmpArchive.length(),
                 message = extractingMsg
             )
-            extractTarBz2Safely(tmpArchive, tmpExtractDir)
+            val pinnedContents = if (pinnedHttpUrl == OfflineModelArchive.MAINLAND_SENSEVOICE_URL) {
+                OfflineModelArchive.senseVoiceMirrorPins()
+            } else null
+            OfflineModelArchive.verifyAndExtract(tmpArchive, tmpExtractDir, expectedSha256, pinnedContents) {
+                coroutineContext.ensureActive()
+            }
 
             val verifiedBytes = verifyAndSummarize(tmpExtractDir)
 
-            if (targetDir.exists()) targetDir.deleteRecursively()
+            coroutineContext.ensureActive()
             targetDir.parentFile?.mkdirs()
-            if (!tmpExtractDir.renameTo(targetDir)) {
-                tmpExtractDir.copyRecursively(targetDir, overwrite = true)
-                tmpExtractDir.deleteRecursively()
-            }
+            Files.move(tmpExtractDir.toPath(), targetDir.toPath())
             val finalDir = resolveFinalDir(targetDir)
             stateFlow.value = OfflineModelDownloadState(
                 phase = OfflineDownloadPhase.READY,
@@ -407,35 +442,6 @@ object LocalSherpaAsrEngine {
             runCatching { cachedPunctuator?.release() }
             cachedPunctuator = null
             cachedPunctModelPath = ""
-        }
-    }
-
-    private fun extractTarBz2Safely(archiveFile: File, destDir: File) {
-        destDir.mkdirs()
-        val destCanonical = destDir.canonicalPath
-        FileInputStream(archiveFile).use { fis ->
-            BufferedInputStream(fis, 64 * 1024).use { bis ->
-                BZip2CompressorInputStream(bis).use { bzis ->
-                    TarArchiveInputStream(bzis).use { tis ->
-                        var entry = tis.nextEntry
-                        while (entry != null) {
-                            val outFile = File(destDir, entry.name)
-                            if (!outFile.canonicalPath.startsWith(destCanonical)) {
-                                error("检测到非法压缩包路径：${entry.name}")
-                            }
-                            if (entry.isDirectory) {
-                                outFile.mkdirs()
-                            } else {
-                                outFile.parentFile?.mkdirs()
-                                FileOutputStream(outFile).use { fos ->
-                                    tis.copyTo(fos, 64 * 1024)
-                                }
-                            }
-                            entry = tis.nextEntry
-                        }
-                    }
-                }
-            }
         }
     }
 

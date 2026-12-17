@@ -13,6 +13,51 @@ import java.util.Calendar
 class ClassAlarmSchedulerTest {
 
     @Test
+    fun aWeekOrPositionTemplateMustNotCreateAnotherPreClassRecordingAlarm() {
+        val first = CourseItem(
+            id = "synthetic-first",
+            name = "Synthetic workshop",
+            teacher = "Synthetic teacher",
+            room = "Practice room",
+            dayOfWeek = 0,
+            slotId = "1",
+            startTime = "08:00",
+            endTime = "09:35",
+            activeWeeks = setOf(14, 15),
+            autoRecord = true
+        )
+        val second = first.copy(
+            id = "synthetic-second",
+            slotId = "3",
+            startTime = "09:45",
+            endTime = "11:20"
+        )
+        val beforeClass = Calendar.getInstance().apply {
+            clear()
+            set(2026, Calendar.NOVEMBER, 30, 7, 0, 0)
+        }.timeInMillis
+
+        val variants = listOf(
+            second,
+            second.copy(lecturePromptPresetId = "builtin_talk"),
+            second.copy(lecturePromptOverrides = mapOf(14 to "builtin_practicum")),
+            second.copy(lecturePromptOverrides = mapOf(15 to "builtin_practicum"))
+        )
+        for (variant in variants) {
+            val schedule = listOf(first, variant)
+            assertNotNull(ClassAlarmScheduler.computeRescheduledTriggerMillis(
+                first, 14, 3, beforeClass, allCourses = schedule
+            ))
+            assertNull(ClassAlarmScheduler.computeRescheduledTriggerMillis(
+                variant, 14, 3, beforeClass, allCourses = schedule
+            ))
+            assertNotNull(ClassAlarmScheduler.computeRescheduledTriggerMillis(
+                variant, 14, 3, beforeClass, mergeConsecutive = false, allCourses = schedule
+            ))
+        }
+    }
+
+    @Test
     fun computeRescheduledTriggerSkipsCourseInactiveNextWeek() {
         // 仅在第 13 周周三上的课程，在周三下课后重排闹钟会推算到下周（第 14 周）周三，应校验第 14 周无课而返回 null
         val courseOnlyWeek13 = CourseItem(
@@ -295,7 +340,7 @@ class ClassAlarmSchedulerTest {
             id = "c_xigai",
             name = "习近平新时代中国特色社会主义思想概论",
             teacher = "王老师",
-            room = "3-A101",
+            room = "MOCK-R03",
             dayOfWeek = 0, // 周一
             slotId = "7",
             startTime = "16:35",

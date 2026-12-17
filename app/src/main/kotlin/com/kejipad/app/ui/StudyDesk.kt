@@ -179,7 +179,7 @@ internal class StudyStore(context: Context, val semester: String) {
 internal fun StudyDesk(
     active: Boolean,
     openNote: (String) -> Unit,
-    openNoteAt: (String, Int?, String, String) -> Unit = { id, _, _, _ -> openNote(id) },
+    openNoteAt: (StudyNoteSource, String) -> Unit,
     jumpCourse: String = "",
     jumpNoteId: String = "",
     jumpQuestionId: String = "",

@@ -21,7 +21,7 @@ internal const val WIDGET_TODAY_TALL_HEIGHT_DP = 144
 private const val MAX_TEACHING_WEEK = 52
 
 internal enum class AgendaFace(val rowLimit: Int) {
-    NEXT(0), TODAY(2), TODAY_TALL(3)
+    NEXT(0), TODAY(2), TODAY_TALL(3), WEEK(0)
 }
 
 internal fun agendaFace(widthDp: Int, heightDp: Int): AgendaFace = when {
@@ -59,6 +59,8 @@ private val agendaClockFormat = DateTimeFormatter.ofPattern("H:mm", Locale.ROOT)
     .withResolverStyle(ResolverStyle.STRICT)
 private val agendaDisplayClock = DateTimeFormatter.ofPattern("HH:mm", Locale.ROOT)
 internal fun agendaTime(start: LocalDateTime): String = start.format(agendaDisplayClock)
+internal fun agendaParseClock(value: String): LocalTime? =
+    runCatching { LocalTime.parse(value.trim(), agendaClockFormat) }.getOrNull()
 
 internal fun agendaDay(date: LocalDate, today: LocalDate): String = when (date) {
     today -> "今天"
@@ -79,21 +81,21 @@ internal fun allowRecordingWidgetAction(
     currentSessionId == requestedSessionId && currentPaused != requestedPaused
 
 /** Timetable occurrences are independent of reminder lead time and recording-only opt-outs. */
-internal fun resolveWidgetAgenda(semester: SemesterData?, now: LocalDateTime): WidgetAgenda {
+internal fun resolveWidgetAgenda(
+    semester: SemesterData?, now: LocalDateTime, showWeekend: Boolean = true
+): WidgetAgenda {
     val today = now.toLocalDate()
     if (semester == null) return WidgetAgenda(now, emptyList(), null, null)
-    val todayMonday = today.with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-    val weekOne = runCatching {
-        LocalDate.parse(semester.startDate.trim()).with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))
-    }.getOrElse { todayMonday.minusWeeks((semester.currentWeek.coerceIn(1, MAX_TEACHING_WEEK) - 1).toLong()) }
+    val todayMonday = widgetWeekMonday(today)
+    val weekOne = widgetTermWeekOne(semester, todayMonday)
     val yesterday = today.minusDays(1)
     val firstWeek = maxOf(1, ChronoUnit.WEEKS.between(weekOne, yesterday
         .with(TemporalAdjusters.previousOrSame(DayOfWeek.MONDAY))).toInt() + 1)
     val lessons = ArrayList<AgendaLesson>()
     for (course in semester.courses) {
         if (course.dayOfWeek !in 0..6) continue
-        val start = runCatching { LocalTime.parse(course.startTime.trim(), agendaClockFormat) }.getOrNull() ?: continue
-        val end = runCatching { LocalTime.parse(course.endTime.trim(), agendaClockFormat) }.getOrNull() ?: continue
+        val start = agendaParseClock(course.startTime) ?: continue
+        val end = agendaParseClock(course.endTime) ?: continue
         if (end == start) continue
         val lastWeek = (course.activeWeeks.maxOrNull() ?: course.endWeek).coerceAtMost(MAX_TEACHING_WEEK)
         for (week in firstWeek..lastWeek) {
@@ -108,7 +110,8 @@ internal fun resolveWidgetAgenda(semester: SemesterData?, now: LocalDateTime): W
         val time = lecture.resolveTime() ?: return@forEach
         if (time.start.toLocalDate() >= today) lessons += AgendaLesson(null, time.start, time.end, lecture)
     }
-    val sorted = lessons.sortedWith(compareBy<AgendaLesson> { it.start }.thenBy { it.stableId })
+    val sorted = lessons.filter { showWeekend || it.start.dayOfWeek.value <= 5 }
+        .sortedWith(compareBy<AgendaLesson> { it.start }.thenBy { it.stableId })
     val startsToday = sorted.filter { it.start.toLocalDate() == today }
     val ongoing = sorted.firstOrNull { it.start <= now && it.end?.isAfter(now) == true }
     val todayLessons = if (ongoing != null && ongoing.start.toLocalDate() < today) listOf(ongoing) + startsToday

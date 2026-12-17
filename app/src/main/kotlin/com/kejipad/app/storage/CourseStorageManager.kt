@@ -135,9 +135,9 @@ object CourseStorageManager {
         val importDates = fileDates(context).all
 
         // 扫描层级目录：课记Pad / {学期} / {课程} / 文件
-        root.listFiles()?.filter { it.isDirectory }?.forEach { semDir ->
-            semDir.listFiles()?.filter { it.isDirectory }?.forEach { courseDir ->
-                courseDir.listFiles()?.filter { it.isFile }?.forEach { f ->
+        root.listFiles()?.filter { it.name != LIBRARY_TRASH_FOLDER && it.isDirectory && !java.nio.file.Files.isSymbolicLink(it.toPath()) }?.forEach { semDir ->
+            semDir.listFiles()?.filter { it.isDirectory && !java.nio.file.Files.isSymbolicLink(it.toPath()) }?.forEach { courseDir ->
+                courseDir.listFiles()?.filter { it.isFile && !java.nio.file.Files.isSymbolicLink(it.toPath()) }?.forEach { f ->
                     val ext = f.extension.lowercase()
                     if (ext == "kjframes" || ext == "partial") return@forEach
                     val isAudio = ext in setOf("m4a", "mp3", "wav", "aac", "ogg")

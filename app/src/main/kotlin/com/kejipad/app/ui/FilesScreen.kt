@@ -1,9 +1,13 @@
 package com.kejipad.app.ui
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import com.kejipad.app.ui.theme.keJiColors
 import com.kejipad.app.ui.theme.onTint
 import com.kejipad.app.ui.components.KeJiAlertDialog
 import android.media.MediaPlayer
+import android.provider.DocumentsContract
+import androidx.activity.compose.rememberLauncherForActivityResult
+import androidx.activity.result.contract.ActivityResultContracts
 import android.widget.Toast
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.BorderStroke
@@ -37,7 +41,6 @@ import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.automirrored.filled.ArrowBack
 import androidx.compose.material.icons.automirrored.filled.MenuBook
 import androidx.compose.material.icons.filled.AudioFile
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
 import androidx.compose.material.icons.filled.Description
@@ -71,6 +74,7 @@ import androidx.compose.ui.hapticfeedback.HapticFeedbackType
 import androidx.compose.ui.platform.LocalHapticFeedback
 import androidx.compose.runtime.Composable
 import androidx.compose.runtime.DisposableEffect
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.collectAsState
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
@@ -96,12 +100,28 @@ import com.kejipad.app.model.libraryTime
 import com.kejipad.app.model.recordedDurationSec
 import com.kejipad.app.model.prepareFileRecordingNote
 import com.kejipad.app.storage.CourseStorageManager
+import com.kejipad.app.storage.LibraryBatchException
+import com.kejipad.app.storage.LibraryBatchIssue
+import com.kejipad.app.storage.LibraryFileTrash
+import com.kejipad.app.storage.LibraryTrashContents
+import com.kejipad.app.storage.LibraryTrashResult
+import com.kejipad.app.storage.LibraryTrashStatus
+import com.kejipad.app.storage.LIBRARY_BATCH_LIMIT
+import com.kejipad.app.storage.LIBRARY_ZIP_MAX_BYTES
+import com.kejipad.app.storage.libraryBatchShareIntent
+import com.kejipad.app.storage.planLibraryBatch
+import com.kejipad.app.storage.visibleLibrarySelection
+import com.kejipad.app.storage.writeLibraryZip
 import com.kejipad.app.ui.components.KeJiEmptyState
 import com.kejipad.app.ui.components.KeJiStatusTag
 import com.kejipad.app.ui.components.KeJiStatusTone
 import com.kejipad.app.ui.components.LocalKeJiFeedback
 import com.kejipad.app.ui.theme.KeJiRadius
+import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Dispatchers
+import kotlinx.coroutines.NonCancellable
+import kotlinx.coroutines.currentCoroutineContext
+import kotlinx.coroutines.ensureActive
 import kotlinx.coroutines.launch
 import kotlinx.coroutines.withContext
 import java.io.File
@@ -195,6 +215,116 @@ fun FilesScreen(
         }
     }
 
+    var batchMode by rememberSaveable { mutableStateOf(false) }
+    var selectedBatchPaths by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var pendingZipPaths by rememberSaveable { mutableStateOf(arrayListOf<String>()) }
+    var batchBusy by remember { mutableStateOf(false) }
+    val visibleBatchPaths = remember(shownFiles) { shownFiles.map { it.file.absolutePath }.distinct() }
+    val chosenBatchPaths = remember(selectedBatchPaths, visibleBatchPaths) {
+        visibleLibrarySelection(selectedBatchPaths.toSet(), visibleBatchPaths)
+    }
+
+    fun batchMessage(text: String) {
+        Toast.makeText(context, text, Toast.LENGTH_LONG).show()
+    }
+
+    fun clearBatchMode() {
+        batchMode = false
+        selectedBatchPaths = arrayListOf()
+    }
+
+    fun toggleBatchPath(path: String) {
+        if (batchBusy || path !in visibleBatchPaths) return
+        val selectedNow = visibleLibrarySelection(selectedBatchPaths.toSet(), visibleBatchPaths)
+        if (path in selectedNow) selectedBatchPaths = ArrayList(selectedNow - path)
+        else if (selectedNow.size >= LIBRARY_BATCH_LIMIT)
+            batchMessage("一次最多选择 $LIBRARY_BATCH_LIMIT 个文件。")
+        else selectedBatchPaths = ArrayList(selectedNow + path)
+    }
+
+    fun batchError(error: Exception): String = when ((error as? LibraryBatchException)?.issue) {
+        LibraryBatchIssue.TOO_MANY -> "一次最多处理 $LIBRARY_BATCH_LIMIT 个文件。"
+        LibraryBatchIssue.TOO_LARGE -> "选中文件超过 2 GB，请分几次导出。"
+        LibraryBatchIssue.MISSING, LibraryBatchIssue.MODIFIED, LibraryBatchIssue.OUTSIDE_LIBRARY ->
+            "所选文件已变动或不在文件库中，请刷新后重试。"
+        LibraryBatchIssue.EMPTY -> "请先选择文件。"
+        null -> "操作未完成，请检查可用空间或换一个保存位置。"
+    }
+
+    val createBatchZip = rememberLauncherForActivityResult(ActivityResultContracts.CreateDocument("application/zip")) { uri ->
+        val paths = pendingZipPaths.toList()
+        pendingZipPaths = arrayListOf()
+        if (uri == null || paths.isEmpty()) return@rememberLauncherForActivityResult
+        if (uri.scheme != "content" || uri.authority == "${context.packageName}.fileprovider" ||
+            !DocumentsContract.isDocumentUri(context, uri)) {
+            batchMessage("这个位置不支持保存 ZIP，请换一个位置。")
+            return@rememberLauncherForActivityResult
+        }
+        batchBusy = true
+        scope.launch {
+            var destinationOpened = false
+            suspend fun removePartial(): Boolean = withContext(NonCancellable + Dispatchers.IO) {
+                runCatching { DocumentsContract.deleteDocument(context.contentResolver, uri) }.getOrDefault(false)
+            }
+            try {
+                withContext(Dispatchers.IO) {
+                    val entries = planLibraryBatch(CourseStorageManager.getRootDir(context),
+                        paths.map(::File), maxBytes = LIBRARY_ZIP_MAX_BYTES)
+                    val cancellation = currentCoroutineContext()
+                    val output = context.contentResolver.openOutputStream(uri, "w")
+                        ?: throw java.io.IOException()
+                    destinationOpened = true
+                    output.use { writeLibraryZip(entries, it) { cancellation.ensureActive() } }
+                }
+                batchMessage("已导出 ZIP，原文件保留。")
+            } catch (cancelled: CancellationException) {
+                removePartial()
+                throw cancelled
+            } catch (error: Exception) {
+                val hadPartial = destinationOpened
+                val removed = removePartial()
+                batchMessage(batchError(error) + if (hadPartial && !removed) " 保存位置可能留有不完整 ZIP。" else "")
+            } finally {
+                batchBusy = false
+            }
+        }
+    }
+
+    fun preflightBatch(export: Boolean) {
+        if (batchBusy || pendingZipPaths.isNotEmpty() || chosenBatchPaths.isEmpty()) return
+        val paths = chosenBatchPaths
+        batchBusy = true
+        scope.launch {
+            try {
+                val entries = withContext(Dispatchers.IO) {
+                    planLibraryBatch(CourseStorageManager.getRootDir(context),
+                        paths.map(::File), maxBytes = if (export) LIBRARY_ZIP_MAX_BYTES else Long.MAX_VALUE)
+                }
+                if (export) {
+                    pendingZipPaths = ArrayList(entries.map { it.source.absolutePath })
+                    createBatchZip.launch("课记Pad文件_${java.time.LocalDate.now()}.zip")
+                } else {
+                    val chooser = withContext(Dispatchers.IO) { libraryBatchShareIntent(context, entries) }
+                    context.startActivity(chooser)
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (error: Exception) {
+                pendingZipPaths = arrayListOf()
+                batchMessage(batchError(error))
+            } finally {
+                batchBusy = false
+            }
+        }
+    }
+
+    LaunchedEffect(visibleBatchPaths, isScanning, isActiveTab) {
+        if (!isActiveTab) clearBatchMode()
+        else if (!isScanning) {
+            selectedBatchPaths = ArrayList(visibleLibrarySelection(selectedBatchPaths.toSet(), visibleBatchPaths))
+        }
+    }
+
     var playingPath by remember { mutableStateOf("") }
     var player by remember { mutableStateOf<MediaPlayer?>(null) }
     var renameTarget by remember { mutableStateOf<StoredFileItem?>(null) }
@@ -204,6 +334,103 @@ fun FilesScreen(
     var sortExpanded by remember { mutableStateOf(false) }
     var deleteTarget by remember { mutableStateOf<StoredFileItem?>(null) }
     val fileTasks = com.kejipad.app.ui.notes.rememberLectureTasks()
+
+    var batchTrashRequest by remember { mutableStateOf<List<String>?>(null) }
+    var batchTrashReport by remember { mutableStateOf<List<LibraryTrashResult>?>(null) }
+    var fileTrashOpen by rememberSaveable { mutableStateOf(false) }
+    var fileTrashRefresh by remember { mutableIntStateOf(0) }
+    var fileTrashContents by remember { mutableStateOf<LibraryTrashContents?>(null) }
+    var fileTrashLoadFailed by remember { mutableStateOf(false) }
+    var fileTrashLastResult by remember { mutableStateOf<LibraryTrashResult?>(null) }
+
+    LaunchedEffect(fileTrashOpen, fileTrashRefresh) {
+        if (fileTrashOpen) {
+            fileTrashLoadFailed = false
+            fileTrashContents = try {
+                withContext(Dispatchers.IO) {
+                    LibraryFileTrash(CourseStorageManager.getRootDir(context)).contents()
+                }
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                fileTrashLoadFailed = true
+                null
+            }
+        }
+    }
+
+    fun openFileTrash() {
+        batchTrashReport = null
+        fileTrashLastResult = null
+        fileTrashContents = null
+        fileTrashOpen = true
+    }
+
+    fun moveSelectedToTrash(paths: List<String>) {
+        batchTrashRequest = null
+        if (batchBusy || pendingZipPaths.isNotEmpty()) return
+        val visibleNow = paths.filter(visibleBatchPaths::contains)
+        val candidates = visibleNow.filterNot { it == organizingPath }
+        val busyFile = if (organizingPath in visibleNow)
+            listOf(LibraryTrashResult(File(organizingPath).name, LibraryTrashStatus.PROTECTED)) else emptyList()
+        val disappeared = paths.filterNot(visibleNow::contains).map { LibraryTrashResult(File(it).name, LibraryTrashStatus.MISSING) }
+        if (playingPath in visibleNow) {
+            runCatching { player?.release() }
+            player = null
+            playingPath = ""
+        }
+        batchBusy = true
+        scope.launch {
+            try {
+                batchTrashReport = withContext(Dispatchers.IO) {
+                    AppRepository.moveLibraryFilesToTrash(context, candidates.map(::File))
+                } + busyFile + disappeared
+                refreshTick++
+                clearBatchMode()
+            } catch (cancelled: CancellationException) {
+                throw cancelled
+            } catch (_: Exception) {
+                batchMessage("操作未完成。请刷新列表，已移走的文件可到回收站查看。")
+                refreshTick++
+            } finally {
+                batchBusy = false
+            }
+        }
+    }
+
+    batchTrashRequest?.let { paths ->
+        KeJiAlertDialog(
+            onDismissRequest = { batchTrashRequest = null },
+            title = { Text("把选中的 ${paths.size} 项移到回收站？") },
+            text = { Text("不会永久删除，也不会立即释放存储空间。仍被课堂笔记引用、等待整理或在录音中的文件会跳过。历史录音目录、链接和已失效文件也不会移动。") },
+            confirmButton = { Button(onClick = { moveSelectedToTrash(paths) }) { Text("移到回收站") } },
+            dismissButton = { TextButton(onClick = { batchTrashRequest = null }) { Text("取消") } }
+        )
+    }
+    batchTrashReport?.let { report ->
+        LibraryTrashReport(report, onClose = { batchTrashReport = null }, onOpenTrash = ::openFileTrash)
+    }
+    if (fileTrashOpen) LibraryTrashDialog(fileTrashContents, batchBusy, fileTrashLoadFailed, fileTrashLastResult,
+        onRestore = { entry ->
+            if (!batchBusy) {
+                batchBusy = true
+                scope.launch {
+                    try {
+                        fileTrashLastResult = withContext(Dispatchers.IO) {
+                            AppRepository.restoreLibraryFileFromTrash(context, entry.id)
+                        }
+                        fileTrashRefresh++
+                        refreshTick++
+                    } catch (cancelled: CancellationException) {
+                        throw cancelled
+                    } catch (_: Exception) {
+                        fileTrashLastResult = LibraryTrashResult(entry.name, LibraryTrashStatus.FAILED)
+                    } finally {
+                        batchBusy = false
+                    }
+                }
+            }
+        }, onClose = { fileTrashOpen = false })
 
     val courseNameCandidates = remember(allCourses) {
         allCourses.map { it.name.trim() }.filter { it.isNotBlank() }.distinct()
@@ -302,8 +529,10 @@ fun FilesScreen(
     ) { scaffoldPadding ->
     BoxWithConstraints(modifier = Modifier.fillMaxSize().padding(scaffoldPadding)) {
         val isWide = maxWidth >= 720.dp
-        if (isActiveTab && !isWide && mobileShowFiles) {
-            BackHandler { mobileShowFiles = false }
+        if (isActiveTab && (batchMode || (!isWide && mobileShowFiles))) {
+            BackHandler(enabled = !batchBusy) {
+                if (batchMode) clearBatchMode() else mobileShowFiles = false
+            }
         }
         val showFolderPane = isWide || !mobileShowFiles
         val showFilesPane = isWide || mobileShowFiles
@@ -416,7 +645,7 @@ fun FilesScreen(
                 ) {
                     if (!isWide) {
                         Row(verticalAlignment = Alignment.CenterVertically) {
-                            TextButton(onClick = { mobileShowFiles = false }, shape = RoundedCornerShape(KeJiRadius.Control)) {
+                            TextButton(onClick = { if (batchMode) clearBatchMode() else mobileShowFiles = false }, shape = RoundedCornerShape(KeJiRadius.Control)) {
                                 Icon(Icons.AutoMirrored.Filled.ArrowBack, contentDescription = null, modifier = Modifier.size(16.dp))
                                 Spacer(Modifier.width(4.dp))
                                 Text("返回目录")
@@ -452,11 +681,33 @@ fun FilesScreen(
                                     }
                                 }
                             }
-                            IconButton(onClick = { refreshTick++ }) {
+                            if (!batchMode) {
+                                TextButton(onClick = { batchMode = true }, enabled = !isScanning && shownFiles.isNotEmpty()) {
+                                    Text("多选")
+                                }
+                            }
+                            IconButton(onClick = { refreshTick++ }, enabled = !batchBusy) {
                                 Icon(Icons.Default.Refresh, contentDescription = "刷新文件")
                             }
                         }
                     }
+
+                    if (batchMode) LibraryBatchActions(
+                        count = chosenBatchPaths.size,
+                        allVisibleSelected = visibleBatchPaths.isNotEmpty() && chosenBatchPaths.size == visibleBatchPaths.size,
+                        hasVisibleFiles = !isScanning && visibleBatchPaths.isNotEmpty(),
+                        busy = batchBusy || pendingZipPaths.isNotEmpty(),
+                        onToggleVisible = {
+                            if (chosenBatchPaths.size == visibleBatchPaths.size) selectedBatchPaths = arrayListOf()
+                            else if (visibleBatchPaths.size > LIBRARY_BATCH_LIMIT)
+                                batchMessage("当前列表超过 $LIBRARY_BATCH_LIMIT 个文件，请先缩小筛选范围。")
+                            else selectedBatchPaths = ArrayList(visibleBatchPaths)
+                        },
+                        onShare = { preflightBatch(export = false) },
+                        onExport = { preflightBatch(export = true) },
+                        onClose = ::clearBatchMode,
+                        onTrash = { batchTrashRequest = chosenBatchPaths.takeIf { it.isNotEmpty() } }
+                    )
 
                     Row(Modifier.fillMaxWidth()) {
                         OutlinedTextField(
@@ -478,6 +729,9 @@ fun FilesScreen(
                             shape = RoundedCornerShape(KeJiRadius.Card),
                             modifier = Modifier.weight(1f)
                         )
+                        if (!batchMode) {
+                            TextButton(onClick = ::openFileTrash, enabled = !batchBusy) { Text("回收站") }
+                        }
                     }
 
                     if (isScanning && allFiles.isEmpty()) {
@@ -531,6 +785,18 @@ fun FilesScreen(
                                 contentPadding = PaddingValues(vertical = 4.dp)
                             ) {
                                 itemsIndexed(shownFiles, key = { _, it -> it.file.absolutePath }) { idx, item ->
+                                    if (batchMode) {
+                                        val path = item.file.absolutePath
+                                        LibraryBatchFileRow(
+                                            title = item.file.name,
+                                            detail = "${item.courseName} · ${CourseStorageManager.formatSize(item.sizeBytes)}",
+                                            checked = path in chosenBatchPaths,
+                                            enabled = !batchBusy && !isScanning,
+                                            onToggle = { toggleBatchPath(path) }
+                                        )
+                                        HorizontalDivider(color = MaterialTheme.colorScheme.outlineVariant.copy(alpha = 0.45f))
+                                        return@itemsIndexed
+                                    }
                                     val isPlaying = playingPath == item.file.absolutePath
                                     val note = linkedNotes[item.file.absolutePath]
                                     val job = note?.id?.let(pendingById::get)
@@ -680,7 +946,7 @@ fun FilesScreen(
                                                         }
                                                         DropdownMenuItem(
                                                             text = { Text(if (isProcessing) "处理中…" else "转写整理") },
-                                                            leadingIcon = { Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(18.dp)) },
+                                                            leadingIcon = { Icon(KeJiAiGlyphs.Transcript, contentDescription = null, modifier = Modifier.size(18.dp)) },
                                                             enabled = !isProcessing,
                                                             onClick = {
                                                                 menuExpanded = false

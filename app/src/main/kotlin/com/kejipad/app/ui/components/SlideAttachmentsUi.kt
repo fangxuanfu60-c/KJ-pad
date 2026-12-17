@@ -1,5 +1,6 @@
 package com.kejipad.app.ui.components
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import com.kejipad.app.ui.theme.keJiColors
 import com.kejipad.app.ui.theme.KeJiRadius
 import android.graphics.BitmapFactory
@@ -26,7 +27,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.verticalScroll
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.AddPhotoAlternate
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.CameraAlt
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.Delete
@@ -138,7 +138,7 @@ fun SlideAttachmentsStrip(
                             if (isBatchAnalyzing) {
                                 CircularProgressIndicator(modifier = Modifier.size(11.dp), strokeWidth = 1.5.dp)
                             } else {
-                                Icon(Icons.Default.AutoAwesome, contentDescription = null, modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.secondary)
+                                Icon(KeJiAiGlyphs.ImageAnalysis, contentDescription = null, modifier = Modifier.size(13.dp), tint = MaterialTheme.colorScheme.secondary)
                             }
                             Text(
                                 text = if (isBatchAnalyzing) "识图中…" else "批量识图 ($pendingVisionCount)",
@@ -291,7 +291,7 @@ fun SlideAttachmentsStrip(
                                         CircularProgressIndicator(modifier = Modifier.size(12.dp), strokeWidth = 1.5.dp)
                                     } else {
                                         Icon(
-                                            Icons.Default.AutoAwesome,
+                                            KeJiAiGlyphs.ImageAnalysis,
                                             contentDescription = "AI 看图解析",
                                             modifier = Modifier
                                                 .size(15.dp)
@@ -426,7 +426,7 @@ internal fun SlideImageLightboxDialog(
                                     if (isAnalyzing) {
                                         CircularProgressIndicator(modifier = Modifier.size(13.dp), strokeWidth = 1.8.dp, color = Color.White)
                                     } else {
-                                        Icon(Icons.Default.AutoAwesome, contentDescription = null, tint = Color(0xFF7DD3FC), modifier = Modifier.size(15.dp))
+                                        Icon(KeJiAiGlyphs.ImageAnalysis, contentDescription = null, tint = Color(0xFF7DD3FC), modifier = Modifier.size(15.dp))
                                     }
                                     Text(
                                         text = when {

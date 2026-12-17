@@ -1,5 +1,6 @@
 package com.kejipad.app.ui.notes
 
+import com.kejipad.app.ui.theme.KeJiAiGlyphs
 import androidx.compose.ui.draw.drawBehind
 import androidx.compose.ui.geometry.CornerRadius
 import androidx.compose.ui.geometry.Offset
@@ -42,7 +43,6 @@ import androidx.compose.foundation.shape.RoundedCornerShape
 import androidx.compose.foundation.text.BasicTextField
 import androidx.compose.material.icons.Icons
 import androidx.compose.material.icons.filled.Add
-import androidx.compose.material.icons.filled.AutoAwesome
 import androidx.compose.material.icons.filled.Backup
 import androidx.compose.material.icons.filled.Close
 import androidx.compose.material.icons.filled.DeleteSweep
@@ -579,12 +579,15 @@ internal fun NotesIndexPane(
                                                 )
                                             }
                                             if (hasStudyQuestions) {
-                                                Text(
-                                                    text = "✦题",
-                                                    style = MaterialTheme.typography.labelSmall,
-                                                    fontWeight = FontWeight.SemiBold,
-                                                    color = keJiColors.success.onTint(0.12f)
-                                                )
+                                                val questionInk = keJiColors.success.onTint(0.12f)
+                                                Row(
+                                                    verticalAlignment = Alignment.CenterVertically,
+                                                    horizontalArrangement = Arrangement.spacedBy(2.dp)
+                                                ) {
+                                                    Icon(KeJiAiGlyphs.Practice, null, Modifier.size(12.dp), tint = questionInk)
+                                                    Text("题", style = MaterialTheme.typography.labelSmall,
+                                                        fontWeight = FontWeight.SemiBold, color = questionInk)
+                                                }
                                             }
                                         }
                                     }
