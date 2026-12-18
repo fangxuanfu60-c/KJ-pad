@@ -1,6 +1,7 @@
 package com.kejipad.app.ai
 
 import kotlinx.coroutines.CancellationException
+import com.kejipad.app.security.SecureTransport
 import okhttp3.OkHttpClient
 import org.json.JSONObject
 import java.util.Locale
@@ -11,7 +12,9 @@ import java.util.concurrent.TimeUnit
  */
 internal object AiHttpSupport {
 
-    val client: OkHttpClient = OkHttpClient.Builder()
+    val client: OkHttpClient = SecureTransport.onlyHttps(
+        OkHttpClient.Builder(), "模型接口只支持有效的 HTTPS 地址；不跟随重定向"
+    )
         .connectionPool(okhttp3.ConnectionPool(8, 5, TimeUnit.MINUTES))
         .retryOnConnectionFailure(true)
         .connectTimeout(12, TimeUnit.SECONDS)

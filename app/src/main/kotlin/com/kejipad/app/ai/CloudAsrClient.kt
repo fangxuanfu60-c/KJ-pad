@@ -67,9 +67,9 @@ internal object CloudAsrClient {
     }
 
     fun resolveDashScopeOrigin(baseUrl: String): String {
-        val trimmed = baseUrl.trim()
-        val match = Regex("^(https?://[^/]+)", RegexOption.IGNORE_CASE).find(trimmed)
-        return match?.groupValues?.get(1) ?: "https://dashscope.aliyuncs.com"
+        val endpoint = com.kejipad.app.security.SecureTransport.parseHttps(baseUrl)
+            ?: throw IllegalArgumentException("语音识别只支持有效的 HTTPS 地址")
+        return endpoint.newBuilder().encodedPath("/").query(null).fragment(null).build().toString().trimEnd('/')
     }
 
     internal fun buildDashScopeFileTransPayload(model: String, fileUrl: String): JSONObject =

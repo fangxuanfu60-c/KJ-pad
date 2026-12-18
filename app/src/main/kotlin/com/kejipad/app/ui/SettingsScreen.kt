@@ -1897,41 +1897,9 @@ private fun RecordingAndScheduleCard(
                     ServicePicker(delays.map { "$it 秒" }, delays.indexOf(settings.alertCountdownSec)) {
                         onUpdateSettings(settings.copy(alertCountdownSec = delays[it]))
                     }
-                        Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            Row(
-                                modifier = Modifier.fillMaxWidth(),
-                                horizontalArrangement = Arrangement.SpaceBetween,
-                                verticalAlignment = Alignment.CenterVertically
-                            ) {
-                                Text("教务自签证书信任白名单", style = MaterialTheme.typography.bodyMedium, fontWeight = FontWeight.SemiBold)
-                                if (settings.trustedEduHosts.isNotEmpty()) {
-                                    TextButton(onClick = { onUpdateSettings(settings.copy(trustedEduHosts = emptySet())) }, shape = RoundedCornerShape(KeJiRadius.Control)) {
-                                        Text("清空全部")
-                                    }
-                                }
-                            }
-                            if (settings.trustedEduHosts.isEmpty()) {
-                                Text(
-                                    text = "当前仅信任系统根证书（访问内网自签名教务 HTTPS 时将弹窗确认）。",
-                                    style = MaterialTheme.typography.labelSmall,
-                                    color = MaterialTheme.colorScheme.onSurfaceVariant
-                                )
-                            } else {
-                                FlowRow(
-                                    horizontalArrangement = Arrangement.spacedBy(8.dp),
-                                    verticalArrangement = Arrangement.spacedBy(6.dp)
-                                ) {
-                                    settings.trustedEduHosts.sorted().forEach { h ->
-                                        FilterChip(
-                                            selected = true,
-                                            onClick = { onUpdateSettings(settings.copy(trustedEduHosts = settings.trustedEduHosts - h)) },
-                                            label = { Text(h) },
-                                            trailingIcon = { Icon(Icons.Default.Close, contentDescription = "移除", modifier = Modifier.size(14.dp)) }
-                                        )
-                                    }
-                                }
-                            }
-                        }
+                        Text("教务证书采用 Android 系统验证。旧的按域名放行不再有效。",
+                            style = MaterialTheme.typography.labelSmall,
+                            color = MaterialTheme.colorScheme.onSurfaceVariant)
 
                         Column(verticalArrangement = Arrangement.spacedBy(4.dp)) {
                             Text("当前学期 1~${slots.size} 节精准作息：", style = MaterialTheme.typography.labelLarge, fontWeight = FontWeight.SemiBold)

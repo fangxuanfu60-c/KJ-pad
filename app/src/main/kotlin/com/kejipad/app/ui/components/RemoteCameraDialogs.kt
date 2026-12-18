@@ -62,7 +62,6 @@ import com.kejipad.app.remotecam.RemoteCameraClient
 import com.kejipad.app.remotecam.RemoteCapturePhase
 import com.kejipad.app.remotecam.RemoteCaptureProgress
 import com.kejipad.app.remotecam.RemoteCaptureSuccess
-import com.kejipad.remotecam.protocol.DiscoveredRemoteCamera
 import com.kejipad.remotecam.protocol.RemoteCameraProtocol
 import kotlinx.coroutines.CancellationException
 import kotlinx.coroutines.Job
@@ -83,47 +82,35 @@ fun RemoteCameraConfigPanel(
     var mode by remember(settings.remoteCameraMode) {
         mutableStateOf(if (settings.remoteCameraMode == "bluetooth") "bluetooth" else "wifi")
     }
-    var host by remember(settings.remoteCameraHost) { mutableStateOf(settings.remoteCameraHost) }
-    var portText by remember(settings.remoteCameraPort) { mutableStateOf(settings.remoteCameraPort.toString()) }
     var pin by remember(settings.remoteCameraPin) { mutableStateOf(settings.remoteCameraPin) }
-    var deviceName by remember(settings.remoteCameraDeviceName) { mutableStateOf(settings.remoteCameraDeviceName) }
     var btAddress by remember(settings.remoteCameraBtAddress) { mutableStateOf(settings.remoteCameraBtAddress) }
     var btName by remember(settings.remoteCameraBtName) { mutableStateOf(settings.remoteCameraBtName) }
-    var showAdvancedWifi by remember { mutableStateOf(false) }
-    var quickPaste by remember { mutableStateOf("") }
 
     var scanning by remember { mutableStateOf(false) }
-    var lanFound by remember { mutableStateOf<List<DiscoveredRemoteCamera>>(emptyList()) }
     var btPhones by remember { mutableStateOf<List<BondedBluetoothPhone>>(emptyList()) }
     var missingBtPerm by remember { mutableStateOf(!RemoteCameraClient.hasBluetoothConnectPermission(context)) }
-    var gatewayHint by remember { mutableStateOf<String?>(null) }
 
     var testing by remember { mutableStateOf(false) }
     var statusMessage by remember { mutableStateOf<Pair<Boolean, String>?>(null) }
 
     fun buildUpdatedSettings(): AppSettings = settings.copy(
         remoteCameraMode = mode,
-        remoteCameraHost = host.trim(),
-        remoteCameraPort = portText.trim().toIntOrNull()?.takeIf { it in 1..65535 } ?: RemoteCameraProtocol.DEFAULT_HTTP_PORT,
+        remoteCameraHost = "",
+        remoteCameraPort = RemoteCameraProtocol.DEFAULT_HTTP_PORT,
         remoteCameraPin = pin.trim(),
-        remoteCameraDeviceName = deviceName.trim(),
+        remoteCameraDeviceName = btName.trim(),
         remoteCameraBtAddress = btAddress.trim(),
         remoteCameraBtName = btName.trim()
     )
 
-    fun refreshDiscovery(targetMode: String = mode) {
+    fun refreshDiscovery() {
         scope.launch {
             scanning = true
-            val res = RemoteCameraClient.discoverNearbyPhones(
-                context = context,
-                scanLan = (targetMode == "wifi")
-            )
-            if (targetMode == "wifi") {
-                lanFound = res.lanCameras
-                gatewayHint = res.gatewayIp
+            val (phones, missing) = kotlinx.coroutines.withContext(kotlinx.coroutines.Dispatchers.IO) {
+                RemoteCameraClient.getBondedBluetoothDevices(context)
             }
-            btPhones = res.bondedBluetoothDevices
-            missingBtPerm = res.missingBluetoothPermission
+            btPhones = phones
+            missingBtPerm = missing
             scanning = false
         }
     }
@@ -132,12 +119,12 @@ fun RemoteCameraConfigPanel(
         contract = ActivityResultContracts.RequestPermission()
     ) { granted ->
         missingBtPerm = !granted
-        if (granted) refreshDiscovery(mode)
+        if (granted) refreshDiscovery()
     }
 
     LaunchedEffect(mode) {
         statusMessage = null
-        refreshDiscovery(mode)
+        refreshDiscovery()
     }
 
     Surface(
@@ -153,104 +140,22 @@ fun RemoteCameraConfigPanel(
             Row(Modifier.fillMaxWidth(), verticalAlignment = Alignment.CenterVertically) {
                 Column(Modifier.weight(1f), verticalArrangement = Arrangement.spacedBy(4.dp)) {
                     Text("课记随拍", style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
-                    Text(if (mode == "wifi") "连接同一网络，传输原图" else "在系统蓝牙中配对后直接连接",
+                    Text(if (mode == "wifi") "同一私有 Wi-Fi 传输原图；先在系统蓝牙配对验证手机" else "在系统蓝牙中配对后直接连接",
                         style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                 }
-                androidx.compose.material3.TextButton(onClick = { refreshDiscovery(mode) }, enabled = !scanning) {
+                androidx.compose.material3.TextButton(onClick = { refreshDiscovery() }, enabled = !scanning) {
                     Text(if (scanning) "正在查找…" else "查找设备")
                 }
             }
-            com.kejipad.app.ui.ServicePicker(listOf("热点 / Wi-Fi", "蓝牙直连"), if (mode == "wifi") 0 else 1) {
+            com.kejipad.app.ui.ServicePicker(listOf("Wi-Fi 加密连接", "蓝牙直连"), if (mode == "wifi") 0 else 1) {
                 mode = if (it == 0) "wifi" else "bluetooth"
                 statusMessage = null
             }
 
             // Step 2: Select Device + Enter 4-digit PIN (strictly tailored to selected mode)
             Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                Text("可用设备", style = MaterialTheme.typography.titleSmall)
+                Text("选择系统已配对的手机", style = MaterialTheme.typography.titleSmall)
 
-                if (mode == "wifi") {
-                    if (lanFound.isEmpty()) {
-                        Text(
-                            text = if (scanning) {
-                                "正在查找热点/局域网内的手机…"
-                            } else {
-                                "暂未发现设备。打开手机上的课记随拍，或手动连接。"
-                            },
-                            style = MaterialTheme.typography.bodySmall,
-                            color = MaterialTheme.colorScheme.onSurfaceVariant
-                        )
-                    } else {
-                        FlowRow(horizontalArrangement = Arrangement.spacedBy(8.dp), verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                            lanFound.forEach { cam ->
-                                val selected = host.trim() == cam.host && portText.trim() == cam.port.toString()
-                                Surface(
-                                    shape = RoundedCornerShape(KeJiRadius.Control),
-                                    color = if (selected) MaterialTheme.colorScheme.primary.copy(alpha = 0.14f) else MaterialTheme.colorScheme.background,
-                                    border = BorderStroke(1.dp, if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.outlineVariant),
-                                    modifier = Modifier.clickable {
-                                        host = cam.host
-                                        portText = cam.port.toString()
-                                        deviceName = cam.deviceName
-                                    }
-                                ) {
-                                    Text(
-                                        text = "${if (selected) "✓ " else ""}${cam.deviceName}（${cam.viaLabel}）",
-                                        modifier = Modifier.padding(horizontal = 12.dp, vertical = 7.dp),
-                                        style = MaterialTheme.typography.labelMedium,
-                                        fontWeight = if (selected) FontWeight.Bold else FontWeight.Medium,
-                                        color = if (selected) MaterialTheme.colorScheme.primary else MaterialTheme.colorScheme.onSurface
-                                    )
-                                }
-                            }
-                        }
-                    }
-
-                    TextButton(onClick = { showAdvancedWifi = !showAdvancedWifi }, shape = RoundedCornerShape(KeJiRadius.Control)) {
-                        Text(
-                            text = if (showAdvancedWifi) "收起手动连接  ▴" else "手动连接  ▾",
-                            style = MaterialTheme.typography.labelSmall
-                        )
-                    }
-                    AnimatedVisibility(visible = showAdvancedWifi) {
-                        Column(verticalArrangement = Arrangement.spacedBy(8.dp)) {
-                            OutlinedTextField(
-                                value = quickPaste,
-                                onValueChange = { raw ->
-                                    quickPaste = raw
-                                    RemoteCameraProtocol.parsePairingInput(raw)?.let { parsed ->
-                                        host = parsed.host
-                                        portText = parsed.port.toString()
-                                        if (parsed.pin.isNotBlank()) pin = parsed.pin
-                                        statusMessage = true to "已识别地址 ${parsed.host}:${parsed.port}"
-                                    }
-                                },
-                                label = { Text("粘贴随拍连接信息") },
-                                singleLine = true,
-                                modifier = Modifier.fillMaxWidth(),
-                                shape = RoundedCornerShape(KeJiRadius.Card)
-                            )
-                            Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                                OutlinedTextField(
-                                    value = host,
-                                    onValueChange = { host = it },
-                                    label = { Text("手机 IP（默认热点网关可留空）") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(1.5f),
-                                    shape = RoundedCornerShape(KeJiRadius.Card)
-                                )
-                                OutlinedTextField(
-                                    value = portText,
-                                    onValueChange = { portText = it.filter { ch -> ch.isDigit() }.take(5) },
-                                    label = { Text("端口") },
-                                    singleLine = true,
-                                    modifier = Modifier.weight(0.65f),
-                                    shape = RoundedCornerShape(KeJiRadius.Card)
-                                )
-                            }
-                        }
-                    }
-                } else {
                     if (missingBtPerm && Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
                         OutlinedButton(
                             onClick = { btPermLauncher.launch(Manifest.permission.BLUETOOTH_CONNECT) },
@@ -286,8 +191,6 @@ fun RemoteCameraConfigPanel(
                             }
                         }
                     }
-                }
-
                 // Single simple 4-digit PIN input
                 OutlinedTextField(
                     value = pin,
@@ -408,16 +311,14 @@ fun RemoteCameraCaptureDialog(
     val scope = rememberCoroutineScope()
 
     val isBtMode = settings.remoteCameraMode == "bluetooth"
-    val needsSetup = settings.remoteCameraPin.trim().length < 4 ||
-        (isBtMode && settings.remoteCameraBtAddress.isBlank()) ||
-        (!isBtMode && settings.remoteCameraHost.isBlank() && RemoteCameraClient.resolveGatewayIpv4(context).isNullOrBlank())
+    val needsSetup = settings.remoteCameraPin.trim().length < 4 || settings.remoteCameraBtAddress.isBlank()
 
     var showPairingEditor by remember(needsSetup) { mutableStateOf(needsSetup) }
     var progress by remember {
         mutableStateOf(
             RemoteCaptureProgress(
                 phase = RemoteCapturePhase.RESOLVING,
-                channelLabel = if (isBtMode) "蓝牙直连" else "热点 / Wi-Fi",
+                channelLabel = if (isBtMode) "蓝牙直连" else "Wi-Fi 加密连接",
                 message = "准备向手机发起拍照请求…"
             )
         )
@@ -454,10 +355,7 @@ fun RemoteCameraCaptureDialog(
     }
 
     if (showPairingEditor) {
-        val editedReady = settings.remoteCameraPin.trim().length >= 4 &&
-            ((settings.remoteCameraMode == "bluetooth" && settings.remoteCameraBtAddress.isNotBlank()) ||
-                (settings.remoteCameraMode != "bluetooth" &&
-                    (settings.remoteCameraHost.isNotBlank() || RemoteCameraClient.resolveGatewayIpv4(context) != null)))
+        val editedReady = settings.remoteCameraPin.trim().length >= 4 && settings.remoteCameraBtAddress.isNotBlank()
         KeJiAlertDialog(
             onDismissRequest = {
                 captureJob?.cancel()

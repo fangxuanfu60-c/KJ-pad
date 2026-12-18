@@ -9,6 +9,9 @@ import java.io.FileInputStream
 import java.io.InputStream
 import java.io.OutputStream
 import java.net.InetSocketAddress
+import java.net.InetAddress
+import javax.net.ssl.SSLServerSocket
+import javax.net.ssl.SSLSocket
 import java.net.ServerSocket
 import java.net.Socket
 import java.net.SocketException
@@ -25,12 +28,16 @@ import java.util.concurrent.atomic.AtomicBoolean
 class CompanionHttpServer(
     private val requestedPort: Int = RemoteCameraProtocol.DEFAULT_HTTP_PORT,
     private val deviceNameProvider: () -> String,
-    private val store: RemoteCaptureSessionStore
+    private val store: RemoteCaptureSessionStore,
+    private val tlsListener: (() -> SSLServerSocket)? = null,
+    private val canAcceptPeer: (InetAddress) -> Boolean = { false },
+    private val authorizeLan: ((String) -> SecureLanGrant?)? = null
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: ServerSocket? = null
     private var acceptThread: Thread? = null
     private var workerPool: ExecutorService? = null
+    private val activeSockets = java.util.concurrent.ConcurrentHashMap.newKeySet<Socket>()
 
     val boundPort: Int
         get() = serverSocket?.localPort ?: requestedPort
@@ -40,21 +47,38 @@ class CompanionHttpServer(
 
     fun start(): Int {
         if (running.get()) return boundPort
-        val ss = ServerSocket().apply {
-            reuseAddress = true
-            bind(InetSocketAddress("0.0.0.0", requestedPort))
+        // The plain constructor is restricted to local protocol tests, never LAN.
+        check((tlsListener == null) == (authorizeLan == null))
+        val ss = tlsListener?.invoke() ?: ServerSocket().apply {
+            bind(InetSocketAddress(InetAddress.getByName("127.0.0.1"), requestedPort))
         }
         serverSocket = ss
         running.set(true)
-        val pool = Executors.newCachedThreadPool { r ->
-            Thread(r, "KeJiCam-Worker").apply { isDaemon = true }
-        }
+        val pool = java.util.concurrent.ThreadPoolExecutor(
+            3, 3, 0L, java.util.concurrent.TimeUnit.MILLISECONDS,
+            java.util.concurrent.ArrayBlockingQueue(8),
+            { r -> Thread(r, "KeJiCam-Worker").apply { isDaemon = true } },
+            java.util.concurrent.ThreadPoolExecutor.AbortPolicy()
+        )
         workerPool = pool
         acceptThread = Thread({
             while (running.get()) {
                 try {
                     val client = ss.accept()
-                    pool.execute { handleClient(client) }
+                    if (tlsListener != null && (client !is SSLSocket || !canAcceptPeer(client.inetAddress))) {
+                        client.close()
+                        continue
+                    }
+                    activeSockets.add(client)
+                    try {
+                        pool.execute {
+                            try { runCatching { handleClient(client) } }
+                            finally { activeSockets.remove(client) }
+                        }
+                    } catch (_: java.util.concurrent.RejectedExecutionException) {
+                        activeSockets.remove(client)
+                        client.close()
+                    }
                 } catch (_: SocketException) {
                     break
                 } catch (_: Throwable) {
@@ -74,6 +98,8 @@ class CompanionHttpServer(
         serverSocket = null
         runCatching { acceptThread?.interrupt() }
         acceptThread = null
+        activeSockets.forEach { runCatching { it.close() } }
+        activeSockets.clear()
         runCatching { workerPool?.shutdownNow() }
         workerPool = null
     }
@@ -81,17 +107,24 @@ class CompanionHttpServer(
     private fun handleClient(socket: Socket) {
         socket.use { sock ->
             sock.soTimeout = 15_000
+            if (tlsListener != null) (sock as SSLSocket).startHandshake()
             val inp = BufferedInputStream(sock.getInputStream())
             val out = sock.getOutputStream()
             val req = readHttpRequest(inp) ?: run {
                 writeJson(out, 400, "Bad Request", JSONObject().put("error", "Malformed HTTP request"))
                 return
             }
-            routeRequest(req, out)
+            val auth = authorizeLan
+            val grant = if (auth == null) null else req.headers["authorization"]?.let(auth)
+            if (auth != null && grant == null) {
+                writeJson(out, 401, "Unauthorized", JSONObject().put("error", "Secure pairing required"))
+                return
+            }
+            routeRequest(req, out, grant)
         }
     }
 
-    private fun routeRequest(req: ParsedHttpRequest, out: OutputStream) {
+    private fun routeRequest(req: ParsedHttpRequest, out: OutputStream, grant: SecureLanGrant?) {
         val rawPath = req.target.substringBefore('?')
         val query = RemoteCameraProtocol.parseQueryParams(req.target.substringAfter('?', ""))
 
@@ -117,7 +150,7 @@ class CompanionHttpServer(
                     return
                 }
                 val pin = json.optString("pin", "")
-                if (!store.verifyPin(pin)) {
+                if (grant == null && !store.verifyPin(pin)) {
                     writeJson(out, 401, "Unauthorized", JSONObject().put("error", "配对码错误"))
                     return
                 }
@@ -138,13 +171,12 @@ class CompanionHttpServer(
                     writeJson(out, 400, "Bad Request", JSONObject().put("error", "JSON body required"))
                     return
                 }
-                val res = store.createRequest(
-                    pin = json.optString("pin", ""),
-                    requesterName = json.optString("requesterName", "KeJiPad 平板"),
-                    courseName = json.optString("courseName", "课堂板书"),
-                    note = json.optString("note", ""),
-                    requestedId = json.optString("requestId", "")
-                )
+                val requester = json.optString("requesterName", "KeJiPad")
+                val course = json.optString("courseName", "")
+                val note = json.optString("note", "")
+                val id = json.optString("requestId", "")
+                val res = if (grant == null) store.createRequest(json.optString("pin", ""), requester, course, note, id)
+                    else grant.createCapture(store, id, requester, course, note)
                 res.onSuccess { session ->
                     writeJson(out, 200, "OK", sessionToStatusJson(session))
                 }.onFailure { err ->
@@ -156,12 +188,12 @@ class CompanionHttpServer(
 
             req.method == "GET" && rawPath == RemoteCameraProtocol.PATH_CAPTURE_STATUS -> {
                 val pin = query["pin"].orEmpty()
-                if (!store.verifyPin(pin)) {
+                if (grant == null && !store.verifyPin(pin)) {
                     writeJson(out, 401, "Unauthorized", JSONObject().put("error", "配对码错误"))
                     return
                 }
                 val requestId = query["requestId"].orEmpty()
-                val session = store.getSession(requestId)
+                val session = store.getSession(requestId).takeIf { grant == null || grant.owns(requestId) }
                 if (session == null) {
                     writeJson(out, 404, "Not Found", JSONObject().put("error", "拍照会话不存在或已清理"))
                     return
@@ -174,10 +206,13 @@ class CompanionHttpServer(
                     writeJson(out, 400, "Bad Request", JSONObject().put("error", "JSON body required"))
                     return
                 }
-                val res = store.cancelFromClient(
-                    requestId = json.optString("requestId", ""),
-                    pin = json.optString("pin", "")
-                )
+                val id = json.optString("requestId", "")
+                if (grant != null && !grant.owns(id)) {
+                    writeJson(out, 404, "Not Found", JSONObject().put("error", "Unknown capture"))
+                    return
+                }
+                val res = if (grant == null) store.cancelFromClient(id, json.optString("pin", ""))
+                    else store.cancelAuthenticatedRequest(id)
                 res.onSuccess { session ->
                     val body = session?.let(::sessionToStatusJson)
                         ?: JSONObject().put("ok", true).put("state", RemoteCaptureState.CANCELLED.wireValue)
@@ -189,12 +224,12 @@ class CompanionHttpServer(
 
             req.method == "GET" && rawPath == RemoteCameraProtocol.PATH_CAPTURE_IMAGE -> {
                 val pin = query["pin"].orEmpty()
-                if (!store.verifyPin(pin)) {
+                if (grant == null && !store.verifyPin(pin)) {
                     writeJson(out, 401, "Unauthorized", JSONObject().put("error", "配对码错误"))
                     return
                 }
                 val requestId = query["requestId"].orEmpty()
-                val session = store.getSession(requestId)
+                val session = store.getSession(requestId).takeIf { grant == null || grant.owns(requestId) }
                 if (session == null) {
                     writeJson(out, 404, "Not Found", JSONObject().put("error", "拍照会话不存在"))
                     return
@@ -212,10 +247,13 @@ class CompanionHttpServer(
                     writeJson(out, 400, "Bad Request", JSONObject().put("error", "JSON body required"))
                     return
                 }
-                val res = store.acknowledgeImageReceived(
-                    requestId = json.optString("requestId", ""),
-                    pin = json.optString("pin", "")
-                )
+                val id = json.optString("requestId", "")
+                if (grant != null && !grant.owns(id)) {
+                    writeJson(out, 404, "Not Found", JSONObject().put("error", "Unknown capture"))
+                    return
+                }
+                val res = if (grant == null) store.acknowledgeImageReceived(id, json.optString("pin", ""))
+                    else store.acknowledgeAuthenticatedRequest(id)
                 res.onSuccess { acked ->
                     writeJson(out, 200, "OK", JSONObject().put("ok", acked))
                 }.onFailure { err ->

@@ -48,7 +48,9 @@ class DashScopeRealtimeAsrStream(
     private val onStatusHint: (String) -> Unit
 ) {
     private val scope = CoroutineScope(SupervisorJob() + Dispatchers.IO)
-    private val wsClient = OkHttpClient.Builder()
+    private val wsClient = com.kejipad.app.security.SecureTransport.onlyHttps(
+        OkHttpClient.Builder(), "实时语音识别只支持 WSS"
+    )
         .connectTimeout(15, TimeUnit.SECONDS)
         .readTimeout(0, TimeUnit.MILLISECONDS)
         .pingInterval(20, TimeUnit.SECONDS)
@@ -130,7 +132,12 @@ class DashScopeRealtimeAsrStream(
         activeSocket = null
         taskReady = false
 
-        val wsUrl = resolveRealtimeWsUrl(settings.asrBaseUrl)
+        val wsUrl = try {
+            resolveRealtimeWsUrl(settings.asrBaseUrl)
+        } catch (_: IllegalArgumentException) {
+            onStatusHint("实时语音识别需要有效的 HTTPS/WSS 地址")
+            return false
+        }
         val model = settings.liveAsrModel.trim().ifBlank { "paraformer-realtime-v2" }
         val taskId = UUID.randomUUID().toString()
         val readySignal = CompletableDeferred<Boolean>()
@@ -222,14 +229,7 @@ class DashScopeRealtimeAsrStream(
 
         fun resolveRealtimeWsUrl(baseUrl: String): String {
             val origin = DeepSeekAndAsrClient.resolveDashScopeOrigin(baseUrl)
-            val wsOrigin = when {
-                origin.startsWith("https://", ignoreCase = true) ->
-                    "wss://" + origin.substringAfter("://")
-                origin.startsWith("http://", ignoreCase = true) ->
-                    "ws://" + origin.substringAfter("://")
-                else -> "wss://dashscope.aliyuncs.com"
-            }
-            return "$wsOrigin/api-ws/v1/inference"
+            return "wss://" + origin.substringAfter("https://") + "/api-ws/v1/inference"
         }
 
         internal fun buildRunTaskJson(taskId: String, model: String): String {

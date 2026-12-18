@@ -86,6 +86,12 @@ class RemoteCaptureSessionStore(
             val msg = if (lockSec > 0L) "配对码错误次数过多，请 ${lockSec} 秒后再试" else "配对码不正确"
             return Result.failure(SecurityException(msg))
         }
+        return createAuthenticatedRequest(requesterName, courseName, note, requestedId)
+    }
+
+    internal fun createAuthenticatedRequest(
+        requesterName: String, courseName: String, note: String, requestedId: String
+    ): Result<RemoteCaptureSession> {
         val created: RemoteCaptureSession
         synchronized(lock) {
             pruneExpiredLocked()
@@ -218,6 +224,10 @@ class RemoteCaptureSessionStore(
 
     fun cancelFromClient(requestId: String, pin: String): Result<RemoteCaptureSession?> {
         if (!verifyPin(pin)) return Result.failure(SecurityException("配对码不正确"))
+        return cancelAuthenticatedRequest(requestId)
+    }
+
+    internal fun cancelAuthenticatedRequest(requestId: String): Result<RemoteCaptureSession?> {
         val updated: RemoteCaptureSession?
         synchronized(lock) {
             val cur = sessions[requestId] ?: return Result.success(null)
@@ -236,6 +246,10 @@ class RemoteCaptureSessionStore(
 
     fun acknowledgeImageReceived(requestId: String, pin: String): Result<Boolean> {
         if (!verifyPin(pin)) return Result.failure(SecurityException("配对码不正确"))
+        return acknowledgeAuthenticatedRequest(requestId)
+    }
+
+    internal fun acknowledgeAuthenticatedRequest(requestId: String): Result<Boolean> {
         val changed: Boolean
         synchronized(lock) {
             val cur = sessions[requestId]

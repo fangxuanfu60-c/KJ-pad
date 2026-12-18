@@ -18,6 +18,8 @@ import android.os.VibratorManager
 import android.provider.Settings
 import androidx.core.app.NotificationCompat
 import com.kejipad.remotecam.protocol.CompanionHttpServer
+import com.kejipad.remotecam.protocol.SecureLanGrants
+import org.json.JSONObject
 import com.kejipad.remotecam.protocol.RemoteCameraProtocol
 import com.kejipad.remotecam.protocol.RemoteCaptureSession
 import com.kejipad.remotecam.protocol.RemoteCaptureSessionStore
@@ -147,7 +149,7 @@ object RemoteCameraCoordinator {
                 deviceName = CompanionPrefs.getDeviceName(app),
                 bluetoothFastMode = CompanionPrefs.isBluetoothFastMode(app),
                 autoOpenCamera = CompanionPrefs.isAutoOpenCamera(app),
-                localIps = LanDiscoveryManager.listLocalIpv4Addresses()
+                localIps = emptyList()
             )
         }
     }
@@ -372,7 +374,9 @@ object RemoteCameraCoordinator {
 
 class RemoteCameraService : Service() {
     private var httpServer: CompanionHttpServer? = null
-    private var discoveryManager: LanDiscoveryManager? = null
+    private val lanGrants = SecureLanGrants()
+    private var lanIdentity: CompanionLanTls? = null
+    private var serviceActive = false
     private var bluetoothServer: BluetoothCompanionServer? = null
 
     override fun onBind(intent: Intent?): IBinder? = null
@@ -407,49 +411,56 @@ class RemoteCameraService : Service() {
         val store = RemoteCameraCoordinator.attachAndGetStore(this)
         RemoteCameraCoordinator.refreshPrefs(this)
 
-        if (httpServer?.isRunning != true) {
-            val primaryServer = CompanionHttpServer(
-                requestedPort = RemoteCameraProtocol.DEFAULT_HTTP_PORT,
-                deviceNameProvider = { CompanionPrefs.getDeviceName(this) },
-                store = store
-            )
-            val actualServer = if (runCatching { primaryServer.start() }.isSuccess) {
-                primaryServer
-            } else {
-                primaryServer.stop()
-                CompanionHttpServer(
-                    requestedPort = 0,
-                    deviceNameProvider = { CompanionPrefs.getDeviceName(this) },
-                    store = store
-                ).apply { start() }
-            }
-            val boundPort = actualServer.boundPort
-            httpServer = actualServer
-            discoveryManager?.stop()
-            discoveryManager = LanDiscoveryManager(this) { CompanionPrefs.getDeviceName(this) }.apply {
-                start(boundPort)
-            }
-            val ips = LanDiscoveryManager.listLocalIpv4Addresses()
-            RemoteCameraCoordinator.updateServiceState(
-                running = true,
-                httpPort = boundPort,
-                localIps = ips
-            )
-        } else {
-            RemoteCameraCoordinator.updateServiceState(
-                running = true,
-                httpPort = httpServer?.boundPort ?: RemoteCameraProtocol.DEFAULT_HTTP_PORT,
-                localIps = LanDiscoveryManager.listLocalIpv4Addresses()
-            )
-        }
+        synchronized(this) { serviceActive = true }
+        RemoteCameraCoordinator.updateServiceState(running = true, httpPort = 0, localIps = emptyList())
 
         val bt = bluetoothServer ?: BluetoothCompanionServer(
             context = this,
             deviceNameProvider = { CompanionPrefs.getDeviceName(this) },
             store = store,
-            onStatusChanged = { st -> RemoteCameraCoordinator.updateBluetoothStatus(st) }
+            onStatusChanged = { st -> RemoteCameraCoordinator.updateBluetoothStatus(st) },
+            lanBootstrap = { peer -> bootstrapLan(peer, store) }
         ).also { bluetoothServer = it }
         bt.start()
+    }
+
+    @Synchronized private fun bootstrapLan(peer: String, store: RemoteCaptureSessionStore): JSONObject? {
+        if (!serviceActive) return null
+        return runCatching {
+            val current = lanIdentity
+            val binding = CompanionLanTls.wifiBinding(this)
+            if (binding == null) {
+                httpServer?.stop()
+                httpServer = null
+                lanIdentity = null
+                lanGrants.revokeAll()
+                RemoteCameraCoordinator.updateServiceState(running = true, httpPort = 0, localIps = emptyList())
+                return null
+            }
+            if (httpServer?.isRunning != true || current == null ||
+                current.address != binding.address || current.prefix != binding.prefix) {
+                httpServer?.stop()
+                lanGrants.revokeAll()
+                val tls = CompanionLanTls.create(binding)
+                val listener = CompanionHttpServer(
+                    requestedPort = 0, deviceNameProvider = { CompanionPrefs.getDeviceName(this) },
+                    store = store, tlsListener = tls::open, canAcceptPeer = tls::accepts,
+                    authorizeLan = lanGrants::authorizeHeader
+                )
+                listener.start()
+                lanIdentity = tls
+                httpServer = listener
+                RemoteCameraCoordinator.updateServiceState(
+                    running = true, httpPort = listener.boundPort,
+                    localIps = listOfNotNull(tls.address.hostAddress)
+                )
+            }
+            val tls = checkNotNull(lanIdentity)
+            JSONObject().put("version", 1).put("host", tls.address.hostAddress)
+                .put("port", checkNotNull(httpServer).boundPort)
+                .put("certificateSha256", tls.certificateSha256)
+                .put("token", lanGrants.issueForBondedPeer(peer))
+        }.getOrNull()
     }
 
     private fun updateForegroundNotification() {
@@ -472,21 +483,20 @@ class RemoteCameraService : Service() {
             stopIntent,
             PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
         )
-        val snap = RemoteCameraCoordinator.state.value
-        val ipText = snap.localIps.firstOrNull()?.let { "$it:${snap.httpPort}" } ?: "蓝牙通道待命"
         return NotificationCompat.Builder(this, RemoteCameraCoordinator.CHANNEL_SERVICE)
             .setSmallIcon(android.R.drawable.ic_menu_camera)
-            .setContentTitle("课记随拍运行中 · PIN ${CompanionPrefs.getPin(this)}")
-            .setContentText("待命地址：$ipText（需允许后才拍照）")
+            .setContentTitle("课记随拍服务")
+            .setContentText("等待已配对设备；Wi-Fi 连接经蓝牙验证")
             .setOngoing(true)
             .setContentIntent(pi)
             .addAction(android.R.drawable.ic_menu_close_clear_cancel, "停止监听", stopPi)
             .build()
     }
 
-    private fun stopAll() {
-        runCatching { discoveryManager?.stop() }
-        discoveryManager = null
+    @Synchronized private fun stopAll() {
+        serviceActive = false
+        lanGrants.revokeAll()
+        lanIdentity = null
         runCatching { httpServer?.stop() }
         httpServer = null
         runCatching { bluetoothServer?.stop() }

@@ -117,6 +117,23 @@ object LocalSherpaAsrEngine {
         .followSslRedirects(false)
         .build()
 
+    // The one plain transport is only for two pre-pinned, unauthenticated model files.
+    private val pinnedMirrorClient = downloadClient.newBuilder()
+        .proxy(java.net.Proxy.NO_PROXY)
+        .cookieJar(okhttp3.CookieJar.NO_COOKIES)
+        .authenticator(okhttp3.Authenticator.NONE)
+        .proxyAuthenticator(okhttp3.Authenticator.NONE)
+        .addInterceptor { chain ->
+            OfflineModelArchive.checkedUrl(chain.request().url.toString(), chain.request().url.toString())
+            val req = chain.request()
+            if (req.url.isHttps || req.method != "GET" || req.header("Authorization") != null ||
+                req.header("Cookie") != null || req.header("Proxy-Authorization") != null) {
+                throw java.io.IOException("固定模型镜像不允许凭据或其他请求")
+            }
+            chain.proceed(req)
+        }
+        .build()
+
     fun defaultModelDir(context: Context): File = File(context.filesDir, MODEL_SUBDIR)
 
     fun defaultPunctDir(context: Context): File = File(context.filesDir, PUNCT_SUBDIR)
@@ -264,7 +281,8 @@ object LocalSherpaAsrEngine {
         val initial = OfflineModelArchive.checkedUrl(value, pinnedHttpUrl)
         var current = initial
         repeat(6) {
-            val response = downloadClient.newCall(Request.Builder().url(current).header("Accept-Encoding", "identity").build()).execute()
+            val client = if (initial.isHttps) downloadClient else pinnedMirrorClient
+            val response = client.newCall(Request.Builder().url(current).header("Accept-Encoding", "identity").build()).execute()
             if (response.code !in 300..399) return response
             val location = response.use { it.header("Location").orEmpty() }
             check(location.isNotBlank()) { "模型下载重定向缺少地址" }

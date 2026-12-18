@@ -144,11 +144,13 @@ object FramedRpcCodec {
 class CompanionRpcDispatcher(
     private val deviceNameProvider: () -> String,
     private val store: RemoteCaptureSessionStore,
-    private val imagePreparer: (File) -> File = { it }
+    private val imagePreparer: (File) -> File = { it },
+    private val lanBootstrap: ((String) -> JSONObject?)? = null
 ) {
     fun handleFrame(
         requestMeta: JSONObject,
-        out: OutputStream
+        out: OutputStream,
+        bondedPeerId: String? = null
     ) {
         val action = requestMeta.optString("action", "").trim()
         when (action) {
@@ -178,6 +180,9 @@ class CompanionRpcDispatcher(
                         put("ok", true)
                         put("deviceName", deviceNameProvider())
                         put("version", RemoteCameraProtocol.PROTOCOL_VERSION)
+                        if (bondedPeerId != null && requestMeta.optBoolean("wantLanTls", false)) {
+                            lanBootstrap?.invoke(bondedPeerId)?.let { put("lanTls", it) }
+                        }
                     }
                 )
             }

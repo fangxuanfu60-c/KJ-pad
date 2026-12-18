@@ -41,7 +41,8 @@ class BluetoothCompanionServer(
     private val context: Context,
     private val deviceNameProvider: () -> String,
     private val store: RemoteCaptureSessionStore,
-    private val onStatusChanged: (BluetoothServerStatus) -> Unit
+    private val onStatusChanged: (BluetoothServerStatus) -> Unit,
+    private val lanBootstrap: (String) -> org.json.JSONObject? = { null }
 ) {
     private val running = AtomicBoolean(false)
     private var serverSocket: BluetoothServerSocket? = null
@@ -51,7 +52,8 @@ class BluetoothCompanionServer(
     private val dispatcher = CompanionRpcDispatcher(
         deviceNameProvider = deviceNameProvider,
         store = store,
-        imagePreparer = { rawFile -> prepareBluetoothTransferFile(rawFile) }
+        imagePreparer = { rawFile -> prepareBluetoothTransferFile(rawFile) },
+        lanBootstrap = lanBootstrap
     )
 
     fun start(): BluetoothServerStatus {
@@ -157,8 +159,11 @@ class BluetoothCompanionServer(
         clientPool = null
     }
 
+    @Suppress("MissingPermission")
     private fun handleBluetoothClient(socket: BluetoothSocket) {
         socket.use { sock ->
+            if (sock.remoteDevice.bondState != android.bluetooth.BluetoothDevice.BOND_BONDED) return
+            val bondedPeerId = sock.remoteDevice.address
             val inp = BufferedInputStream(sock.inputStream, 16 * 1024)
             val out = BufferedOutputStream(sock.outputStream, 16 * 1024)
             while (running.get()) {
@@ -168,7 +173,7 @@ class BluetoothCompanionServer(
                     break
                 }
                 try {
-                    dispatcher.handleFrame(frame.meta, out)
+                    dispatcher.handleFrame(frame.meta, out, bondedPeerId)
                 } catch (_: Throwable) {
                     break
                 }

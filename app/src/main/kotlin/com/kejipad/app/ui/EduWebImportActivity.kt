@@ -8,12 +8,12 @@ import android.annotation.SuppressLint
 import android.graphics.Bitmap
 import android.net.http.SslError
 import android.os.Bundle
-import android.os.Message
 import android.view.ViewGroup
 import android.webkit.CookieManager
 import android.webkit.SslErrorHandler
 import android.webkit.WebChromeClient
 import android.webkit.WebResourceRequest
+import android.webkit.WebResourceResponse
 import android.webkit.WebSettings
 import android.webkit.WebView
 import android.webkit.WebViewClient
@@ -79,7 +79,10 @@ import androidx.compose.ui.text.input.ImeAction
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.viewinterop.AndroidView
 import com.kejipad.app.data.AppRepository
-import com.kejipad.app.edu.EduTlsTrustManager
+import com.kejipad.app.security.SecureTransport
+import okhttp3.HttpUrl
+import java.io.ByteArrayInputStream
+import java.util.concurrent.atomic.AtomicReference
 import com.kejipad.app.edu.QzEduHtmlParser
 import com.kejipad.app.model.ExcelImportResult
 import com.kejipad.app.ui.theme.KeJiPadTheme
@@ -108,20 +111,11 @@ class EduWebImportActivity : ComponentActivity() {
     }
 }
 
-private data class PendingSslChallenge(
-    val host: String,
-    val subject: String,
-    val issuer: String,
-    val reason: String,
-    val handler: SslErrorHandler
-)
-
 @SuppressLint("SetJavaScriptEnabled")
 @Composable
 private fun EduWebImportScreen(onClose: () -> Unit) {
     val context = LocalContext.current
     val scope = rememberCoroutineScope()
-    val settings by AppRepository.settings.collectAsState()
     val slots by AppRepository.slots.collectAsState()
     val activeSemester by AppRepository.activeSemester.collectAsState()
 
@@ -130,25 +124,14 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
     var pageGeneration by remember { mutableIntStateOf(0) }
     var pageProgress by remember { mutableIntStateOf(100) }
     var webViewRef by remember { mutableStateOf<WebView?>(null) }
-    val activeTempWebViews = remember { mutableListOf<WebView>() }
+    val acceptedOrigin = remember { AtomicReference<HttpUrl?>(null) }
     var importPreview by remember { mutableStateOf<ExcelImportResult?>(null) }
     var isFetching by remember { mutableStateOf(false) }
     var loggedInDetected by remember { mutableStateOf(false) }
     var hasAutoJumpedToTimetable by remember { mutableStateOf(false) }
-    var sessionTrustedHosts by remember { mutableStateOf(emptySet<String>()) }
-    var pendingSslChallenge by remember { mutableStateOf<PendingSslChallenge?>(null) }
-
     DisposableEffect(Unit) {
         onDispose {
-            runCatching { pendingSslChallenge?.handler?.cancel() }
-            pendingSslChallenge = null
-            activeTempWebViews.forEach { tv ->
-                runCatching {
-                    tv.stopLoading()
-                    tv.destroy()
-                }
-            }
-            activeTempWebViews.clear()
+            acceptedOrigin.set(null)
             webViewRef?.let { wv ->
                 runCatching {
                     wv.stopLoading()
@@ -164,16 +147,26 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
     val quickEntries = remember { emptyList<Pair<String, String>>() }
 
     fun navigateTo(rawUrl: String) {
-        val normalized = if (rawUrl.startsWith("http://") || rawUrl.startsWith("https://")) rawUrl else "https://$rawUrl"
-        urlInput = normalized
-        webViewRef?.loadUrl(normalized)
+        val candidate = if (rawUrl.contains("://")) rawUrl else "https://$rawUrl"
+        val site = SecureTransport.parseHttps(candidate)
+        if (site == null) {
+            Toast.makeText(context, "请输入有效的 HTTPS 教务网址", Toast.LENGTH_LONG).show()
+            return
+        }
+        acceptedOrigin.set(site)
+        hasAutoJumpedToTimetable = false
+        urlInput = site.toString()
+        webViewRef?.stopLoading()
+        webViewRef?.loadUrl(site.toString())
     }
 
     fun fetchViaBackendEndpoint(targetTerm: String? = null) {
         val sourceView = webViewRef
         val generation = pageGeneration
-        val timetableUrl = QzEduHtmlParser.deriveJsxsdTimetableUrl(sourceView?.url)
-        if (sourceView == null || timetableUrl == null) {
+        val sourcePage = sourceView?.url
+        val timetableUrl = QzEduHtmlParser.deriveJsxsdTimetableUrl(sourcePage)
+        if (sourceView == null || timetableUrl == null ||
+            !SecureTransport.sameHttpsOrigin(acceptedOrigin.get(), SecureTransport.parseHttps(sourcePage))) {
             isFetching = false
             Toast.makeText(context, "请先打开并登录本校教务课表页，再抓取。", Toast.LENGTH_LONG).show()
             return
@@ -185,14 +178,13 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
         isFetching = true
         scope.launch {
             try {
-                val trusted = settings.trustedEduHosts + sessionTrustedHosts
                 val result = withContext(Dispatchers.IO) {
                     QzEduHtmlParser.fetchTimetableHtmlWithCookies(
+                        sourcePageUrl = sourcePage,
                         timetableUrl = timetableUrl,
                         cookieHeader = cookieHeader,
                         userAgent = DESKTOP_CHROME_UA,
-                        targetTerm = targetTerm,
-                        trustedHosts = trusted
+                        targetTerm = targetTerm
                     ).mapCatching { html ->
                         QzEduHtmlParser.parseRawHtml(html, slots)
                     }
@@ -390,23 +382,21 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                             ViewGroup.LayoutParams.MATCH_PARENT,
                             ViewGroup.LayoutParams.MATCH_PARENT
                         )
-                        val mainWebView = this
                         CookieManager.getInstance().setAcceptCookie(true)
-                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, true)
+                        CookieManager.getInstance().setAcceptThirdPartyCookies(this, false)
                         this.settings.apply {
                             javaScriptEnabled = true
                             domStorageEnabled = true
-                            allowFileAccess = true
-                            allowContentAccess = true
+                            allowFileAccess = false
+                            allowContentAccess = false
                             useWideViewPort = true
                             loadWithOverviewMode = true
                             builtInZoomControls = true
                             displayZoomControls = false
                             cacheMode = WebSettings.LOAD_DEFAULT
-                            setSupportMultipleWindows(true)
-                            javaScriptCanOpenWindowsAutomatically = true
-                            // 放行 https 页面内的 http 静态脚本与 iframe，彻底避免强智框架资源被拦白屏
-                            mixedContentMode = WebSettings.MIXED_CONTENT_ALWAYS_ALLOW
+                            setSupportMultipleWindows(false)
+                            javaScriptCanOpenWindowsAutomatically = false
+                            mixedContentMode = WebSettings.MIXED_CONTENT_NEVER_ALLOW
                             userAgentString = DESKTOP_CHROME_UA
                         }
                         webChromeClient = object : WebChromeClient() {
@@ -414,46 +404,6 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                                 pageProgress = newProgress
                             }
 
-                            override fun onCreateWindow(
-                                view: WebView?,
-                                isDialog: Boolean,
-                                isUserGesture: Boolean,
-                                resultMsg: Message?
-                            ): Boolean {
-                                // 仅拦截用户主动点击的新窗口链接（如办事大厅图标），不干扰页面后台脚本
-                                if (!isUserGesture) return false
-                                val transport = resultMsg?.obj as? WebView.WebViewTransport ?: return false
-                                val tempWebView = WebView(ctx)
-                                activeTempWebViews.add(tempWebView)
-                                tempWebView.webViewClient = object : WebViewClient() {
-                                    private var forwarded = false
-
-                                    private fun forwardToMain(target: String?) {
-                                        if (forwarded || target.isNullOrBlank() || target == "about:blank") return
-                                        forwarded = true
-                                        urlInput = target
-                                        mainWebView.loadUrl(target)
-                                        activeTempWebViews.remove(tempWebView)
-                                        tempWebView.stopLoading()
-                                        tempWebView.destroy()
-                                    }
-
-                                    override fun shouldOverrideUrlLoading(
-                                        v: WebView?,
-                                        request: WebResourceRequest?
-                                    ): Boolean {
-                                        forwardToMain(request?.url?.toString())
-                                        return true
-                                    }
-
-                                    override fun onPageStarted(v: WebView?, url: String?, favicon: Bitmap?) {
-                                        forwardToMain(url)
-                                    }
-                                }
-                                transport.webView = tempWebView
-                                resultMsg.sendToTarget()
-                                return true
-                            }
                         }
                         webViewClient = object : WebViewClient() {
                             private fun handlePotentialPostLogin(view: WebView?, url: String?) {
@@ -484,14 +434,30 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                                 view: WebView?,
                                 request: WebResourceRequest?
                             ): Boolean {
-                                val target = request?.url?.toString().orEmpty()
-                                // 放行 http/https/javascript，避免误拦教务系统脚本链接
-                                return !(target.startsWith("http://") ||
-                                    target.startsWith("https://") ||
-                                    target.startsWith("javascript:"))
+                                val target = SecureTransport.parseHttps(request?.url?.toString())
+                                val allowed = SecureTransport.sameHttpsOrigin(acceptedOrigin.get(), target)
+                                if (!allowed && request?.isForMainFrame == true) {
+                                    Toast.makeText(context, "已阻止跨站或非 HTTPS 跳转，请核对学校官方入口。", Toast.LENGTH_LONG).show()
+                                }
+                                return !allowed
+                            }
+
+                            override fun shouldInterceptRequest(
+                                view: WebView?,
+                                request: WebResourceRequest?
+                            ): WebResourceResponse? {
+                                val target = SecureTransport.parseHttps(request?.url?.toString())
+                                if (SecureTransport.sameHttpsOrigin(acceptedOrigin.get(), target)) return null
+                                return WebResourceResponse("text/plain", "UTF-8", 403, "Forbidden",
+                                    emptyMap(), ByteArrayInputStream(byteArrayOf()))
                             }
 
                             override fun onPageStarted(view: WebView?, url: String?, favicon: Bitmap?) {
+                                if (url == "about:blank") return
+                                if (!SecureTransport.sameHttpsOrigin(acceptedOrigin.get(), SecureTransport.parseHttps(url))) {
+                                    view?.stopLoading()
+                                    return
+                                }
                                 pageGeneration++
                                 importPreview = null
                                 loggedInDetected = false
@@ -499,38 +465,23 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
                             }
 
                             override fun onPageFinished(view: WebView?, url: String?) {
+                                if (!SecureTransport.sameHttpsOrigin(acceptedOrigin.get(), SecureTransport.parseHttps(url))) return
                                 CookieManager.getInstance().flush()
                                 handlePotentialPostLogin(view, url)
                             }
 
-                            @SuppressLint("WebViewClientOnReceivedSslError")
                             override fun onReceivedSslError(view: WebView?, handler: SslErrorHandler?, error: SslError?) {
-                                if (handler == null) return
-                                val host = EduTlsTrustManager.extractHost(error?.url ?: urlInput)
-                                val combinedTrusted = settings.trustedEduHosts + sessionTrustedHosts
-                                if (host.isNotBlank() && EduTlsTrustManager.isHostTrusted(host, combinedTrusted)) {
-                                    handler.proceed()
-                                    return
-                                }
-                                val cert = error?.certificate
+                                handler?.cancel()
                                 val reason = when (error?.primaryError) {
-                                    SslError.SSL_UNTRUSTED -> "证书颁发机构未被系统默认信任（常见于校内自签证书）"
-                                    SslError.SSL_EXPIRED -> "服务器 HTTPS 证书已过期"
-                                    SslError.SSL_IDMISMATCH -> "证书绑定域名与当前访问地址不一致"
-                                    SslError.SSL_NOTYETVALID -> "证书生效时间尚未开始"
-                                    else -> "HTTPS 证书校验未通过"
+                                    SslError.SSL_EXPIRED -> "证书已过期"
+                                    SslError.SSL_IDMISMATCH -> "证书与访问域名不匹配"
+                                    SslError.SSL_NOTYETVALID -> "证书尚未生效"
+                                    else -> "证书未通过系统验证"
                                 }
-                                pendingSslChallenge?.handler?.cancel()
-                                pendingSslChallenge = PendingSslChallenge(
-                                    host = host.ifBlank { urlInput },
-                                    subject = cert?.issuedTo?.cName.orEmpty().ifBlank { host },
-                                    issuer = cert?.issuedBy?.cName.orEmpty().ifBlank { "未知签发机构" },
-                                    reason = reason,
-                                    handler = handler
-                                )
+                                Toast.makeText(context, "连接已取消：$reason。请使用学校提供的有效 HTTPS 入口。", Toast.LENGTH_LONG).show()
                             }
                         }
-                        if (urlInput.isNotBlank()) loadUrl(urlInput) else loadUrl("about:blank")
+                        loadUrl("about:blank")
                         webViewRef = this
                     }
                 }
@@ -673,56 +624,4 @@ private fun EduWebImportScreen(onClose: () -> Unit) {
         )
     }
 
-    pendingSslChallenge?.let { ch ->
-        KeJiAlertDialog(
-            onDismissRequest = {
-                ch.handler.cancel()
-                pendingSslChallenge = null
-            },
-            title = { Text("校园 HTTPS 证书信任确认", fontWeight = FontWeight.Bold) },
-            text = {
-                Column(verticalArrangement = Arrangement.spacedBy(6.dp)) {
-                    Text(
-                        text = "访问域名：${ch.host}",
-                        style = MaterialTheme.typography.bodyMedium,
-                        fontWeight = FontWeight.SemiBold
-                    )
-                    Text("异常原因：${ch.reason}", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.error)
-                    Text("证书主体：${ch.subject}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text("签发机构：${ch.issuer}", style = MaterialTheme.typography.labelSmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
-                    Text(
-                        text = "若确定为海南大学教务或校园 WebVPN 站点，可选择信任该域名（其余公网请求仍严格校验系统证书）。",
-                        style = MaterialTheme.typography.bodySmall,
-                        color = MaterialTheme.colorScheme.onSurfaceVariant
-                    )
-                }
-            },
-            confirmButton = {
-                Row(horizontalArrangement = Arrangement.spacedBy(8.dp)) {
-                    OutlinedButton(onClick = {
-                        sessionTrustedHosts = sessionTrustedHosts + ch.host
-                        ch.handler.proceed()
-                        pendingSslChallenge = null
-                    }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("仅本次信任") }
-                    Button(onClick = {
-                        sessionTrustedHosts = sessionTrustedHosts + ch.host
-                        AppRepository.updateSettings(
-                            context,
-                            settings.copy(trustedEduHosts = settings.trustedEduHosts + ch.host),
-                            reschedule = false
-                        )
-                        ch.handler.proceed()
-                        pendingSslChallenge = null
-                        Toast.makeText(context, "已永久信任域名：${ch.host}", Toast.LENGTH_SHORT).show()
-                    }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("永久信任此域名") }
-                }
-            },
-            dismissButton = {
-                TextButton(onClick = {
-                    ch.handler.cancel()
-                    pendingSslChallenge = null
-                }, shape = RoundedCornerShape(KeJiRadius.Control)) { Text("取消加载") }
-            }
-        )
-    }
 }

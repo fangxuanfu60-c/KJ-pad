@@ -7,14 +7,9 @@ import android.bluetooth.BluetoothManager
 import android.bluetooth.BluetoothSocket
 import android.content.Context
 import android.content.pm.PackageManager
-import android.net.ConnectivityManager
-import android.net.nsd.NsdManager
-import android.net.nsd.NsdServiceInfo
-import android.net.wifi.WifiManager
 import android.os.Build
 import androidx.core.content.ContextCompat
 import com.kejipad.app.model.AppSettings
-import com.kejipad.remotecam.protocol.DiscoveredRemoteCamera
 import com.kejipad.remotecam.protocol.FramedRpcCodec
 import com.kejipad.remotecam.protocol.RemoteCameraProtocol
 import com.kejipad.remotecam.protocol.RemoteCaptureState
@@ -33,26 +28,12 @@ import java.io.BufferedOutputStream
 import java.io.Closeable
 import java.io.File
 import java.io.FileOutputStream
-import java.net.DatagramPacket
-import java.net.DatagramSocket
-import java.net.Inet4Address
-import java.net.InetAddress
-import java.net.InetSocketAddress
-import java.net.MulticastSocket
-import java.nio.charset.StandardCharsets
 import java.util.UUID
 import java.util.concurrent.TimeUnit
 
 data class BondedBluetoothPhone(
     val name: String,
     val address: String
-)
-
-data class RemoteDiscoveryResult(
-    val lanCameras: List<DiscoveredRemoteCamera>,
-    val bondedBluetoothDevices: List<BondedBluetoothPhone>,
-    val missingBluetoothPermission: Boolean,
-    val gatewayIp: String?
 )
 
 enum class RemoteCapturePhase {
@@ -81,20 +62,6 @@ data class RemoteCaptureSuccess(
 
 object RemoteCameraClient {
     private val jsonMedia = "application/json; charset=utf-8".toMediaType()
-
-    private val fastProbeHttp = OkHttpClient.Builder()
-        .connectTimeout(1200, TimeUnit.MILLISECONDS)
-        .readTimeout(2500, TimeUnit.MILLISECONDS)
-        .writeTimeout(2500, TimeUnit.MILLISECONDS)
-        .callTimeout(3500, TimeUnit.MILLISECONDS)
-        .connectionPool(okhttp3.ConnectionPool(0, 1, TimeUnit.MILLISECONDS))
-        .build()
-
-    private val transferHttp = OkHttpClient.Builder()
-        .connectTimeout(2500, TimeUnit.MILLISECONDS)
-        .readTimeout(15000, TimeUnit.MILLISECONDS)
-        .writeTimeout(5000, TimeUnit.MILLISECONDS)
-        .build()
 
     fun hasBluetoothConnectPermission(context: Context): Boolean {
         return if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.S) {
@@ -125,181 +92,6 @@ object RemoteCameraClient {
         return list to false
     }
 
-    fun resolveGatewayIpv4(context: Context): String? {
-        val cm = context.applicationContext.getSystemService(Context.CONNECTIVITY_SERVICE) as? ConnectivityManager
-        if (cm != null) {
-            val active = cm.activeNetwork
-            val lp = active?.let { cm.getLinkProperties(it) }
-            val gw = lp?.routes.orEmpty()
-                .firstOrNull { route -> route.isDefaultRoute && route.gateway is Inet4Address }
-                ?.gateway
-                ?.hostAddress
-            if (!gw.isNullOrBlank() && gw != "0.0.0.0") return gw
-        }
-        @Suppress("DEPRECATION")
-        val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-        @Suppress("DEPRECATION")
-        val gwInt = wm?.dhcpInfo?.gateway ?: 0
-        if (gwInt != 0) {
-            val ip = String.format(
-                java.util.Locale.US,
-                "%d.%d.%d.%d",
-                gwInt and 0xff,
-                gwInt shr 8 and 0xff,
-                gwInt shr 16 and 0xff,
-                gwInt shr 24 and 0xff
-            )
-            if (ip != "0.0.0.0") return ip
-        }
-        return null
-    }
-
-    suspend fun discoverNearbyPhones(
-        context: Context,
-        scanLan: Boolean = true,
-        scanDurationMs: Long = 2000L
-    ): RemoteDiscoveryResult = withContext(Dispatchers.IO) {
-        val found = LinkedHashMap<String, DiscoveredRemoteCamera>()
-        val gatewayIp = if (scanLan) resolveGatewayIpv4(context) else null
-
-        if (scanLan) {
-            // 1. Fast probe hotspot/Wi-Fi gateway IP immediately
-            if (!gatewayIp.isNullOrBlank()) {
-                pingHttpTarget(gatewayIp, RemoteCameraProtocol.DEFAULT_HTTP_PORT, "热点直连")?.let { cam ->
-                    found["${cam.host}:${cam.port}"] = cam
-                }
-            }
-
-            // 2. NsdManager + UDP multicast/broadcast scan
-            val nsdMgr = context.applicationContext.getSystemService(Context.NSD_SERVICE) as? NsdManager
-            var nsdListener: NsdManager.DiscoveryListener? = null
-            if (nsdMgr != null) {
-                runCatching {
-                    val listener = object : NsdManager.DiscoveryListener {
-                        override fun onDiscoveryStarted(regType: String) = Unit
-                        override fun onServiceFound(serviceInfo: NsdServiceInfo) {
-                            if (serviceInfo.serviceType?.contains("kejipadcam") != true) return
-                            @Suppress("DEPRECATION")
-                            nsdMgr.resolveService(
-                                serviceInfo,
-                                object : NsdManager.ResolveListener {
-                                    override fun onResolveFailed(info: NsdServiceInfo, errorCode: Int) = Unit
-                                    override fun onServiceResolved(info: NsdServiceInfo) {
-                                        @Suppress("DEPRECATION")
-                                        val host = info.host?.hostAddress ?: return
-                                        val port = info.port.takeIf { it in 1..65535 } ?: RemoteCameraProtocol.DEFAULT_HTTP_PORT
-                                        val cleanName = info.serviceName
-                                            .removePrefix(RemoteCameraProtocol.NSD_SERVICE_NAME_PREFIX)
-                                            .ifBlank { "手机副摄" }
-                                        synchronized(found) {
-                                            found.putIfAbsent(
-                                                "$host:$port",
-                                                DiscoveredRemoteCamera(host, port, cleanName, "局域网")
-                                            )
-                                        }
-                                    }
-                                }
-                            )
-                        }
-                        override fun onServiceLost(serviceInfo: NsdServiceInfo) = Unit
-                        override fun onDiscoveryStopped(serviceType: String) = Unit
-                        override fun onStartDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
-                        override fun onStopDiscoveryFailed(serviceType: String, errorCode: Int) = Unit
-                    }
-                    nsdListener = listener
-                    nsdMgr.discoverServices(RemoteCameraProtocol.NSD_SERVICE_TYPE, NsdManager.PROTOCOL_DNS_SD, listener)
-                }
-            }
-
-            val wm = context.applicationContext.getSystemService(Context.WIFI_SERVICE) as? WifiManager
-            val lock = runCatching {
-                wm?.createMulticastLock("kejipad_tablet_scan")?.apply {
-                    setReferenceCounted(false)
-                    acquire()
-                }
-            }.getOrNull()
-
-            val udpThread = Thread({
-                listenUdpBeacons(found, scanDurationMs)
-            }, "KeJiPad-UdpScan").apply {
-                isDaemon = true
-                start()
-            }
-
-            runCatching { udpThread.join(scanDurationMs + 250L) }
-            runCatching { nsdListener?.let { nsdMgr?.stopServiceDiscovery(it) } }
-            runCatching { if (lock?.isHeld == true) lock.release() }
-        }
-
-        val (bondedBt, missingBt) = getBondedBluetoothDevices(context)
-        val lanList = synchronized(found) { found.values.toList() }
-        RemoteDiscoveryResult(
-            lanCameras = lanList,
-            bondedBluetoothDevices = bondedBt,
-            missingBluetoothPermission = missingBt,
-            gatewayIp = gatewayIp
-        )
-    }
-
-    private fun listenUdpBeacons(
-        found: MutableMap<String, DiscoveredRemoteCamera>,
-        durationMs: Long
-    ) {
-        val deadline = System.currentTimeMillis() + durationMs
-        val group = runCatching { InetAddress.getByName(RemoteCameraProtocol.UDP_MULTICAST_GROUP) }.getOrNull()
-        val socket = runCatching {
-            MulticastSocket(null).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(RemoteCameraProtocol.UDP_DISCOVERY_PORT))
-                soTimeout = 450
-                if (group != null) runCatching { joinGroup(group) }
-            }
-        }.getOrNull() ?: runCatching {
-            DatagramSocket(null).apply {
-                reuseAddress = true
-                bind(InetSocketAddress(RemoteCameraProtocol.UDP_DISCOVERY_PORT))
-                soTimeout = 450
-            }
-        }.getOrNull() ?: return
-
-        socket.use { sock ->
-            val buf = ByteArray(2048)
-            while (System.currentTimeMillis() < deadline) {
-                val packet = DatagramPacket(buf, buf.size)
-                try {
-                    sock.receive(packet)
-                    val senderIp = packet.address?.hostAddress.orEmpty()
-                    val text = String(packet.data, 0, packet.length, StandardCharsets.UTF_8)
-                    val cam = RemoteCameraProtocol.parseBeaconPayload(text, senderIp, "局域网广播") ?: continue
-                    synchronized(found) {
-                        found["${cam.host}:${cam.port}"] = cam
-                    }
-                } catch (_: Throwable) {
-                    // Timeout or socket stop
-                }
-            }
-        }
-    }
-
-    fun pingHttpTarget(host: String, port: Int, viaLabel: String = "HTTP"): DiscoveredRemoteCamera? {
-        val cleanHost = host.trim()
-        if (cleanHost.isBlank()) return null
-        val url = "http://$cleanHost:$port${RemoteCameraProtocol.PATH_PING}"
-        return runCatching {
-            fastProbeHttp.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
-                if (!resp.isSuccessful) return@use null
-                val obj = JSONObject(resp.body?.string().orEmpty())
-                if (obj.optString("app") != RemoteCameraProtocol.APP_ID) return@use null
-                DiscoveredRemoteCamera(
-                    host = cleanHost,
-                    port = obj.optInt("port", port),
-                    deviceName = obj.optString("deviceName", "手机副摄").ifBlank { "手机副摄" },
-                    viaLabel = viaLabel
-                )
-            }
-        }.getOrNull()
-    }
-
     suspend fun testPairedConnection(
         context: Context,
         settings: AppSettings
@@ -319,16 +111,16 @@ object RemoteCameraClient {
             }
         }
 
-        val httpAttempt = tryConnectHttpChannel(context, settings, pin)
+        val httpAttempt = tryConnectSecureLanChannel(context, settings, pin)
         httpAttempt.map { ch ->
             ch.close()
-            "✓ 热点/Wi-Fi 连通：${ch.deviceName}（${ch.channelLabel}）"
+            "✓ Wi-Fi 加密连接成功：${ch.deviceName}（${ch.channelLabel}）"
         }
     }
 
     /**
      * Connects strictly via the user's selected mode ("wifi" or "bluetooth") with zero fallback delay:
-     * 1) Connect & verify PIN on chosen channel
+     * 1) Verify the PIN on secure bonded Bluetooth; for Wi-Fi fetch a fresh TLS identity and token
      * 2) Request capture -> phone pops permission dialog
      * 3) Poll status until phone confirms & shoots via system camera
      * 4) Stream JPEG to local cache file & ack phone
@@ -349,8 +141,8 @@ object RemoteCameraClient {
         onProgress(
             RemoteCaptureProgress(
                 phase = RemoteCapturePhase.RESOLVING,
-                channelLabel = if (useBluetooth) "蓝牙直连" else "热点 / Wi-Fi",
-                message = if (useBluetooth) "正在通过蓝牙连接手机…" else "正在连接手机热点 / Wi-Fi…"
+                channelLabel = if (useBluetooth) "蓝牙直连" else "Wi-Fi 加密连接",
+                message = if (useBluetooth) "正在通过蓝牙连接手机…" else "正在通过已配对手机验证 Wi-Fi 加密连接…"
             )
         )
 
@@ -361,7 +153,7 @@ object RemoteCameraClient {
                 tryConnectBluetoothChannel(context, settings.remoteCameraBtAddress, pin)
             }
         } else {
-            tryConnectHttpChannel(context, settings, pin)
+            tryConnectSecureLanChannel(context, settings, pin)
         }
 
         var activeChannel = channelResult.getOrElse { err ->
@@ -516,68 +308,35 @@ object RemoteCameraClient {
         }
     }
 
-    private fun tryConnectHttpChannel(
+    private fun tryConnectSecureLanChannel(
         context: Context,
         settings: AppSettings,
         pin: String
-    ): Result<HttpTransportSession> {
-        val candidates = linkedSetOf<Pair<String, Int>>()
-        val configuredHost = settings.remoteCameraHost.trim()
-        val configuredPort = settings.remoteCameraPort.takeIf { it in 1..65535 } ?: RemoteCameraProtocol.DEFAULT_HTTP_PORT
-        if (configuredHost.isNotBlank()) {
-            candidates.add(configuredHost to configuredPort)
+    ): Result<SecureLanTransportSession> {
+        if (settings.remoteCameraBtAddress.isBlank()) {
+            return Result.failure(IllegalArgumentException("请先在系统蓝牙配对，并在随拍里选定手机"))
         }
-        val gw = resolveGatewayIpv4(context)
-        if (!gw.isNullOrBlank()) {
-            candidates.add(gw to configuredPort)
-            if (configuredPort != RemoteCameraProtocol.DEFAULT_HTTP_PORT) {
-                candidates.add(gw to RemoteCameraProtocol.DEFAULT_HTTP_PORT)
+        return tryConnectBluetoothChannel(context, settings.remoteCameraBtAddress, pin, requestLan = true).mapCatching { bt ->
+            val name = bt.deviceName
+            val bootstrap = bt.use { it.secureLan }
+                ?: throw SecurityException("手机未提供加密 Wi-Fi 连接。请更新两端并确认手机已连私有 Wi-Fi，或选蓝牙直连")
+            val channel = SecureLanTransportSession(bootstrap, name)
+            try {
+                channel.ping().getOrThrow()
+                channel
+            } catch (error: Exception) {
+                channel.close()
+                throw error
             }
         }
-        if (candidates.isEmpty()) {
-            return Result.failure(IllegalStateException("未填写手机局域网 IP 且未连手机热点"))
-        }
-
-        var lastError: Throwable? = null
-        for ((host, port) in candidates) {
-            val base = "http://$host:$port"
-            val ping = pingHttpTarget(host, port) ?: continue
-            val verifyReq = Request.Builder()
-                .url("$base${RemoteCameraProtocol.PATH_VERIFY_PIN}")
-                .post(JSONObject().put("pin", pin).toString().toRequestBody(jsonMedia))
-                .build()
-            val verified = runCatching {
-                fastProbeHttp.newCall(verifyReq).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (resp.code == 401) {
-                        return Result.failure(SecurityException("配对码错误，请核对手机端当前 PIN"))
-                    }
-                    if (!resp.isSuccessful) {
-                        error("HTTP ${resp.code}: ${raw.take(120)}")
-                    }
-                    true
-                }
-            }
-            if (verified.isSuccess) {
-                return Result.success(
-                    HttpTransportSession(
-                        baseUrl = base,
-                        deviceName = ping.deviceName,
-                        channelLabel = if (host == gw) "手机热点直连 ($host)" else "局域网 Wi-Fi ($host)"
-                    )
-                )
-            } else {
-                lastError = verified.exceptionOrNull()
-            }
-        }
-        return Result.failure(lastError ?: IllegalStateException("热点/Wi-Fi 无法访问手机服务（可能被校园网隔离）"))
     }
 
     @Suppress("MissingPermission")
     private fun tryConnectBluetoothChannel(
         context: Context,
         btAddress: String,
-        pin: String
+        pin: String,
+        requestLan: Boolean = false
     ): Result<BluetoothTransportSession> {
         if (!hasBluetoothConnectPermission(context)) {
             return Result.failure(SecurityException("平板缺少「附近设备 / 蓝牙连接」权限"))
@@ -588,35 +347,25 @@ object RemoteCameraClient {
             return Result.failure(IllegalStateException("平板蓝牙未开启"))
         }
         val device: BluetoothDevice = runCatching { adapter.getRemoteDevice(btAddress.trim()) }.getOrNull()
-            ?: return Result.failure(IllegalArgumentException("无效蓝牙地址：$btAddress"))
+            ?: return Result.failure(IllegalArgumentException("无效蓝牙地址"))
+        if (device.bondState != BluetoothDevice.BOND_BONDED) {
+            return Result.failure(SecurityException("请先在系统蓝牙中完成配对"))
+        }
 
         runCatching { if (adapter.isDiscovering) adapter.cancelDiscovery() }
 
         val uuid = UUID.fromString(RemoteCameraProtocol.BLUETOOTH_SERVICE_UUID)
-        val socket: BluetoothSocket = run {
-            var primarySocket: BluetoothSocket? = null
+        val socket = try {
+            val link = device.createRfcommSocketToServiceRecord(uuid)
             try {
-                val s = device.createRfcommSocketToServiceRecord(uuid)
-                primarySocket = s
-                s.connect()
-                s
-            } catch (primaryErr: Throwable) {
-                runCatching { primarySocket?.close() }
-                var insecureSocket: BluetoothSocket? = null
-                try {
-                    val s2 = device.createInsecureRfcommSocketToServiceRecord(uuid)
-                    insecureSocket = s2
-                    s2.connect()
-                    s2
-                } catch (fallbackErr: Throwable) {
-                    runCatching { insecureSocket?.close() }
-                    return Result.failure(
-                        IllegalStateException(
-                            "蓝牙连接手机失败，请确认手机端「课记随拍」已运行并已授予蓝牙权限（${fallbackErr.message ?: primaryErr.message}）"
-                        )
-                    )
-                }
+                withBluetoothDeadline(link, 10) { link.connect() }
+                link
+            } catch (error: Exception) {
+                runCatching { link.close() }
+                return Result.failure(IllegalStateException("无法建立安全蓝牙连接，请确认手机端在运行并检查两端系统配对", error))
             }
+        } catch (error: Exception) {
+            return Result.failure(IllegalStateException("无法打开安全蓝牙通道", error))
         }
 
         val session = BluetoothTransportSession(
@@ -624,7 +373,7 @@ object RemoteCameraClient {
             fallbackDeviceName = device.name?.ifBlank { "蓝牙手机" } ?: "蓝牙手机"
         )
         return try {
-            val verified = session.verifyPin(pin)
+            val verified = session.verifyPin(pin, requestLan)
             if (verified.isFailure) {
                 session.close()
                 Result.failure(verified.exceptionOrNull() ?: SecurityException("配对码验证失败"))
@@ -651,84 +400,98 @@ object RemoteCameraClient {
         fun ackImage(requestId: String, pin: String)
     }
 
-    private class HttpTransportSession(
-        private val baseUrl: String,
-        override val deviceName: String,
-        override val channelLabel: String
+    private class SecureLanTransportSession(
+        private val offer: SecureLanBootstrap,
+        override val deviceName: String
     ) : TransportSession {
-        override fun createCaptureRequest(pin: String, requesterName: String, courseName: String, note: String): Result<JSONObject> =
-            runCatching {
-                val payload = JSONObject()
-                    .put("pin", pin)
-                    .put("requesterName", requesterName)
-                    .put("courseName", courseName)
-                    .put("note", note)
-                    .toString()
-                val req = Request.Builder()
-                    .url("$baseUrl${RemoteCameraProtocol.PATH_CAPTURE_REQUEST}")
-                    .post(payload.toRequestBody(jsonMedia))
-                    .build()
-                transferHttp.newCall(req).execute().use { resp ->
-                    val raw = resp.body?.string().orEmpty()
-                    if (!resp.isSuccessful) error(parseErr(raw, resp.code))
-                    JSONObject(raw)
-                }
-            }
+        private val client: OkHttpClient = offer.client()
+        override val channelLabel: String = "Wi-Fi 加密随拍"
 
-        override fun pollStatus(requestId: String, pin: String): Result<JSONObject> = runCatching {
-            val url = "$baseUrl${RemoteCameraProtocol.PATH_CAPTURE_STATUS}?requestId=${
-                RemoteCameraProtocol.urlEncode(requestId)
-            }&pin=${RemoteCameraProtocol.urlEncode(pin)}"
-            transferHttp.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
-                val raw = resp.body?.string().orEmpty()
-                if (!resp.isSuccessful) error(parseErr(raw, resp.code))
-                JSONObject(raw)
+        private fun request(path: String, id: String? = null) = Request.Builder()
+            .url(offer.url(path, id)).header("Authorization", offer.authorizationHeader())
+
+        private fun post(path: String, body: JSONObject): Request =
+            request(path).post(body.toString().toRequestBody(jsonMedia)).build()
+
+        private fun checkStatus(response: okhttp3.Response) {
+            if (response.code == 401 || response.code == 403) throw SecurityException("手机随拍会话已过期，请重新连接")
+            if (!response.isSuccessful) throw java.io.IOException("手机随拍请求未完成（HTTP ${response.code}）")
+        }
+
+        private fun json(req: Request): Result<JSONObject> = runCatching {
+            client.newCall(req).execute().use { response ->
+                checkStatus(response)
+                val body = response.body ?: error("手机响应为空")
+                val output = java.io.ByteArrayOutputStream()
+                body.byteStream().use { it.copyBounded(output, 64L * 1024) }
+                JSONObject(output.toString("UTF-8"))
             }
         }
 
+        fun ping(): Result<Unit> = json(request(RemoteCameraProtocol.PATH_PING).get().build()).mapCatching {
+            check(it.optString("app") == RemoteCameraProtocol.APP_ID) { "设备不是已配对的课记随拍手机" }
+        }
+
+        override fun createCaptureRequest(pin: String, requesterName: String, courseName: String, note: String): Result<JSONObject> =
+            json(post(RemoteCameraProtocol.PATH_CAPTURE_REQUEST,
+                JSONObject().put("requesterName", requesterName).put("courseName", courseName).put("note", note)))
+
+        override fun pollStatus(requestId: String, pin: String): Result<JSONObject> =
+            json(request(RemoteCameraProtocol.PATH_CAPTURE_STATUS, requestId).get().build())
+
         override fun cancelRequest(requestId: String, pin: String) {
-            runCatching {
-                val body = JSONObject().put("requestId", requestId).put("pin", pin).toString()
-                val req = Request.Builder()
-                    .url("$baseUrl${RemoteCameraProtocol.PATH_CAPTURE_CANCEL}")
-                    .post(body.toRequestBody(jsonMedia))
-                    .build()
-                fastProbeHttp.newCall(req).execute().close()
-            }
+            json(post(RemoteCameraProtocol.PATH_CAPTURE_CANCEL, JSONObject().put("requestId", requestId)))
         }
 
         override fun downloadImage(requestId: String, pin: String, destFile: File): Result<DownloadedImageMeta> = runCatching {
-            val url = "$baseUrl${RemoteCameraProtocol.PATH_CAPTURE_IMAGE}?requestId=${
-                RemoteCameraProtocol.urlEncode(requestId)
-            }&pin=${RemoteCameraProtocol.urlEncode(pin)}"
-            transferHttp.newCall(Request.Builder().url(url).get().build()).execute().use { resp ->
-                if (!resp.isSuccessful) {
-                    error(parseErr(resp.body?.string().orEmpty(), resp.code))
-                }
-                val takenMs = resp.header(RemoteCameraProtocol.HEADER_TAKEN_MILLIS)?.toLongOrNull() ?: 0L
-                val inp = resp.body?.byteStream() ?: error("空响应体")
+            client.newCall(request(RemoteCameraProtocol.PATH_CAPTURE_IMAGE, requestId).get().build()).execute().use { response ->
+                checkStatus(response)
+                val taken = response.header(RemoteCameraProtocol.HEADER_TAKEN_MILLIS)?.toLongOrNull() ?: 0L
+                val data = response.body ?: error("图片响应为空")
                 destFile.parentFile?.mkdirs()
-                FileOutputStream(destFile).use { fos -> inp.copyTo(fos) }
-                if (!destFile.exists() || destFile.length() <= 0L) error("接收图片文件为空")
-                DownloadedImageMeta(takenWallMillis = takenMs)
+                try {
+                    data.byteStream().use { input ->
+                        FileOutputStream(destFile).use { output ->
+                            check(input.copyBounded(output, 24L * 1024 * 1024) > 0L) { "接收图片为空" }
+                        }
+                    }
+                } catch (error: Exception) {
+                    runCatching { destFile.delete() }
+                    throw error
+                }
+                DownloadedImageMeta(taken)
             }
         }
 
         override fun ackImage(requestId: String, pin: String) {
-            runCatching {
-                val body = JSONObject().put("requestId", requestId).put("pin", pin).toString()
-                val req = Request.Builder()
-                    .url("$baseUrl${RemoteCameraProtocol.PATH_CAPTURE_ACK}")
-                    .post(body.toRequestBody(jsonMedia))
-                    .build()
-                fastProbeHttp.newCall(req).execute().close()
-            }
+            json(post(RemoteCameraProtocol.PATH_CAPTURE_ACK, JSONObject().put("requestId", requestId)))
         }
 
-        override fun close() = Unit
+        override fun close() {
+            client.dispatcher.cancelAll()
+            client.connectionPool.evictAll()
+        }
 
-        private fun parseErr(raw: String, code: Int): String =
-            runCatching { JSONObject(raw).optString("error") }.getOrNull().orEmpty().ifBlank { "HTTP $code" }
+        private fun java.io.InputStream.copyBounded(out: java.io.OutputStream, maxBytes: Long): Long {
+            val buffer = ByteArray(16 * 1024)
+            var count = 0L
+            while (true) {
+                val read = read(buffer)
+                if (read < 0) return count
+                count += read
+                if (count > maxBytes) throw java.io.IOException("手机返回内容超过大小限制")
+                out.write(buffer, 0, read)
+            }
+        }
+    }
+
+    private val bluetoothTimeouts = java.util.concurrent.Executors.newSingleThreadScheduledExecutor { run ->
+        Thread(run, "kejipad-bt-deadline").apply { isDaemon = true }
+    }
+
+    private fun <T> withBluetoothDeadline(socket: BluetoothSocket, seconds: Long, block: () -> T): T {
+        val deadline = bluetoothTimeouts.schedule({ runCatching { socket.close() } }, seconds, TimeUnit.SECONDS)
+        return try { block() } finally { deadline.cancel(false) }
     }
 
     private class BluetoothTransportSession(
@@ -748,12 +511,19 @@ object RemoteCameraClient {
             return this
         }
 
-        fun verifyPin(pin: String): Result<String> = runCatching {
-            val resp = callJson(
-                JSONObject()
-                    .put("action", RemoteCameraProtocol.ACTION_VERIFY_PIN)
-                    .put("pin", pin)
-            )
+        var secureLan: SecureLanBootstrap? = null
+            private set
+
+        fun verifyPin(pin: String, requestLan: Boolean): Result<String> = runCatching {
+            val resp = withBluetoothDeadline(socket, 8) {
+                callJson(
+                    JSONObject()
+                        .put("action", RemoteCameraProtocol.ACTION_VERIFY_PIN)
+                        .put("pin", pin)
+                        .put("wantLanTls", requestLan)
+                )
+            }
+            secureLan = if (requestLan) SecureLanBootstrap.fromBondedBluetooth(resp.optJSONObject("lanTls")) else null
             resp.optString("deviceName", fallbackDeviceName)
         }
 

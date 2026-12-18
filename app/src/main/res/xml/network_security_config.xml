@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="utf-8"?>
+<network-security-config>
+    <base-config cleartextTrafficPermitted="false">
+        <trust-anchors>
+            <certificates src="system" />
+        </trust-anchors>
+    </base-config>
+    <!-- The downloader separately allows only its two exact paths, GET, no credentials or redirect,
+         and verifies the archive or its pinned upstream model bytes before installing it. -->
+    <domain-config cleartextTrafficPermitted="true">
+        <domain includeSubdomains="false">124.221.70.20</domain>
+    </domain-config>
+</network-security-config>

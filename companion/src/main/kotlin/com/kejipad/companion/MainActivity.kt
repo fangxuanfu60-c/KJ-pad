@@ -467,13 +467,13 @@ private fun CompanionHomeScreen(
                     }
                     Row(verticalAlignment = Alignment.CenterVertically) {
                         Column(Modifier.weight(1f)) {
-                            Text(if (primaryIp == null) "可通过蓝牙配对" else "同一网络下连接", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
+                            Text("在系统设置配对蓝牙；Wi-Fi 在验证后加密连接", style = MaterialTheme.typography.labelMedium, color = colors.onSurfaceVariant)
                             if (primaryIp != null) Text("$primaryIp:${snap.httpPort}", fontFamily = FontFamily.Monospace, style = MaterialTheme.typography.bodyMedium)
                         }
                         TextButton(onClick = {
-                            copyToClipboard(context, if (primaryIp != null) RemoteCameraProtocol.formatPairingUri(primaryIp,snap.httpPort,snap.pin) else snap.pin)
+                            copyToClipboard(context, snap.pin)
                             Toast.makeText(context, "已复制", Toast.LENGTH_SHORT).show()
-                        }) { Text(if (primaryIp == null) "复制配对码" else "复制连接信息") }
+                        }) { Text("复制配对码") }
                     }
                 }
             }
@@ -488,7 +488,7 @@ private fun CompanionHomeScreen(
                     title = "热点 / Wi-Fi",
                     active = snap.serviceRunning && primaryIp != null,
                     accent = MaterialTheme.colorScheme.primary,
-                    subtitle = if (primaryIp != null) "原图直传 · ${snap.localIps.size} 个地址" else "未连 Wi-Fi/热点"
+                    subtitle = "同一网络；蓝牙验证后加密传原图"
                 )
                 ChannelStatusTile(
                     modifier = Modifier.weight(1f),
@@ -651,7 +651,7 @@ private fun CompanionHomeScreen(
                             modifier = Modifier.fillMaxWidth().padding(14.dp),
                             verticalArrangement = Arrangement.spacedBy(6.dp)
                         ) {
-                            Text("两台设备连接同一个热点或 Wi-Fi，可传输原图。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
+                            Text("两台设备连到同一可信 Wi-Fi 或热点，先配对蓝牙；通过蓝牙验证后加密传原图。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             Text("校园网搜不到设备时，先在系统设置配对，再选蓝牙直连。", style = MaterialTheme.typography.bodySmall, color = MaterialTheme.colorScheme.onSurfaceVariant)
                             if (snap.localIps.size > 1) {
                                 Text("全部本机 IP：${snap.localIps.joinToString(" · ")}", style = MaterialTheme.typography.labelSmall, fontFamily = FontFamily.Monospace, color = MaterialTheme.colorScheme.primary)

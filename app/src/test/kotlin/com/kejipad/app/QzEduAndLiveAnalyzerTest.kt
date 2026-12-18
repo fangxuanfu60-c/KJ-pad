@@ -474,12 +474,14 @@ class QzEduAndLiveAnalyzerTest {
     }
 
     @Test
-    fun b5EduTlsTrustManagerChecksTrustedHostWhitelist() {
-        val whitelist = setOf("jxgl.school-test.invalid", "webvpn.school-test.invalid")
-        assertTrue(EduTlsTrustManager.isHostTrusted("https://jxgl.school-test.invalid/jsxsd/", whitelist))
-        assertTrue(EduTlsTrustManager.isHostTrusted("webvpn.school-test.invalid", whitelist))
-        assertFalse(EduTlsTrustManager.isHostTrusted("https://other.invalid/login", whitelist))
-        assertFalse(EduTlsTrustManager.isHostTrusted("https://jxgl.school-test.invalid/jsxsd/", emptySet()))
-        assertFalse(EduTlsTrustManager.isHostTrusted(null, whitelist))
+    fun educationImportRequiresAnExplicitMatchingSecureOrigin() {
+        val source = "https://portal.example.invalid/jsxsd/index"
+        val target = "https://portal.example.invalid/jsxsd/xskb/xskb_list.do"
+        assertEquals(target, EduTlsTrustManager.checkedTimetableTarget(source, target).toString())
+        assertTrue(runCatching { EduTlsTrustManager.checkedTimetableTarget(null, target) }.isFailure)
+        assertTrue(runCatching { EduTlsTrustManager.checkedTimetableTarget(source, "http://portal.example.invalid/page") }.isFailure)
+        assertTrue(runCatching { EduTlsTrustManager.checkedTimetableTarget(source, "https://sso.portal.example.invalid/page") }.isFailure)
+        assertTrue(runCatching { EduTlsTrustManager.checkedTimetableTarget(source, "https://portal.example.invalid:9443/page") }.isFailure)
+        assertEquals(null, QzEduHtmlParser.deriveJsxsdTimetableUrl("http://portal.example.invalid/jsxsd/index"))
     }
 }

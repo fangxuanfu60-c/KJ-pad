@@ -26,8 +26,7 @@ object QzEduHtmlParser {
     private val termCodePattern = Regex("""\d{4}-\d{4}-[12]""")
 
     fun deriveJsxsdTimetableUrl(currentUrl: String?): String? {
-        val current = currentUrl?.trim()?.toHttpUrlOrNull() ?: return null
-        if (current.username.isNotEmpty() || current.password.isNotEmpty()) return null
+        val current = com.kejipad.app.security.SecureTransport.parseHttps(currentUrl) ?: return null
         val path = current.encodedPath
         val segment = qzPathSegment.find(path) ?: return null
         return current.newBuilder()
@@ -264,17 +263,13 @@ object QzEduHtmlParser {
      * 无需等待笨重的 xsMainV.htmlx 框架加载，1~2 秒内即可拉回完整 HTML 课表。
      */
     fun fetchTimetableHtmlWithCookies(
+        sourcePageUrl: String?,
         timetableUrl: String,
         cookieHeader: String,
         userAgent: String,
-        targetTerm: String? = null,
-        trustedHosts: Set<String> = emptySet()
+        targetTerm: String? = null
     ): Result<String> = runCatching {
-        val client = EduTlsTrustManager.buildScopedClient(trustedHosts, timetableUrl)
-            .newBuilder()
-            .followRedirects(false)
-            .followSslRedirects(false)
-            .build()
+        val client = EduTlsTrustManager.buildScopedClient(sourcePageUrl, timetableUrl)
         check(targetTerm == null || termCodePattern.matches(targetTerm)) { "学期格式无效" }
         val reqBuilder = Request.Builder()
             .url(timetableUrl)

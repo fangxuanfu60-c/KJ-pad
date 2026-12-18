@@ -119,6 +119,68 @@ object AppRepository {
 
     @Volatile
     private var initialized = false
+    private var credentialVaultRequired = false
+    private var credentialVaultBlocked = false
+    private var credentialVaultContents: Map<String, String>? = null
+    private const val VAULT_MARKER = "credentialVaultVersion"
+    private const val VAULT_ERROR = "设备的加密凭据无法读取或验证，已保留旧数据。请解锁设备后重新打开应用。"
+
+    private fun loadPersistedSettings(json: JSONObject): AppSettings {
+        credentialVaultRequired = json.optInt(VAULT_MARKER, 0) > 0
+        return jsonToSettings(json)
+    }
+
+    private fun fallbackHasLegacySecrets(file: File): Boolean =
+        file.isFile && runCatching {
+            val json = JSONObject(file.readText()).optJSONObject("settings")
+            json != null && CredentialSlots.of(jsonToSettings(json)).isNotEmpty()
+        }.getOrDefault(false)
+
+    /** Never let stale JSON backup secrets replace a verified newer encrypted snapshot. */
+    private fun prepareCredentials(context: Context): Boolean {
+        val legacy = _settings.value
+        val migrated = runCatching {
+            val vault = CredentialVault(context)
+            val existing = vault.load()
+            val fromLegacy = CredentialSlots.of(legacy)
+            val selected = existing?.let { CredentialSlots.forConfig(it, legacy) }
+            val plan = credentialLoadPlan(fromLegacy, selected, credentialVaultRequired)
+            val encrypted = existing ?: if (plan.needsVerifiedWrite) {
+                CredentialSlots.bind(emptyMap(), legacy).also { vault.saveVerified(it, null) }
+            } else null
+            credentialVaultContents = encrypted
+            _settings.value = CredentialSlots.apply(legacy, plan.active)
+            fromLegacy.isNotEmpty() ||
+                fallbackHasLegacySecrets(File(context.filesDir, FILE_NAME)) ||
+                fallbackHasLegacySecrets(File(context.filesDir, "$FILE_NAME.bak"))
+        }
+        credentialVaultBlocked = migrated.isFailure
+        if (credentialVaultBlocked) {
+            _settings.value = CredentialSlots.apply(legacy, emptyMap())
+            _storageErrorMessage.value = VAULT_ERROR
+        }
+        return migrated.getOrDefault(false)
+    }
+
+    private fun saveCredentials(context: Context, settings: AppSettings): Boolean {
+        val ok = runCatching {
+            check(!credentialVaultBlocked)
+            val tracked = credentialVaultContents
+            if (tracked != null || CredentialSlots.of(settings).isNotEmpty()) {
+                val previous = tracked ?: CredentialSlots.bind(emptyMap(), _settings.value)
+                val next = CredentialSlots.bind(previous, settings)
+                if (next != tracked) {
+                    val vault = CredentialVault(context)
+                    val existing = vault.load()
+                    check(existing == tracked) { "Unexpected credential vault state" }
+                    vault.saveVerified(next, existing)
+                    credentialVaultContents = next
+                }
+            }
+        }.isSuccess
+        if (!ok) _storageErrorMessage.value = VAULT_ERROR
+        return ok
+    }
 
     fun ensureInitialized(context: Context) {
         if (initialized) return
@@ -130,7 +192,7 @@ object AppRepository {
                     val snap = db.loadSnapshot()
                     if (snap != null && snap.semestersJsonList.isNotEmpty()) {
                         if (snap.settingsJson.isNotBlank()) {
-                            _settings.value = jsonToSettings(JSONObject(snap.settingsJson))
+                            _settings.value = loadPersistedSettings(JSONObject(snap.settingsJson))
                         }
                         val loadedSems = snap.semestersJsonList.map { semRaw ->
                             val baseSem = jsonToSemester(JSONObject(semRaw))
@@ -171,12 +233,11 @@ object AppRepository {
                 false
             }
 
-            if (!loadedFromDb) {
-                // 首次从 JSON 迁移到 SQLite 或全新初始化
-                val needsInitialSave = initializeFromDirectory(context.filesDir)
-                if (needsInitialSave || db != null) {
-                    saveToDisk(context)
-                }
+            val needsInitialSave = if (loadedFromDb) false else
+                initializeFromDirectory(context.filesDir) || db != null
+            val migratedCredentials = prepareCredentials(context)
+            if (!credentialVaultBlocked && (needsInitialSave || migratedCredentials)) {
+                saveToDisk(context, forceJsonFallback = true)
             }
             _settings.value.let { WidgetAppearance(it.uiThemeMode, it.uiAccent, it.uiOledDark).save(context) }
             initialized = true
@@ -1241,6 +1302,7 @@ object AppRepository {
     fun updateSettings(context: Context, newSettings: AppSettings, reschedule: Boolean = true) {
         val widgetAppearanceChanged = synchronized(repoLock) {
             val old = _settings.value
+            if (!saveCredentials(context, newSettings)) return
             _settings.value = newSettings
             val curId = _activeSemesterId.value
             _semesters.value = _semesters.value.map {
@@ -1327,7 +1389,13 @@ object AppRepository {
             val snapDirtyNotes: List<Triple<String, ClassNote, Int>>
             val snapDirtySemesters: List<Pair<Int, SemesterData>>
             val fullSync: Boolean
+            val hasCredentialVault: Boolean
             synchronized(repoLock) {
+                if (credentialVaultBlocked) {
+                    _storageErrorMessage.value = VAULT_ERROR
+                    return false
+                }
+                hasCredentialVault = credentialVaultContents != null
                 snapActiveId = _activeSemesterId.value
                 snapSettings = _settings.value
                 snapSemesters = _semesters.value
@@ -1342,7 +1410,10 @@ object AppRepository {
                 needsFullDbSync = false
             }
 
-            val settingsJson = settingsToJson(snapSettings).toString()
+            val settingsMetadata = settingsToJson(snapSettings).apply {
+                if (hasCredentialVault) put(VAULT_MARKER, 1)
+            }
+            val settingsJson = settingsMetadata.toString()
             val jobsJson = pendingJobsToJson(snapJobs).toString()
             var dbFailedMessage: String? = null
             val helper = getDbHelper(appCtx)
@@ -1386,13 +1457,21 @@ object AppRepository {
                     val root = JSONObject().apply {
                         put("version", 3)
                         put("activeSemesterId", snapActiveId)
-                        put("settings", settingsToJson(snapSettings))
+                        put("settings", settingsMetadata)
                         put("pendingJobs", pendingJobsToJson(snapJobs))
                         put("semesters", JSONArray().apply {
                             snapSemesters.forEach { put(semesterToJson(it)) }
                         })
                     }
-                    saveJsonAtomically(appCtx.filesDir, FILE_NAME, root.toString())
+                    val safeRoot = root.toString()
+                    saveJsonAtomically(appCtx.filesDir, FILE_NAME, safeRoot)
+                    // This writer backs up the previous primary. Rotate it once more only if it
+                    // still contains legacy secrets and the encrypted copy has been verified.
+                    val legacyBackup = File(appCtx.filesDir, "$FILE_NAME.bak")
+                    if (hasCredentialVault && fallbackHasLegacySecrets(legacyBackup)) {
+                        saveJsonAtomically(appCtx.filesDir, FILE_NAME, safeRoot)
+                        check(!fallbackHasLegacySecrets(legacyBackup))
+                    }
                     lastJsonFallbackWriteMs = now
                 }
                 jsonRes.onFailure { err ->
@@ -1445,7 +1524,7 @@ object AppRepository {
 
     private fun loadFromJson(raw: String) {
         val root = JSONObject(raw)
-        root.optJSONObject("settings")?.let { _settings.value = jsonToSettings(it) }
+        root.optJSONObject("settings")?.let { _settings.value = loadPersistedSettings(it) }
         root.optJSONArray("pendingJobs")?.let { _pendingJobs.value = jsonToPendingJobs(it) }
 
         val semArr = root.optJSONArray("semesters")
@@ -1623,21 +1702,16 @@ object AppRepository {
     private fun settingsToJson(s: AppSettings) = JSONObject().apply {
         put("llmProvider", s.llmProvider)
         put("deepseekBaseUrl", s.deepseekBaseUrl)
-        put("deepseekApiKey", s.deepseekApiKey)
         put("deepseekModel", s.deepseekModel)
         put("visionModel", s.visionModel)
         put("visionBaseUrl", s.visionBaseUrl)
-        put("visionApiKey", s.visionApiKey)
-        put("tavilyApiKey", s.tavilyApiKey)
         put("preferTavilyWhenConfigured", s.preferTavilyWhenConfigured)
         put("webSearchPolicyVersion", s.webSearchPolicyVersion)
         put("summaryPrompt", s.summaryPrompt)
         put("asrProvider", s.asrProvider)
         put("asrEngineMode", s.asrEngineMode)
         put("asrBaseUrl", s.asrBaseUrl)
-        put("asrApiKey", s.asrApiKey)
         put("asrAppId", s.asrAppId)
-        put("asrApiSecret", s.asrApiSecret)
         put("asrModel", s.asrModel)
         put("liveAsrMode", s.liveAsrMode)
         put("liveAsrModel", s.liveAsrModel)
@@ -1674,7 +1748,6 @@ object AppRepository {
         put("remoteCameraMode", s.remoteCameraMode)
         put("remoteCameraHost", s.remoteCameraHost)
         put("remoteCameraPort", s.remoteCameraPort)
-        put("remoteCameraPin", s.remoteCameraPin)
         put("remoteCameraDeviceName", s.remoteCameraDeviceName)
         put("remoteCameraBtAddress", s.remoteCameraBtAddress)
         put("remoteCameraBtName", s.remoteCameraBtName)
@@ -1711,10 +1784,8 @@ object AppRepository {
                     put("name", p.name)
                     put("targetType", p.targetType)
                     put("baseUrl", p.baseUrl)
-                    put("apiKey", p.apiKey)
                     put("model", p.model)
                     put("appId", p.appId)
-                    put("apiSecret", p.apiSecret)
                     put("liveAsrMode", p.liveAsrMode)
                     put("liveAsrModel", p.liveAsrModel)
                 })
